@@ -39,12 +39,15 @@ import {
   verifyVaultKey,
 } from '../lib/crypto';
 import { markdownToBlocks, pageToMarkdown } from '../lib/markdown';
+import { autoLinkTermInText } from '../lib/notionFeatures';
 import {
   planBatchMoveOrders,
   planBatchStylePatch,
   type BatchMoveTarget,
   type BatchStyleAction,
 } from '../lib/blockSelection';
+import { getValidMoveTargets } from '../lib/commandActions';
+import type { ImportedPagePayload } from '../lib/notionFeatures';
 import { createInitialWorkspace, type PageTemplate } from '../lib/seedData';
 import {
   createSyncChannel,
@@ -113,6 +116,17 @@ export function useWorkspaceEngine() {
   const [pendingCount, setPendingCount] = useState<number>(0);
   const [isOfflineSimulated, setIsOfflineSimulated] = useState<boolean>(false);
   const [lastSyncMs, setLastSyncMs] = useState<number | null>(null);
+
+  // Multi-step Undo/Redo history stack (up to 40 snapshots, coalesced on rapid typing)
+  const undoStackRef = useRef<Array<{ pages: Record<string, NotionPage>; label: string }>>([]);
+  const redoStackRef = useRef<Array<{ pages: Record<string, NotionPage>; label: string }>>([]);
+  const lastUndoPushRef = useRef<{ pageId: string; ts: number }>({ pageId: '', ts: 0 });
+  const [historyMeta, setHistoryMeta] = useState<{ canUndo: boolean; canRedo: boolean; undoCount: number; redoCount: number }>({
+    canUndo: false,
+    canRedo: false,
+    undoCount: 0,
+    redoCount: 0,
+  });
   const [vaultState, setVaultState] = useState<VaultClientState>({
     ready: false,
     locked: false,
@@ -126,9 +140,11 @@ export function useWorkspaceEngine() {
   const activePageIdRef = useRef(activePageId);
   const focusedBlockIdRef = useRef(focusedBlockId);
   const displayNameRef = useRef(displayName);
+  const workspacePagesRef = useRef<Record<string, NotionPage>>(workspace.pages);
   activePageIdRef.current = activePageId;
   focusedBlockIdRef.current = focusedBlockId;
   displayNameRef.current = displayName;
+  workspacePagesRef.current = workspace.pages;
 
   const setDisplayName = useCallback((name: string) => {
     const trimmed = name.trim().slice(0, 40) || 'Workspace Author';
@@ -616,14 +632,55 @@ export function useWorkspaceEngine() {
     };
   }, [flushOutboxAndPull, syncAgentIndex]);
 
+  const syncHistoryMeta = useCallback(() => {
+    setHistoryMeta({
+      canUndo: undoStackRef.current.length > 0,
+      canRedo: redoStackRef.current.length > 0,
+      undoCount: undoStackRef.current.length,
+      redoCount: redoStackRef.current.length,
+    });
+  }, []);
+
+  const pushUndoSnapshot = useCallback(
+    (pagesSnapshot: Record<string, NotionPage>, pageId: string, label: string, coalesce = false) => {
+      const now = Date.now();
+      if (
+        coalesce &&
+        lastUndoPushRef.current.pageId === pageId &&
+        now - lastUndoPushRef.current.ts < 850 &&
+        undoStackRef.current.length > 0
+      ) {
+        lastUndoPushRef.current.ts = now;
+        return;
+      }
+      const cloned = structuredClone(pagesSnapshot);
+      undoStackRef.current = [...undoStackRef.current.slice(-39), { pages: cloned, label }];
+      redoStackRef.current = [];
+      lastUndoPushRef.current = { pageId, ts: now };
+      syncHistoryMeta();
+    },
+    [syncHistoryMeta]
+  );
+
   // Core atomic local mutation helper (0ms UI latency + CRDT + Broadcast + async E2EE sync)
   const mutatePage = useCallback(
-    (pageId: string, updater: (page: NotionPage, hlc: string) => NotionPage) => {
+    (
+      pageId: string,
+      updater: (page: NotionPage, hlc: string) => NotionPage,
+      options?: { coalesceUndo?: boolean; label?: string }
+    ) => {
       const hlc = nextHlc();
       setWorkspace((prev) => {
         const target = prev.pages[pageId];
         if (!target) return prev;
         const updatedPage = updater(target, hlc);
+        if (updatedPage === target) return prev;
+        pushUndoSnapshot(
+          prev.pages,
+          pageId,
+          options?.label ?? 'Edit page',
+          Boolean(options?.coalesceUndo)
+        );
         const nextPages = { ...prev.pages, [pageId]: updatedPage };
         const nextWs: WorkspaceState = {
           ...prev,
@@ -641,8 +698,93 @@ export function useWorkspaceEngine() {
         return nextWs;
       });
     },
-    [enqueueEncryptedPage, nextHlc]
+    [enqueueEncryptedPage, nextHlc, pushUndoSnapshot]
   );
+
+  const undo = useCallback(() => {
+    const entry = undoStackRef.current.pop();
+    if (!entry) return false;
+    const hlc = nextHlc();
+    const currentPagesSnapshot = structuredClone(workspacePagesRef.current);
+    redoStackRef.current = [
+      ...redoStackRef.current.slice(-39),
+      { pages: currentPagesSnapshot, label: entry.label },
+    ];
+    lastUndoPushRef.current = { pageId: '', ts: 0 };
+    syncHistoryMeta();
+
+    setWorkspace((prev) => {
+      // Re-stamp changed pages with fresh HLC so CRDT sync converges cleanly
+      const restoredPages: Record<string, NotionPage> = {};
+      const changedPages: NotionPage[] = [];
+      for (const [id, page] of Object.entries(entry.pages)) {
+        const prevPage = prev.pages[id];
+        if (!prevPage || prevPage.updatedAt !== page.updatedAt || prevPage.hlc !== page.hlc) {
+          const stamped: NotionPage = { ...page, updatedAt: Date.now(), hlc };
+          restoredPages[id] = stamped;
+          changedPages.push(stamped);
+        } else {
+          restoredPages[id] = page;
+        }
+      }
+      workspacePagesRef.current = restoredPages;
+      const nextWs: WorkspaceState = { ...prev, pages: restoredPages, lastHlc: hlc };
+      void saveLocalWorkspace(nextWs);
+      syncChannelRef.current?.post({
+        type: 'CRDT_WORKSPACE_UPDATE',
+        deviceId: deviceIdRef.current,
+        senderTabId: tabIdRef.current,
+        state: nextWs,
+      });
+      for (const p of changedPages) {
+        void enqueueEncryptedPage(p, restoredPages);
+      }
+      return nextWs;
+    });
+    return true;
+  }, [enqueueEncryptedPage, nextHlc, syncHistoryMeta]);
+
+  const redo = useCallback(() => {
+    const entry = redoStackRef.current.pop();
+    if (!entry) return false;
+    const hlc = nextHlc();
+    const currentPagesSnapshot = structuredClone(workspacePagesRef.current);
+    undoStackRef.current = [
+      ...undoStackRef.current.slice(-39),
+      { pages: currentPagesSnapshot, label: entry.label },
+    ];
+    lastUndoPushRef.current = { pageId: '', ts: 0 };
+    syncHistoryMeta();
+
+    setWorkspace((prev) => {
+      const restoredPages: Record<string, NotionPage> = {};
+      const changedPages: NotionPage[] = [];
+      for (const [id, page] of Object.entries(entry.pages)) {
+        const prevPage = prev.pages[id];
+        if (!prevPage || prevPage.updatedAt !== page.updatedAt || prevPage.hlc !== page.hlc) {
+          const stamped: NotionPage = { ...page, updatedAt: Date.now(), hlc };
+          restoredPages[id] = stamped;
+          changedPages.push(stamped);
+        } else {
+          restoredPages[id] = page;
+        }
+      }
+      workspacePagesRef.current = restoredPages;
+      const nextWs: WorkspaceState = { ...prev, pages: restoredPages, lastHlc: hlc };
+      void saveLocalWorkspace(nextWs);
+      syncChannelRef.current?.post({
+        type: 'CRDT_WORKSPACE_UPDATE',
+        deviceId: deviceIdRef.current,
+        senderTabId: tabIdRef.current,
+        state: nextWs,
+      });
+      for (const p of changedPages) {
+        void enqueueEncryptedPage(p, restoredPages);
+      }
+      return nextWs;
+    });
+    return true;
+  }, [enqueueEncryptedPage, nextHlc, syncHistoryMeta]);
 
   const createPage = useCallback(
     (options?: {
@@ -926,19 +1068,23 @@ export function useWorkspaceEngine() {
 
   const updateBlock = useCallback(
     (pageId: string, blockId: string, patch: Partial<Omit<NotionBlock, 'id' | 'hlc'>>) => {
-      mutatePage(pageId, (page, hlc) => {
-        const existing = page.blocks[blockId];
-        if (!existing) return page;
-        return {
-          ...page,
-          blocks: {
-            ...page.blocks,
-            [blockId]: { ...existing, ...patch, hlc },
-          },
-          updatedAt: Date.now(),
-          hlc,
-        };
-      });
+      mutatePage(
+        pageId,
+        (page, hlc) => {
+          const existing = page.blocks[blockId];
+          if (!existing) return page;
+          return {
+            ...page,
+            blocks: {
+              ...page.blocks,
+              [blockId]: { ...existing, ...patch, hlc },
+            },
+            updatedAt: Date.now(),
+            hlc,
+          };
+        },
+        { coalesceUndo: 'content' in patch && Object.keys(patch).length === 1, label: 'Edit block' }
+      );
     },
     [mutatePage]
   );
@@ -1367,6 +1513,364 @@ export function useWorkspaceEngine() {
     [mutatePage]
   );
 
+  const movePageToParent = useCallback(
+    (pageId: string, newParentId: string | null): boolean => {
+      if (newParentId !== null) {
+        const validIds = new Set(getValidMoveTargets(workspace.pages, pageId).map((p) => p.id));
+        if (!validIds.has(newParentId)) return false;
+      }
+      mutatePage(
+        pageId,
+        (page, hlc) => ({
+          ...page,
+          parentId: newParentId,
+          updatedAt: Date.now(),
+          hlc,
+        }),
+        { label: 'Move page' }
+      );
+      return true;
+    },
+    [mutatePage, workspace.pages]
+  );
+
+  const convertPageToDatabase = useCallback(
+    (pageId: string) => {
+      mutatePage(
+        pageId,
+        (page, hlc) => {
+          if (page.pageType === 'database' && page.database) return page;
+          const liveBlocks = getOrderedBlocks(page).filter((b) => b.content.trim().length > 0);
+          const seedTitles =
+            liveBlocks.length > 0
+              ? liveBlocks.slice(0, 12).map((b) => ({
+                  title: b.content.trim().slice(0, 140),
+                  done: b.type === 'todo' ? Boolean(b.checked) : false,
+                  points: b.type.startsWith('heading') ? 5 : 2,
+                }))
+              : [
+                  { title: 'Initial milestone item', done: false, points: 3 },
+                  { title: 'Follow-up review task', done: false, points: 2 },
+                ];
+
+          const rowKeys = generateSequentialOrderKeys(seedTitles.length);
+          const rows: Record<string, DatabaseRow> = {};
+          const todayIso = new Date().toISOString().slice(0, 10);
+          seedTitles.forEach((item, idx) => {
+            const rowId = `${pageId}_conv_${idx}`;
+            const targetDate = new Date(Date.now() + (idx + 2) * 86400 * 1000)
+              .toISOString()
+              .slice(0, 10);
+            rows[rowId] = {
+              id: rowId,
+              order: rowKeys[idx],
+              hlc,
+              properties: {
+                prop_title: item.title,
+                prop_status: item.done ? 'Shipped' : idx === 0 ? 'In Progress' : 'Backlog',
+                prop_points: item.points,
+                prop_due: idx === 0 ? todayIso : targetDate,
+                prop_done: item.done,
+              },
+            };
+          });
+
+          const convertedDb: NotionDatabase = page.database ?? {
+            id: `db_${pageId}`,
+            title: page.title || 'Converted Database',
+            icon: '🗂️',
+            defaultView: 'table',
+            groupByPropertyId: 'prop_status',
+            hlc,
+            properties: [
+              { id: 'prop_title', name: 'Name', type: 'title', width: 250 },
+              {
+                id: 'prop_status',
+                name: 'Status',
+                type: 'status',
+                options: ['Backlog', 'In Progress', 'In Review', 'Shipped'],
+                width: 130,
+              },
+              { id: 'prop_points', name: 'Points', type: 'number', width: 90 },
+              { id: 'prop_due', name: 'Due Date', type: 'date', width: 120 },
+              { id: 'prop_done', name: 'Done', type: 'checkbox', width: 76 },
+              {
+                id: 'prop_score',
+                name: 'Weighted',
+                type: 'formula',
+                formula: 'if(Done, Points * 10, Points * 2)',
+                width: 110,
+              },
+            ],
+            rows,
+          };
+
+          return {
+            ...page,
+            pageType: 'database',
+            icon: page.icon === '📄' ? '🗂️' : page.icon,
+            style: { ...page.style, fullWidth: true },
+            database: convertedDb,
+            updatedAt: Date.now(),
+            hlc,
+          };
+        },
+        { label: 'Convert page to database' }
+      );
+    },
+    [mutatePage]
+  );
+
+  const quickCaptureToInbox = useCallback(
+    (text: string, mode: 'note' | 'todo' | 'link' = 'note'): string => {
+      const cleaned = text.trim();
+      if (!cleaned) return '';
+
+      const existingInbox = Object.values(workspace.pages).find(
+        (p) => !p.isTrashed && p.title.toLowerCase() === 'daily inbox'
+      );
+
+      const stamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const blockInit: Partial<Omit<NotionBlock, 'id' | 'order' | 'hlc'>> =
+        mode === 'todo'
+          ? { type: 'todo', content: `${cleaned} (${stamp})`, checked: false }
+          : mode === 'link'
+            ? { type: 'callout', icon: '🔗', content: `${cleaned} — captured ${stamp}` }
+            : { type: 'bulleted_list', content: `${cleaned} (${stamp})` };
+
+      if (existingInbox) {
+        addBlock(existingInbox.id, null, blockInit);
+        return existingInbox.id;
+      }
+
+      const inboxId = createPage({
+        parentId: null,
+        title: 'Daily Inbox',
+        icon: '📥',
+        pageType: 'page',
+        blocks: [
+          {
+            type: 'callout',
+            icon: '⚡',
+            content: 'Zero-latency local-first Quick Capture inbox. Everything added via ⌘⇧N lands here encrypted.',
+          },
+          {
+            type: blockInit.type ?? 'bulleted_list',
+            content: blockInit.content ?? cleaned,
+            checked: blockInit.checked,
+            icon: blockInit.icon,
+          },
+        ],
+      });
+      return inboxId;
+    },
+    [addBlock, createPage, workspace.pages]
+  );
+
+  const linkUnlinkedMention = useCallback(
+    (sourcePageId: string, targetTitle: string, matchedTerm?: string, blockId?: string) => {
+      const trimmedTarget = targetTitle.trim();
+      if (!trimmedTarget) return;
+      const termToLink = matchedTerm?.trim() || trimmedTarget;
+      mutatePage(
+        sourcePageId,
+        (page, hlc) => {
+          let replaced = false;
+          const nextBlocks: Record<string, NotionBlock> = { ...page.blocks };
+          const ordered = getOrderedBlocks(page);
+          const candidateBlocks =
+            blockId && page.blocks[blockId]
+              ? [page.blocks[blockId], ...ordered.filter((b) => b.id !== blockId)]
+              : ordered;
+
+          for (const blk of candidateBlocks) {
+            if (replaced || blk.type === 'code') continue;
+            const nextContent = autoLinkTermInText(blk.content, termToLink, trimmedTarget);
+            if (nextContent !== blk.content) {
+              nextBlocks[blk.id] = {
+                ...blk,
+                content: nextContent,
+                hlc,
+              };
+              replaced = true;
+            }
+          }
+          if (!replaced) return page;
+          return {
+            ...page,
+            blocks: nextBlocks,
+            updatedAt: Date.now(),
+            hlc,
+          };
+        },
+        { label: `Link mention [[${trimmedTarget}]]` }
+      );
+    },
+    [mutatePage]
+  );
+
+  const linkAllUnlinkedMentions = useCallback(
+    (
+      mentions: Array<{
+        sourcePageId: string;
+        targetPageTitle: string;
+        matchedTerm?: string;
+        blockId?: string;
+      }>
+    ): number => {
+      if (mentions.length === 0) return 0;
+      const bySource = new Map<
+        string,
+        Array<{ targetPageTitle: string; matchedTerm?: string; blockId?: string }>
+      >();
+      for (const m of mentions) {
+        const list = bySource.get(m.sourcePageId) ?? [];
+        list.push(m);
+        bySource.set(m.sourcePageId, list);
+      }
+
+      let linkedTotal = 0;
+      for (const [sourcePageId, items] of bySource.entries()) {
+        mutatePage(
+          sourcePageId,
+          (page, hlc) => {
+            const nextBlocks: Record<string, NotionBlock> = { ...page.blocks };
+            let pageChanged = false;
+            for (const item of items) {
+              const trimmedTarget = item.targetPageTitle.trim();
+              if (!trimmedTarget) continue;
+              const termToLink = item.matchedTerm?.trim() || trimmedTarget;
+              const ordered = Object.values(nextBlocks).sort((a, b) => (a.order < b.order ? -1 : 1));
+              const candidateBlocks =
+                item.blockId && nextBlocks[item.blockId]
+                  ? [nextBlocks[item.blockId], ...ordered.filter((b) => b.id !== item.blockId)]
+                  : ordered;
+              for (const blk of candidateBlocks) {
+                if (blk.type === 'code') continue;
+                const nextContent = autoLinkTermInText(blk.content, termToLink, trimmedTarget);
+                if (nextContent !== blk.content) {
+                  nextBlocks[blk.id] = {
+                    ...blk,
+                    content: nextContent,
+                    hlc,
+                  };
+                  pageChanged = true;
+                  linkedTotal += 1;
+                  break;
+                }
+              }
+            }
+            if (!pageChanged) return page;
+            return {
+              ...page,
+              blocks: nextBlocks,
+              updatedAt: Date.now(),
+              hlc,
+            };
+          },
+          { label: `Auto-link ${items.length} mention(s)` }
+        );
+      }
+      return linkedTotal;
+    },
+    [mutatePage]
+  );
+
+  const importPagesBatch = useCallback(
+    (docs: ImportedPagePayload[]): string[] => {
+      if (docs.length === 0) return [];
+      const createdIds: string[] = [];
+      const hlc = nextHlc();
+
+      setWorkspace((prev) => {
+        pushUndoSnapshot(prev.pages, activePageIdRef.current, `Import ${docs.length} document(s)`, false);
+        const nextPages: Record<string, NotionPage> = { ...prev.pages };
+        const rootSiblings = Object.values(nextPages)
+          .filter((p) => p.parentId === null && !p.isTrashed)
+          .sort((a, b) => (a.order < b.order ? -1 : 1));
+        let lastOrder = rootSiblings.length > 0 ? rootSiblings[rootSiblings.length - 1].order : null;
+        const newlyCreated: NotionPage[] = [];
+
+        docs.forEach((doc, idx) => {
+          const id = `page_imp_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
+          const order = generateOrderKey(lastOrder, null);
+          lastOrder = order;
+
+          const blockList =
+            doc.blocks.length > 0
+              ? doc.blocks
+              : [{ type: 'paragraph' as const, content: '' }];
+          const blockOrderKeys = generateSequentialOrderKeys(blockList.length);
+          const blocksRecord: Record<string, NotionBlock> = {};
+          blockList.forEach((b, bIdx) => {
+            const bId = `blk_${id}_${bIdx}`;
+            blocksRecord[bId] = {
+              ...b,
+              id: bId,
+              order: blockOrderKeys[bIdx],
+              hlc,
+            };
+          });
+
+          const database: NotionDatabase | undefined = doc.database
+            ? {
+                ...doc.database,
+                id: doc.database.id || `db_${id}`,
+                hlc,
+              }
+            : undefined;
+
+          const newPage: NotionPage = {
+            id,
+            title: doc.title,
+            icon: doc.icon,
+            cover: null,
+            parentId: null,
+            pageType: doc.pageType,
+            isFavorite: false,
+            isTrashed: false,
+            mcpExposed: true,
+            tags: doc.tags,
+            style: { font: 'sans', smallText: false, fullWidth: doc.pageType === 'database' },
+            blocks: blocksRecord,
+            database,
+            order,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            hlc,
+          };
+
+          nextPages[id] = newPage;
+          createdIds.push(id);
+          newlyCreated.push(newPage);
+        });
+
+        const nextWs: WorkspaceState = {
+          ...prev,
+          pages: nextPages,
+          lastHlc: hlc,
+        };
+        void saveLocalWorkspace(nextWs);
+        syncChannelRef.current?.post({
+          type: 'CRDT_WORKSPACE_UPDATE',
+          deviceId: deviceIdRef.current,
+          senderTabId: tabIdRef.current,
+          state: nextWs,
+        });
+        for (const p of newlyCreated) {
+          void enqueueEncryptedPage(p, nextPages);
+        }
+        return nextWs;
+      });
+
+      if (createdIds.length > 0) {
+        setActivePageId(createdIds[0]);
+      }
+      return createdIds;
+    },
+    [enqueueEncryptedPage, nextHlc, pushUndoSnapshot]
+  );
+
   const toggleOfflineSimulation = useCallback(() => {
     setIsOfflineSimulated((prev) => {
       const next = !prev;
@@ -1656,6 +2160,18 @@ export function useWorkspaceEngine() {
     deleteDatabaseRow,
     addDatabaseProperty,
     attachInlineDatabase,
+    movePageToParent,
+    convertPageToDatabase,
+    quickCaptureToInbox,
+    linkUnlinkedMention,
+    linkAllUnlinkedMentions,
+    importPagesBatch,
+    canUndo: historyMeta.canUndo,
+    canRedo: historyMeta.canRedo,
+    undoCount: historyMeta.undoCount,
+    redoCount: historyMeta.redoCount,
+    undo,
+    redo,
     forceSyncNow: () => flushOutboxAndPull(workspace),
     toggleOfflineSimulation,
     setVaultPassphrase,

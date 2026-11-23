@@ -1,6 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import {
   ArrowUpDown,
+  Calculator,
+  CalendarRange,
   Columns3,
   LayoutGrid,
   List as ListIcon,
@@ -19,6 +21,7 @@ import type {
   PropertyValue,
 } from '../types/notion';
 import { getOrderedRows } from '../lib/crdt';
+import { computeDatabaseRollups, evaluateDatabaseFormula } from '../lib/notionFeatures';
 
 interface DatabaseViewProps {
   database: NotionDatabase;
@@ -50,6 +53,7 @@ export function DatabaseView({
   const [showAddCol, setShowAddCol] = useState(false);
   const [newColName, setNewColName] = useState('');
   const [newColType, setNewColType] = useState<DatabaseProperty['type']>('select');
+  const [newColFormula, setNewColFormula] = useState('if(Done, 100, 0)');
   const [dragRowId, setDragRowId] = useState<string | null>(null);
 
   const titleProp = useMemo(
@@ -87,6 +91,17 @@ export function DatabaseView({
     });
   }, [allRows, searchQuery, sortBy, statusFilter, statusProp]);
 
+  const dateProp = useMemo(
+    () => database.properties.find((p) => p.type === 'date') ?? null,
+    [database.properties]
+  );
+
+  const rollups = useMemo(() => computeDatabaseRollups(database), [database]);
+  const numericSumByProp = useMemo(
+    () => new Map(rollups.numericSums.map((item) => [item.propId, item])),
+    [rollups.numericSums]
+  );
+
   const peekRow = peekRowId ? database.rows[peekRowId] : null;
 
   const handleCreateProperty = (e: React.FormEvent) => {
@@ -95,15 +110,33 @@ export function DatabaseView({
     onAddProperty({
       name: newColName.trim(),
       type: newColType,
-      options: newColType === 'select' || newColType === 'status' ? ['Option A', 'Option B', 'Option C'] : undefined,
-      width: 130,
+      formula: newColType === 'formula' ? newColFormula.trim() || '0' : undefined,
+      options:
+        newColType === 'select' || newColType === 'status'
+          ? ['Option A', 'Option B', 'Option C']
+          : undefined,
+      width: newColType === 'formula' ? 140 : 130,
     });
     setNewColName('');
+    setNewColFormula('if(Done, 100, 0)');
     setShowAddCol(false);
   };
 
   const renderCellEditor = (row: DatabaseRow, prop: DatabaseProperty) => {
     const val = row.properties[prop.id];
+
+    if (prop.type === 'formula') {
+      const evaluated = evaluateDatabaseFormula(prop.formula ?? '', row, database.properties);
+      return (
+        <span
+          title={`Formula: ${prop.formula || '—'}`}
+          className="inline-flex items-center gap-1 font-mono text-[12.5px] font-medium tabular-nums text-[#0F7B6C] dark:text-[#4DAA95]"
+        >
+          <Calculator className="h-3 w-3 opacity-70" />
+          {evaluated === '' ? '—' : String(evaluated)}
+        </span>
+      );
+    }
 
     if (prop.type === 'checkbox') {
       return (
@@ -190,6 +223,7 @@ export function DatabaseView({
               { id: 'board', label: 'Board', icon: <Columns3 className="h-3.5 w-3.5" /> },
               { id: 'list', label: 'List', icon: <ListIcon className="h-3.5 w-3.5" /> },
               { id: 'gallery', label: 'Gallery', icon: <LayoutGrid className="h-3.5 w-3.5" /> },
+              { id: 'timeline', label: 'Timeline', icon: <CalendarRange className="h-3.5 w-3.5" /> },
             ] as const
           ).map((tab) => (
             <button
@@ -347,6 +381,39 @@ export function DatabaseView({
                 ))
               )}
             </tbody>
+            <tfoot>
+              <tr
+                data-testid="database-rollup-row"
+                className="border-t border-black/[0.08] bg-[#FBFBFA] text-[11.5px] text-[#787774] dark:border-white/[0.08] dark:bg-[#1E1E1E] dark:text-[#9B9A97]"
+              >
+                {database.properties.map((prop) => {
+                  const numStat = numericSumByProp.get(prop.id);
+                  let cellText = '';
+                  if (prop.type === 'title') {
+                    cellText = `Rollup · ${rollups.totalRows} items`;
+                  } else if (prop.type === 'checkbox' || prop.type === 'status') {
+                    cellText = `${rollups.completionPercent}% done`;
+                  } else if (numStat) {
+                    cellText = `Σ ${numStat.sum} · avg ${numStat.avg}`;
+                  } else if (prop.type === 'formula') {
+                    cellText = 'fx live';
+                  }
+                  return (
+                    <td
+                      key={prop.id}
+                      className={`border-r border-black/[0.05] px-3 py-1.5 font-mono tabular-nums last:border-r-0 dark:border-white/[0.05] ${
+                        prop.type === 'number' || prop.type === 'formula' ? 'text-right' : ''
+                      }`}
+                    >
+                      {cellText}
+                    </td>
+                  );
+                })}
+                <td className="px-2 py-1.5 text-right font-mono tabular-nums text-[11px]">
+                  {filteredRows.length} rows
+                </td>
+              </tr>
+            </tfoot>
           </table>
 
           {showAddCol && (
@@ -356,6 +423,7 @@ export function DatabaseView({
             >
               <input
                 type="text"
+                data-testid="new-column-name-input"
                 value={newColName}
                 onChange={(e) => setNewColName(e.target.value)}
                 placeholder="Property name..."
@@ -363,6 +431,7 @@ export function DatabaseView({
                 className="h-7 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#252525] dark:text-white"
               />
               <select
+                data-testid="new-column-type-select"
                 value={newColType}
                 onChange={(e) => setNewColType(e.target.value as DatabaseProperty['type'])}
                 className="h-7 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#252525] dark:text-white"
@@ -372,9 +441,21 @@ export function DatabaseView({
                 <option value="number">Number</option>
                 <option value="date">Date</option>
                 <option value="checkbox">Checkbox</option>
+                <option value="formula">Formula (fx)</option>
               </select>
+              {newColType === 'formula' && (
+                <input
+                  type="text"
+                  data-testid="new-column-formula-input"
+                  value={newColFormula}
+                  onChange={(e) => setNewColFormula(e.target.value)}
+                  placeholder="e.g. if(Done, Points * 10, Points * 2) or daysUntil(Due Date)"
+                  className="h-7 min-w-[230px] flex-1 rounded border border-black/[0.12] bg-white px-2 font-mono text-xs text-[#0F7B6C] outline-none dark:border-white/[0.12] dark:bg-[#252525] dark:text-[#4DAA95]"
+                />
+              )}
               <button
                 type="submit"
+                data-testid="submit-add-column-btn"
                 className="h-7 rounded bg-[#37352F] px-2.5 text-xs font-medium text-white dark:bg-[#E6E5E1] dark:text-[#191919]"
               >
                 Add Column
@@ -554,6 +635,100 @@ export function DatabaseView({
               </div>
             </button>
           ))}
+        </div>
+      )}
+
+      {/* VIEW 5: TIMELINE (ROADMAP) VIEW */}
+      {view === 'timeline' && (
+        <div
+          data-testid="database-timeline-view"
+          className="overflow-hidden rounded-lg border border-black/[0.08] bg-white dark:border-white/[0.09] dark:bg-[#1E1E1E]"
+        >
+          {(() => {
+            const parsedItems = filteredRows.map((row, idx) => {
+              const rawDate = dateProp ? String(row.properties[dateProp.id] ?? '') : '';
+              const ts = rawDate ? Date.parse(rawDate) : Number.NaN;
+              const fallbackTs = Date.now() + idx * 3 * 86400 * 1000;
+              return {
+                row,
+                ts: Number.isFinite(ts) ? ts : fallbackTs,
+                hasExplicitDate: Number.isFinite(ts),
+                dateLabel: Number.isFinite(ts) ? rawDate : 'Unscheduled',
+              };
+            });
+            parsedItems.sort((a, b) => a.ts - b.ts);
+            const minTs = parsedItems.length > 0 ? parsedItems[0].ts - 2 * 86400 * 1000 : Date.now();
+            const maxTs =
+              parsedItems.length > 0
+                ? Math.max(parsedItems[parsedItems.length - 1].ts + 4 * 86400 * 1000, minTs + 10 * 86400 * 1000)
+                : minTs + 14 * 86400 * 1000;
+            const span = Math.max(1, maxTs - minTs);
+            const todayPct = Math.max(0, Math.min(100, ((Date.now() - minTs) / span) * 100));
+
+            return (
+              <div>
+                <div className="flex items-center justify-between border-b border-black/[0.07] bg-[#FBFBFA] px-4 py-2 text-xs text-[#787774] dark:border-white/[0.08] dark:bg-[#232323]">
+                  <span className="font-medium text-[#37352F] dark:text-[#E6E5E1]">
+                    Schedule Timeline {dateProp ? `· by ${dateProp.name}` : '· auto-spaced'}
+                  </span>
+                  <span className="font-mono text-[11px] tabular-nums">
+                    {new Date(minTs).toISOString().slice(0, 10)} → {new Date(maxTs).toISOString().slice(0, 10)}
+                  </span>
+                </div>
+                <div className="relative divide-y divide-black/[0.05] dark:divide-white/[0.06]">
+                  {/* Today vertical guideline */}
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-0 bottom-0 z-10 w-px bg-[#2383E2]/45"
+                    style={{ left: `calc(220px + (100% - 220px) * ${todayPct / 100})` }}
+                  />
+                  {parsedItems.length === 0 ? (
+                    <div className="px-4 py-8 text-center text-xs text-[#787774]">
+                      No items in timeline.
+                    </div>
+                  ) : (
+                    parsedItems.map(({ row, ts, dateLabel, hasExplicitDate }) => {
+                      const leftPct = Math.max(1, Math.min(78, ((ts - minTs) / span) * 100));
+                      const statusText = statusProp ? String(row.properties[statusProp.id] ?? '') : '';
+                      const isDone = statusText === 'Shipped' || statusText === 'Done';
+                      return (
+                        <div key={row.id} className="flex items-center">
+                          <button
+                            type="button"
+                            onClick={() => setPeekRowId(row.id)}
+                            className="w-[220px] shrink-0 truncate border-r border-black/[0.06] px-3.5 py-2.5 text-left text-xs font-medium text-[#37352F] hover:bg-black/[0.03] dark:border-white/[0.06] dark:text-[#E6E5E1] dark:hover:bg-white/[0.04]"
+                          >
+                            {String(row.properties[titleProp?.id] ?? 'Untitled')}
+                          </button>
+                          <div className="relative h-10 flex-1 overflow-hidden px-3">
+                            <button
+                              type="button"
+                              onClick={() => setPeekRowId(row.id)}
+                              style={{ left: `${leftPct}%` }}
+                              className={`absolute top-1.5 flex h-7 max-w-[240px] items-center gap-2 rounded-md border px-2.5 text-xs font-medium shadow-2xs transition-colors ${
+                                isDone
+                                  ? 'border-emerald-600/30 bg-emerald-500/12 text-emerald-800 dark:text-emerald-300'
+                                  : hasExplicitDate
+                                    ? 'border-[#2383E2]/35 bg-[#2383E2]/12 text-[#1A5FA8] dark:text-[#7EB9F0]'
+                                    : 'border-black/[0.12] bg-[#F7F6F3] text-[#5C5A54] dark:border-white/[0.14] dark:bg-[#2A2A2A] dark:text-[#C5C4C0]'
+                              }`}
+                            >
+                              <span className="truncate">
+                                {String(row.properties[titleProp?.id] ?? 'Item')}
+                              </span>
+                              <span className="shrink-0 font-mono text-[10px] opacity-75 tabular-nums">
+                                {dateLabel}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            );
+          })()}
         </div>
       )}
 

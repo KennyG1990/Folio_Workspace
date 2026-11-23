@@ -14,6 +14,7 @@ import type {
   ClerkRowFlag,
 } from '../types/notion';
 import { computeAgentOperationsMetrics } from '../lib/agentMetrics';
+import { normalizeThreadTags, suggestHandoffTags } from '../lib/agentAutoTag';
 
 function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -26,7 +27,39 @@ function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
 
 export async function seedDefaultAgentBoard(prisma: PrismaClient): Promise<void> {
   const existingCount = await prisma.agentChannel.count();
-  if (existingCount > 0) return;
+  if (existingCount > 0) {
+    // One-time non-destructive upgrade backfill if threads were created before tagsJson existed
+    const allThreads = await prisma.agentThread.findMany({
+      include: { messages: { select: { bodyMarkdown: true } } },
+    });
+    const anyTagged = allThreads.some((t) => {
+      const parsed = normalizeThreadTags(safeParseJson<string[]>(t.tagsJson, []));
+      return parsed.length > 0;
+    });
+    if (!anyTagged && allThreads.length > 0) {
+      for (const t of allThreads) {
+        const suggestions = suggestHandoffTags({
+          title: t.title,
+          summary: t.summary,
+          kind: t.kind,
+          priority: t.priority,
+          reproSteps: t.reproSteps,
+          acceptanceCriteria: t.acceptanceCriteria,
+          gitBranch: t.gitBranch,
+          filePaths: safeParseJson<string[]>(t.filePathsJson, []),
+          messages: t.messages.map((m) => m.bodyMarkdown),
+        });
+        const topTags = suggestions.slice(0, 2).map((s) => s.tag);
+        if (topTags.length > 0) {
+          await prisma.agentThread.update({
+            where: { id: t.id },
+            data: { tagsJson: JSON.stringify(topTags) },
+          });
+        }
+      }
+    }
+    return;
+  }
 
   const chBackend = await prisma.agentChannel.create({
     data: {
@@ -78,6 +111,7 @@ export async function seedDefaultAgentBoard(prisma: PrismaClient): Promise<void>
       linkedPageId: 'page_rfc',
       gitBranch: 'feat/crdt-delta-compaction',
       filePathsJson: JSON.stringify(['prisma/schema.prisma', 'server.ts', 'src/lib/crdt.ts']),
+      tagsJson: JSON.stringify(['Performance', 'Infrastructure']),
       reproSteps:
         '1. Push 50,000 incremental encrypted ops via /api/sync/push.\n2. Pull from cold device with sinceSeq=0.\n3. Observe snapshot path stays <15ms while delta replay grows linearly.',
       acceptanceCriteria:
@@ -128,6 +162,7 @@ export async function seedDefaultAgentBoard(prisma: PrismaClient): Promise<void>
       linkedPageId: 'page_welcome',
       gitBranch: 'fix/ws-idempotent-opid',
       filePathsJson: JSON.stringify(['src/hooks/useWorkspaceEngine.ts', 'server.ts']),
+      tagsJson: JSON.stringify(['Blocker', 'Bugfix']),
       reproSteps:
         'Disconnect client mid-push, reconnect within 200ms while BroadcastChannel + WebSocket both deliver the same page envelope.',
       acceptanceCriteria:
@@ -179,6 +214,7 @@ export async function seedDefaultAgentBoard(prisma: PrismaClient): Promise<void>
       linkedPageId: 'page_roadmap',
       gitBranch: 'fix/slash-focus-mousedown',
       filePathsJson: JSON.stringify(['src/components/BlockEditor.tsx']),
+      tagsJson: JSON.stringify(['Bugfix', 'Refactor']),
       reproSteps: 'Type `/` in a paragraph block, then click any option in the slash popover on WebKit.',
       acceptanceCriteria: 'Using `onMouseDown={(e) => e.preventDefault()}` preserves textarea selection without flicker.',
       summary: 'Verified `onMouseDown` fix is in place for Slash options; double-check inline formatting toolbar buttons use the same pattern.',
@@ -213,6 +249,7 @@ export async function seedDefaultAgentBoard(prisma: PrismaClient): Promise<void>
       linkedPageId: 'page_vault',
       gitBranch: 'main',
       filePathsJson: JSON.stringify(['src/lib/privacy.ts', 'src/server/aiRouter.ts']),
+      tagsJson: JSON.stringify(['Security', 'Documentation']),
       acceptanceCriteria: 'Emails, IPv4s, Bearer tokens, and FOLIO recovery keys are stripped client-side prior to POST /api/ai/assist.',
       summary: 'Verified via unit tests in `src/lib/privacy.test.ts`. Local rehydration restores original values post-response.',
       createdAt: new Date(now - 10 * hr),
@@ -276,6 +313,7 @@ export async function listAgentThreads(
     agent?: string;
     awaiting?: string;
     verdict?: string;
+    tag?: string;
     includeArchived?: boolean;
     q?: string;
   }
@@ -325,6 +363,7 @@ export async function listAgentThreads(
   const q = filters?.q?.trim().toLowerCase() || '';
   const agent = filters?.agent?.trim().toLowerCase() || '';
   const awaiting = filters?.awaiting?.trim().toLowerCase() || '';
+  const tagFilter = filters?.tag?.trim().toLowerCase() || '';
 
   return threads
     .filter((t) => {
@@ -339,11 +378,16 @@ export async function listAgentThreads(
       if (awaiting && awaiting !== 'all') {
         if (t.awaitingActor.toLowerCase() !== awaiting) return false;
       }
+      if (tagFilter && tagFilter !== 'all') {
+        const threadTags = normalizeThreadTags(safeParseJson<string[]>(t.tagsJson, []));
+        if (!threadTags.some((tg) => tg.toLowerCase() === tagFilter)) return false;
+      }
       if (!q) return true;
       return (
         t.title.toLowerCase().includes(q) ||
         (t.summary || '').toLowerCase().includes(q) ||
         t.filePathsJson.toLowerCase().includes(q) ||
+        t.tagsJson.toLowerCase().includes(q) ||
         t.fromAgent.toLowerCase().includes(q) ||
         t.toAgent.toLowerCase().includes(q) ||
         t.awaitingActor.toLowerCase().includes(q)
@@ -366,6 +410,7 @@ export async function listAgentThreads(
         linkedPageId: t.linkedPageId,
         gitBranch: t.gitBranch,
         filePaths: safeParseJson<string[]>(t.filePathsJson, []),
+        tags: normalizeThreadTags(safeParseJson<string[]>(t.tagsJson, [])),
         reproSteps: t.reproSteps,
         acceptanceCriteria: t.acceptanceCriteria,
         summary: t.summary,
@@ -427,6 +472,21 @@ export async function getAgentThreadDetail(
     createdAt: m.createdAt.toISOString(),
   }));
 
+  const appliedTags = normalizeThreadTags(safeParseJson<string[]>(t.tagsJson, []));
+  const filePaths = safeParseJson<string[]>(t.filePathsJson, []);
+  const appliedLower = new Set(appliedTags.map((tg) => tg.toLowerCase()));
+  const suggestedTags = suggestHandoffTags({
+    title: t.title,
+    summary: t.summary,
+    kind: t.kind,
+    priority: t.priority,
+    reproSteps: t.reproSteps,
+    acceptanceCriteria: t.acceptanceCriteria,
+    gitBranch: t.gitBranch,
+    filePaths,
+    messages: messages.map((m) => m.bodyMarkdown),
+  }).filter((s) => !appliedLower.has(s.tag.toLowerCase()));
+
   return {
     id: t.id,
     channelId: t.channelId,
@@ -441,7 +501,9 @@ export async function getAgentThreadDetail(
     claimedBy: t.claimedBy,
     linkedPageId: t.linkedPageId,
     gitBranch: t.gitBranch,
-    filePaths: safeParseJson<string[]>(t.filePathsJson, []),
+    filePaths,
+    tags: appliedTags,
+    suggestedTags,
     reproSteps: t.reproSteps,
     acceptanceCriteria: t.acceptanceCriteria,
     summary: t.summary,

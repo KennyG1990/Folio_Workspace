@@ -19,11 +19,13 @@ import {
   Link2,
   Loader2,
   MessageSquarePlus,
+  Paperclip,
   Plus,
   Search,
   Send,
   Shield,
   Sparkles,
+  Tag,
   Terminal,
   Trash2,
   Wrench,
@@ -43,7 +45,18 @@ import type {
 } from '../types/notion';
 import { isSafeUrl, parseInlineMarkdown } from '../lib/markdown';
 import { anonymizeText, rehydrateText } from '../lib/privacy';
+import {
+  createOfflineFirstAttachment,
+  readBrowserFileToBase64,
+} from '../lib/attachmentStore';
+import { AttachmentStrip } from './AttachmentStrip';
 import { AgentOperationsView } from './AgentOperationsView';
+import {
+  CANONICAL_HANDOFF_TAGS,
+  filterAndSortThreads,
+  suggestHandoffTags,
+  type ThreadSortMode,
+} from '../lib/agentAutoTag';
 
 interface AgentBoardViewProps {
   pages: Record<string, NotionPage>;
@@ -76,6 +89,24 @@ const STATUS_LABELS: Record<AgentThreadStatus, { label: string; color: string }>
   blocked: { label: 'Blocked', color: 'text-red-700 dark:text-red-400' },
   resolved: { label: 'Resolved', color: 'text-emerald-700 dark:text-emerald-400' },
 };
+
+const TAG_ACCENT_STYLES: Record<string, string> = {
+  Blocker: 'border-red-500/30 bg-red-500/[0.06] text-red-700 dark:text-red-300',
+  Refactor: 'border-purple-500/30 bg-purple-500/[0.06] text-purple-700 dark:text-purple-300',
+  Documentation: 'border-sky-500/30 bg-sky-500/[0.06] text-sky-700 dark:text-sky-300',
+  Security: 'border-amber-500/30 bg-amber-500/[0.06] text-amber-700 dark:text-amber-300',
+  Performance: 'border-emerald-500/30 bg-emerald-500/[0.06] text-emerald-700 dark:text-emerald-300',
+  Bugfix: 'border-orange-500/30 bg-orange-500/[0.06] text-orange-700 dark:text-orange-300',
+  Infrastructure: 'border-slate-500/30 bg-slate-500/[0.06] text-slate-700 dark:text-slate-300',
+  'API/MCP': 'border-indigo-500/30 bg-indigo-500/[0.06] text-indigo-700 dark:text-indigo-300',
+};
+
+function getTagStyle(tag: string): string {
+  return (
+    TAG_ACCENT_STYLES[tag] ||
+    'border-black/[0.12] bg-black/[0.03] text-[#5A5852] dark:border-white/[0.14] dark:bg-white/[0.05] dark:text-[#C8C7C3]'
+  );
+}
 
 function renderMarkdownLines(md: string) {
   return md.split('\n').map((line, i) => {
@@ -146,11 +177,15 @@ export function AgentBoardView({
   const [selectedChannelId, setSelectedChannelId] = useState<string>('all');
   const [kindFilter, setKindFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [tagFilter, setTagFilter] = useState<string>('all');
+  const [sortBy, setSortBy] = useState<ThreadSortMode>('recent');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [threadDetail, setThreadDetail] = useState<AgentThreadRecord | null>(null);
   const [loadingList, setLoadingList] = useState<boolean>(true);
   const [loadingDetail, setLoadingDetail] = useState<boolean>(false);
+  const [autoTaggingBoard, setAutoTaggingBoard] = useState<boolean>(false);
+  const [autoTagStatusMsg, setAutoTagStatusMsg] = useState<string>('');
 
   // Create Channel inline form
   const [showNewChannel, setShowNewChannel] = useState(false);
@@ -171,6 +206,8 @@ export function AgentBoardView({
   const [ntRepro, setNtRepro] = useState('');
   const [ntCriteria, setNtCriteria] = useState('');
   const [ntBody, setNtBody] = useState('');
+  const [ntSelectedTags, setNtSelectedTags] = useState<string[]>([]);
+  const [ntStagedFiles, setNtStagedFiles] = useState<File[]>([]);
   const [ntSubmitting, setNtSubmitting] = useState(false);
 
   // Reply Composer state
@@ -178,6 +215,7 @@ export function AgentBoardView({
   const [replyProvider, setReplyProvider] = useState<AgentProviderRole>('codex');
   const [replyType, setReplyType] = useState<AgentMessageType>('comment');
   const [replyHandoffTo, setReplyHandoffTo] = useState('');
+  const [replyStagedFiles, setReplyStagedFiles] = useState<File[]>([]);
   const [replyArtifactKind, setReplyArtifactKind] = useState<AgentArtifact['kind']>('diff');
   const [replyArtifactLabel, setReplyArtifactLabel] = useState('');
   const [replyArtifactContent, setReplyArtifactContent] = useState('');
@@ -307,6 +345,8 @@ export function AgentBoardView({
           linkedPageId: ntLinkedPageId || null,
           gitBranch: ntBranch.trim() || null,
           filePaths,
+          tags: ntSelectedTags.length > 0 ? ntSelectedTags : undefined,
+          autoTag: true,
           reproSteps: ntRepro.trim() || null,
           acceptanceCriteria: ntCriteria.trim() || null,
           bodyMarkdown: ntBody.trim(),
@@ -314,6 +354,21 @@ export function AgentBoardView({
       });
       if (res.ok) {
         const data = await res.json();
+        const createdThreadId = data.thread?.id as string | undefined;
+        if (createdThreadId && ntStagedFiles.length > 0) {
+          for (const file of ntStagedFiles) {
+            const { contentBase64 } = await readBrowserFileToBase64(file);
+            await createOfflineFirstAttachment({
+              targetType: 'thread',
+              targetId: createdThreadId,
+              fileName: file.name,
+              mimeType: file.type || undefined,
+              contentBase64,
+              uploadedBy: ntFromAgent.trim() || 'workspace-user',
+              uploaderType: senderRole === 'human' ? 'user' : 'agent',
+            });
+          }
+        }
         setShowNewThreadModal(false);
         setNtTitle('');
         setNtBranch('');
@@ -321,14 +376,118 @@ export function AgentBoardView({
         setNtRepro('');
         setNtCriteria('');
         setNtBody('');
+        setNtSelectedTags([]);
+        setNtStagedFiles([]);
         await loadChannelsAndThreads();
-        if (data.thread?.id) {
-          setSelectedThreadId(data.thread.id);
+        if (createdThreadId) {
+          setSelectedThreadId(createdThreadId);
           setThreadDetail(data.thread);
         }
       }
     } finally {
       setNtSubmitting(false);
+    }
+  };
+
+  const displayedThreads = useMemo(
+    () => filterAndSortThreads(threads, { tagFilter, sortBy }),
+    [threads, tagFilter, sortBy]
+  );
+
+  const availableTags = useMemo(() => {
+    const set = new Set<string>(CANONICAL_HANDOFF_TAGS);
+    for (const t of threads) {
+      for (const tg of t.tags ?? []) set.add(tg);
+    }
+    return Array.from(set);
+  }, [threads]);
+
+  // Live auto-tag suggestions while composing a new handoff thread
+  const ntSuggestedTags = useMemo(() => {
+    if (!showNewThreadModal) return [];
+    const files = ntFiles
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return suggestHandoffTags({
+      title: ntTitle,
+      kind: ntKind,
+      priority: ntPriority,
+      gitBranch: ntBranch,
+      filePaths: files,
+      reproSteps: ntRepro,
+      acceptanceCriteria: ntCriteria,
+      messages: [ntBody],
+    });
+  }, [
+    showNewThreadModal,
+    ntTitle,
+    ntKind,
+    ntPriority,
+    ntBranch,
+    ntFiles,
+    ntRepro,
+    ntCriteria,
+    ntBody,
+  ]);
+
+  // Live auto-tag suggestions triggered by reply composer text
+  const replySuggestedTags = useMemo(() => {
+    if (!threadDetail || replyBody.trim().length < 8) return [];
+    const existing = new Set((threadDetail.tags ?? []).map((tg) => tg.toLowerCase()));
+    return suggestHandoffTags({
+      messages: [replyBody],
+    }).filter((s) => !existing.has(s.tag.toLowerCase()));
+  }, [threadDetail, replyBody]);
+
+  const handleToggleThreadTag = async (tag: string) => {
+    if (!threadDetail) return;
+    const current = threadDetail.tags ?? [];
+    const exists = current.some((tg) => tg.toLowerCase() === tag.toLowerCase());
+    const next = exists
+      ? current.filter((tg) => tg.toLowerCase() !== tag.toLowerCase())
+      : [...current, tag];
+    await handlePatchThread({ tags: next });
+  };
+
+  const handleScanThreadAutoTags = async () => {
+    if (!threadDetail) return;
+    setAutoTaggingBoard(true);
+    try {
+      const res = await fetch(`/api/agents/threads/${threadDetail.id}/auto-tag`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apply: true }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.thread) setThreadDetail(data.thread);
+        setAutoTagStatusMsg(
+          `Applied ${(data.appliedTags ?? []).length} tag(s) after scanning thread messages.`
+        );
+        await loadChannelsAndThreads();
+      }
+    } finally {
+      setAutoTaggingBoard(false);
+    }
+  };
+
+  const handleAutoTagAllThreads = async () => {
+    setAutoTaggingBoard(true);
+    try {
+      const res = await fetch('/api/agents/auto-tag-all', { method: 'POST' });
+      if (res.ok) {
+        const data = await res.json();
+        setAutoTagStatusMsg(
+          data.updatedCount > 0
+            ? `Auto-tagged ${data.updatedCount} handoff thread${data.updatedCount === 1 ? '' : 's'} across the board.`
+            : 'All active handoff threads already have up-to-date category tags.'
+        );
+        await loadChannelsAndThreads();
+        if (selectedThreadId) await loadThreadDetail(selectedThreadId);
+      }
+    } finally {
+      setAutoTaggingBoard(false);
     }
   };
 
@@ -359,11 +518,26 @@ export function AgentBoardView({
       });
       if (res.ok) {
         const data = await res.json();
+        if (replyStagedFiles.length > 0) {
+          for (const file of replyStagedFiles) {
+            const { contentBase64 } = await readBrowserFileToBase64(file);
+            await createOfflineFirstAttachment({
+              targetType: 'thread',
+              targetId: threadDetail.id,
+              fileName: file.name,
+              mimeType: file.type || undefined,
+              contentBase64,
+              uploadedBy: replySender.trim() || 'workspace-user',
+              uploaderType: replyProvider === 'human' ? 'user' : 'agent',
+            });
+          }
+        }
         setThreadDetail(data.thread);
         setReplyBody('');
         setReplyHandoffTo('');
         setReplyArtifactLabel('');
         setReplyArtifactContent('');
+        setReplyStagedFiles([]);
         setShowArtifactInput(false);
         await loadChannelsAndThreads();
       }
@@ -376,7 +550,7 @@ export function AgentBoardView({
     patch: Partial<
       Pick<
         AgentThreadRecord,
-        'status' | 'claimedBy' | 'toAgent' | 'priority' | 'awaitingActor' | 'verdict' | 'lastCommitSha'
+        'status' | 'claimedBy' | 'toAgent' | 'priority' | 'awaitingActor' | 'verdict' | 'lastCommitSha' | 'tags'
       >
     >
   ) => {
@@ -716,10 +890,50 @@ export function AgentBoardView({
             <option value="blocked">Blocked</option>
             <option value="resolved">Resolved</option>
           </select>
+          <select
+            aria-label="Filter by category tag"
+            data-testid="agent-board-tag-filter"
+            value={tagFilter}
+            onChange={(e) => setTagFilter(e.target.value)}
+            className="h-7.5 rounded-md border border-black/[0.1] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#191919] dark:text-white"
+          >
+            <option value="all">All Tags</option>
+            {availableTags.map((tg) => (
+              <option key={tg} value={tg}>
+                #{tg}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="Sort agent threads"
+            data-testid="agent-board-sort-select"
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as ThreadSortMode)}
+            className="h-7.5 rounded-md border border-black/[0.1] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#191919] dark:text-white"
+          >
+            <option value="recent">Sort: Recent</option>
+            <option value="tag">Sort: Category Tag</option>
+            <option value="priority">Sort: Priority</option>
+            <option value="status">Sort: Status</option>
+          </select>
+          <button
+            type="button"
+            data-testid="agent-board-autotag-all-btn"
+            disabled={autoTaggingBoard}
+            onClick={() => void handleAutoTagAllThreads()}
+            className="flex h-7.5 shrink-0 items-center gap-1 rounded-md border border-[#2383E2]/35 bg-[#2383E2]/[0.06] px-2.5 text-xs font-medium whitespace-nowrap text-[#2383E2] transition-colors hover:bg-[#2383E2]/15 disabled:opacity-50 dark:text-[#68A8F0]"
+          >
+            {autoTaggingBoard ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <Tag className="h-3 w-3" />
+            )}
+            Auto-Tag Board
+          </button>
           <button
             type="button"
             onClick={() => setIncludeArchived((v) => !v)}
-            className={`flex h-7.5 items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors ${
+            className={`flex h-7.5 shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-medium whitespace-nowrap transition-colors ${
               includeArchived
                 ? 'border-[#2383E2] bg-[#2383E2]/10 text-[#2383E2]'
                 : 'border-black/[0.1] bg-white text-[#5A5852] dark:border-white/[0.12] dark:bg-[#191919] dark:text-[#A5A4A0]'
@@ -730,6 +944,22 @@ export function AgentBoardView({
           </button>
         </div>
       </div>
+
+      {autoTagStatusMsg && (
+        <div className="flex items-center justify-between border-b border-[#2383E2]/20 bg-[#2383E2]/[0.06] px-6 py-1.5 text-xs text-[#2383E2] dark:text-[#7BB8F7]">
+          <span className="flex items-center gap-1.5">
+            <Tag className="h-3.5 w-3.5" />
+            {autoTagStatusMsg}
+          </span>
+          <button
+            type="button"
+            onClick={() => setAutoTagStatusMsg('')}
+            className="text-[11px] opacity-75 hover:opacity-100"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Inline Create Channel Bar */}
       {showNewChannel && (
@@ -776,13 +1006,13 @@ export function AgentBoardView({
             <div className="flex items-center gap-2 p-6 text-xs text-[#787774]">
               <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading agent handoff threads...
             </div>
-          ) : threads.length === 0 ? (
+          ) : displayedThreads.length === 0 ? (
             <div className="p-6 text-center text-xs text-[#787774]">
               No threads match the active filters. Create a new handoff or clear filters.
             </div>
           ) : (
             <div className="divide-y divide-black/[0.06] dark:divide-white/[0.07]">
-              {threads.map((t) => {
+              {displayedThreads.map((t) => {
                 const isSelected = selectedThreadId === t.id;
                 const kindMeta = KIND_LABELS[t.kind] ?? KIND_LABELS.note;
                 const statusMeta = STATUS_LABELS[t.status] ?? STATUS_LABELS.open;
@@ -806,6 +1036,18 @@ export function AgentBoardView({
                     <div className="mt-1 line-clamp-2 text-[13.5px] font-semibold leading-snug text-[#37352F] dark:text-[#ECEBE8]">
                       {t.title}
                     </div>
+                    {(t.tags ?? []).length > 0 && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                        {t.tags.map((tg) => (
+                          <span
+                            key={tg}
+                            className={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium leading-none ${getTagStyle(tg)}`}
+                          >
+                            #{tg}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     <div className="mt-1.5 flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-[#787774] dark:text-[#9B9A97]">
                       <span>{t.fromAgent}</span>
                       <ArrowRight className="h-3 w-3 opacity-60" />
@@ -926,8 +1168,73 @@ export function AgentBoardView({
                   </div>
                 </div>
 
+                {/* Auto-Tagging & Category Strip */}
+                <div
+                  data-testid="thread-autotag-bar"
+                  className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-black/[0.06] pt-2.5 text-xs dark:border-white/[0.07]"
+                >
+                  <span className="inline-flex items-center gap-1 font-mono text-[11px] text-[#787774]">
+                    <Tag className="h-3 w-3" />
+                    Tags:
+                  </span>
+                  {(threadDetail.tags ?? []).length === 0 ? (
+                    <span className="text-[11px] italic text-[#9B9A97]">Untagged</span>
+                  ) : (
+                    threadDetail.tags.map((tg) => (
+                      <span
+                        key={tg}
+                        className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[11px] font-medium ${getTagStyle(tg)}`}
+                      >
+                        #{tg}
+                        <button
+                          type="button"
+                          aria-label={`Remove tag ${tg}`}
+                          onClick={() => void handleToggleThreadTag(tg)}
+                          className="opacity-65 hover:opacity-100"
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </button>
+                      </span>
+                    ))
+                  )}
+
+                  {(threadDetail.suggestedTags ?? []).length > 0 && (
+                    <>
+                      <span className="mx-1 text-[#C4C3BE] dark:text-[#4A4A48]" aria-hidden="true">|</span>
+                      <span className="text-[11px] text-[#787774]">Suggested:</span>
+                      {threadDetail.suggestedTags!.slice(0, 3).map((s) => (
+                        <button
+                          key={s.tag}
+                          type="button"
+                          data-testid={`apply-suggested-tag-${s.tag.toLowerCase().replace(/[^a-z0-9]/g, '-')}`}
+                          title={`${s.reason} (matched: ${s.matchedTerms.join(', ')})`}
+                          onClick={() => void handleToggleThreadTag(s.tag)}
+                          className="inline-flex items-center gap-1 rounded border border-dashed border-[#2383E2]/45 bg-[#2383E2]/[0.05] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[#2383E2] transition-colors hover:bg-[#2383E2]/15 dark:text-[#68A8F0]"
+                        >
+                          <Plus className="h-2.5 w-2.5" />
+                          {s.tag}
+                          <span className="tabular-nums opacity-70">
+                            {Math.round(s.confidence * 100)}%
+                          </span>
+                        </button>
+                      ))}
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    data-testid="thread-rescan-autotags-btn"
+                    disabled={autoTaggingBoard}
+                    onClick={() => void handleScanThreadAutoTags()}
+                    className="ml-auto inline-flex h-6 shrink-0 items-center gap-1 rounded border border-black/[0.1] px-2 text-[11px] font-medium whitespace-nowrap text-[#5A5852] hover:bg-black/[0.04] dark:border-white/[0.12] dark:text-[#B4B3AE] dark:hover:bg-white/[0.06]"
+                  >
+                    <Sparkles className="h-2.5 w-2.5 text-[#2383E2]" />
+                    Scan Messages
+                  </button>
+                </div>
+
                 {/* Structured SWE Metadata Strip */}
-                <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[#5A5852] dark:text-[#B4B3AE]">
+                <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[#5A5852] dark:text-[#B4B3AE]">
                   <span className="flex items-center gap-1 font-mono">
                     <span className="text-[#787774]">Route:</span>
                     <span>{threadDetail.fromAgent}</span>
@@ -1078,10 +1385,20 @@ export function AgentBoardView({
                     )}
                   </div>
                 )}
+
+                {/* Scrollable Chronological Message Feed + Thread Attachments */}
               </div>
 
-              {/* Scrollable Chronological Message Feed */}
               <div className="flex-1 space-y-4 overflow-y-auto px-6 py-4">
+                <AttachmentStrip
+                  targetType="thread"
+                  targetId={threadDetail.id}
+                  wsEventTick={wsEventTick}
+                  defaultUploaderName={replySender}
+                  defaultUploaderType={replyProvider === 'human' ? 'user' : 'agent'}
+                  heading="Attachments & Agent Error Reports"
+                />
+
                 {(threadDetail.messages ?? []).map((msg) => (
                   <div
                     key={msg.id}
@@ -1193,6 +1510,25 @@ export function AgentBoardView({
                   </div>
 
                   <div className="flex items-center gap-2">
+                    <label className="flex h-7 cursor-pointer items-center gap-1 rounded border border-black/[0.1] px-2 text-[11px] font-medium text-[#5A5852] hover:bg-black/[0.04] dark:border-white/[0.12] dark:text-[#B4B3AE] dark:hover:bg-white/[0.06]">
+                      <Paperclip className="h-3 w-3" />
+                      <span>
+                        {replyStagedFiles.length > 0
+                          ? `${replyStagedFiles.length} file${replyStagedFiles.length > 1 ? 's' : ''}`
+                          : 'Attach File'}
+                      </span>
+                      <input
+                        type="file"
+                        multiple
+                        className="hidden"
+                        onChange={(e) => {
+                          if (e.target.files) {
+                            setReplyStagedFiles((prev) => [...prev, ...Array.from(e.target.files!)]);
+                          }
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
                     <button
                       type="button"
                       onClick={() => setShowArtifactInput((v) => !v)}
@@ -1248,6 +1584,50 @@ export function AgentBoardView({
                       placeholder="Optional snippet, stack trace, or unified diff..."
                       className="rounded border border-black/[0.12] bg-transparent p-2 font-mono text-xs outline-none sm:col-span-4 dark:border-white/[0.14]"
                     />
+                  </div>
+                )}
+
+                {replyStagedFiles.length > 0 && (
+                  <div className="mb-2 flex flex-wrap items-center gap-1.5">
+                    {replyStagedFiles.map((f, idx) => (
+                      <span
+                        key={`${f.name}-${idx}`}
+                        className="inline-flex items-center gap-1 rounded border border-black/[0.1] bg-white px-2 py-0.5 font-mono text-[11px] text-[#37352F] dark:border-white/[0.12] dark:bg-[#191919] dark:text-[#E6E5E1]"
+                      >
+                        <Paperclip className="h-2.5 w-2.5 text-[#787774]" />
+                        {f.name}
+                        <button
+                          type="button"
+                          aria-label={`Remove staged file ${f.name}`}
+                          onClick={() =>
+                            setReplyStagedFiles((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          className="text-[#787774] hover:text-red-500"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {replySuggestedTags.length > 0 && (
+                  <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className="inline-flex items-center gap-1 text-[#787774]">
+                      <Tag className="h-3 w-3 text-[#2383E2]" />
+                      Auto-detected from reply:
+                    </span>
+                    {replySuggestedTags.slice(0, 3).map((s) => (
+                      <button
+                        key={s.tag}
+                        type="button"
+                        onClick={() => void handleToggleThreadTag(s.tag)}
+                        className="inline-flex items-center gap-1 rounded border border-dashed border-[#2383E2]/45 bg-[#2383E2]/[0.06] px-1.5 py-0.5 font-mono text-[11px] text-[#2383E2] hover:bg-[#2383E2]/15 dark:text-[#68A8F0]"
+                      >
+                        <Plus className="h-2.5 w-2.5" />
+                        Add #{s.tag}
+                      </button>
+                    ))}
                   </div>
                 )}
 
@@ -1454,6 +1834,132 @@ export function AgentBoardView({
                   placeholder="Detail the state of work, decisions made, frictions encountered, and exact next step..."
                   className="w-full rounded-md border border-black/[0.12] bg-transparent p-2.5 text-xs leading-relaxed outline-none focus:border-[#2383E2] dark:border-white/[0.14]"
                 />
+              </div>
+
+              {/* Live Auto-Tag Suggestions & Category Selector */}
+              <div
+                data-testid="new-handoff-autotag-box"
+                className="rounded-md border border-black/[0.08] bg-[#FBFBFA] p-3 dark:border-white/[0.09] dark:bg-[#242424]"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#37352F] dark:text-white">
+                    <Tag className="h-3.5 w-3.5 text-[#2383E2]" />
+                    Auto-Suggested Category Tags
+                  </span>
+                  <span className="text-[11px] text-[#787774]">
+                    {ntSelectedTags.length > 0
+                      ? `${ntSelectedTags.length} selected`
+                      : 'Top matches applied automatically on submit'}
+                  </span>
+                </div>
+
+                {ntSuggestedTags.length > 0 ? (
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    {ntSuggestedTags.map((s) => {
+                      const active = ntSelectedTags.includes(s.tag);
+                      return (
+                        <button
+                          key={s.tag}
+                          type="button"
+                          data-testid={`modal-suggested-tag-${s.tag.toLowerCase().replace(/[^a-z0-9]/g, '-')}`}
+                          title={`${s.reason} (${s.matchedTerms.join(', ')})`}
+                          onClick={() =>
+                            setNtSelectedTags((prev) =>
+                              prev.includes(s.tag)
+                                ? prev.filter((x) => x !== s.tag)
+                                : [...prev, s.tag]
+                            )
+                          }
+                          className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] font-medium transition-colors ${
+                            active
+                              ? 'border-[#2383E2] bg-[#2383E2] text-white'
+                              : 'border-[#2383E2]/40 bg-[#2383E2]/[0.06] text-[#2383E2] hover:bg-[#2383E2]/15 dark:text-[#68A8F0]'
+                          }`}
+                        >
+                          {active ? <Check className="h-2.5 w-2.5" /> : <Plus className="h-2.5 w-2.5" />}
+                          {s.tag}
+                          <span className="tabular-nums opacity-75">
+                            {Math.round(s.confidence * 100)}%
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="mt-1.5 text-[11px] text-[#787774]">
+                    Type a title or handoff message (e.g. blocker, refactor, documentation, security) to scan for suggested tags.
+                  </p>
+                )}
+
+                <div className="mt-2 flex flex-wrap items-center gap-1 border-t border-black/[0.06] pt-2 dark:border-white/[0.07]">
+                  <span className="mr-1 text-[10.5px] text-[#787774]">All categories:</span>
+                  {CANONICAL_HANDOFF_TAGS.map((tg) => {
+                    const active = ntSelectedTags.includes(tg);
+                    return (
+                      <button
+                        key={tg}
+                        type="button"
+                        onClick={() =>
+                          setNtSelectedTags((prev) =>
+                            prev.includes(tg) ? prev.filter((x) => x !== tg) : [...prev, tg]
+                          )
+                        }
+                        className={`rounded border px-1.5 py-0.5 font-mono text-[10.5px] transition-colors ${
+                          active
+                            ? 'border-[#37352F] bg-[#37352F] text-white dark:border-[#E6E5E1] dark:bg-[#E6E5E1] dark:text-[#191919]'
+                            : 'border-black/[0.09] text-[#5A5852] hover:bg-black/[0.04] dark:border-white/[0.1] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06]'
+                        }`}
+                      >
+                        #{tg}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs text-[#787774]">
+                  Attach Files or Error Reports (optional)
+                </label>
+                <div className="flex flex-wrap items-center gap-2 rounded-md border border-dashed border-black/[0.14] p-2.5 dark:border-white/[0.16]">
+                  <label className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded border border-black/[0.12] bg-[#F7F6F3] px-2.5 text-xs font-medium text-[#37352F] hover:bg-black/[0.06] dark:border-white/[0.14] dark:bg-[#252525] dark:text-white">
+                    <Paperclip className="h-3.5 w-3.5" />
+                    Choose files
+                    <input
+                      type="file"
+                      multiple
+                      className="hidden"
+                      onChange={(e) => {
+                        if (e.target.files) {
+                          setNtStagedFiles((prev) => [...prev, ...Array.from(e.target.files!)]);
+                        }
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                  {ntStagedFiles.length === 0 ? (
+                    <span className="text-[11px] text-[#787774]">
+                      Logs, crash dumps, JSON payloads, diffs, or screenshots (up to 5 MB each)
+                    </span>
+                  ) : (
+                    ntStagedFiles.map((f, i) => (
+                      <span
+                        key={`${f.name}-${i}`}
+                        className="inline-flex items-center gap-1 rounded border border-black/[0.1] px-2 py-0.5 font-mono text-[11px]"
+                      >
+                        {f.name}
+                        <button
+                          type="button"
+                          aria-label={`Remove ${f.name}`}
+                          onClick={() => setNtStagedFiles((prev) => prev.filter((_, idx) => idx !== i))}
+                          className="text-[#787774] hover:text-red-500"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))
+                  )}
+                </div>
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-2">

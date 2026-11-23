@@ -1,10 +1,13 @@
 import type {
+  ActivityHeatmapCell,
+  AgentActivityHeatmap,
   AgentMetricsWindow,
   AgentOperationsMetrics,
   AgentPerformanceStat,
   AgentProviderRole,
   AgentThreadStatus,
   ChannelHealthStat,
+  DowntimeWindow,
   HandoffRouteStat,
   LatencyDataPoint,
 } from '../types/notion';
@@ -444,6 +447,8 @@ export function computeAgentOperationsMetrics(
       ? Math.round(apiLatenciesMs.reduce((acc, v) => acc + v, 0) / apiLatenciesMs.length)
       : null;
 
+  const activityHeatmap = computeActivityHeatmap(filteredThreads, filteredAuditLogs);
+
   return {
     generatedAt: new Date(nowMs).toISOString(),
     window,
@@ -466,6 +471,188 @@ export function computeAgentOperationsMetrics(
     latencySeries,
     channels,
     routes,
+    activityHeatmap,
+  };
+}
+
+const HEATMAP_DAY_LABELS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'] as const;
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+function formatHourRange(startHour: number, endHour: number): string {
+  const nextHour = (endHour + 1) % 24;
+  return `${pad2(startHour)}:00–${pad2(nextHour)}:00 UTC`;
+}
+
+/**
+ * Builds a 7x24 Day-of-Week x Hour-of-Day activity heatmap from agent handoffs,
+ * replies, and MCP/API audit calls, plus peak workload and downtime window detection.
+ */
+export function computeActivityHeatmap(
+  threads: MetricsThreadInput[],
+  auditLogs: MetricsAuditLogInput[]
+): AgentActivityHeatmap {
+  const cells: ActivityHeatmapCell[] = [];
+  const agentCountsPerCell: Array<Map<string, number>> = [];
+
+  for (let dayIndex = 0; dayIndex < 7; dayIndex += 1) {
+    for (let hour = 0; hour < 24; hour += 1) {
+      cells.push({
+        dayIndex,
+        dayLabel: HEATMAP_DAY_LABELS[dayIndex],
+        hour,
+        totalCount: 0,
+        handoffCount: 0,
+        messageCount: 0,
+        apiCount: 0,
+        topAgent: null,
+      });
+      agentCountsPerCell.push(new Map<string, number>());
+    }
+  }
+
+  const recordEvent = (
+    rawDate: Date | string,
+    kind: 'handoff' | 'message' | 'api',
+    agentName: string | null | undefined
+  ) => {
+    const ms = toMs(rawDate);
+    if (!Number.isFinite(ms) || ms <= 0) return;
+    const d = new Date(ms);
+    const dayIndex = (d.getUTCDay() + 6) % 7; // Mon=0 .. Sun=6
+    const hour = d.getUTCHours();
+    const idx = dayIndex * 24 + hour;
+    const cell = cells[idx];
+    if (!cell) return;
+
+    cell.totalCount += 1;
+    if (kind === 'handoff') cell.handoffCount += 1;
+    else if (kind === 'message') cell.messageCount += 1;
+    else cell.apiCount += 1;
+
+    const cleanAgent = (agentName || '').trim();
+    if (cleanAgent && cleanAgent !== 'any') {
+      const map = agentCountsPerCell[idx];
+      map.set(cleanAgent, (map.get(cleanAgent) ?? 0) + 1);
+    }
+  };
+
+  for (const thread of threads) {
+    recordEvent(thread.createdAt, 'handoff', thread.fromAgent);
+    for (const msg of thread.messages) {
+      recordEvent(msg.createdAt, 'message', msg.senderAgent);
+    }
+  }
+
+  for (const log of auditLogs) {
+    recordEvent(log.createdAt, 'api', log.provider);
+  }
+
+  let maxTotalCount = 0;
+  let maxHandoffCount = 0;
+  let maxApiCount = 0;
+  let totalEvents = 0;
+  let peakCell: ActivityHeatmapCell | null = null;
+
+  const hourlyAggregate = new Array<number>(24).fill(0);
+
+  for (let i = 0; i < cells.length; i += 1) {
+    const cell = cells[i];
+    // Resolve topAgent for each cell
+    const agentMap = agentCountsPerCell[i];
+    let topAgent: string | null = null;
+    let topCount = 0;
+    for (const [agent, cnt] of agentMap.entries()) {
+      if (cnt > topCount) {
+        topCount = cnt;
+        topAgent = agent;
+      }
+    }
+    cell.topAgent = topAgent;
+
+    const handoffPlusMsg = cell.handoffCount + cell.messageCount;
+    if (cell.totalCount > maxTotalCount) maxTotalCount = cell.totalCount;
+    if (handoffPlusMsg > maxHandoffCount) maxHandoffCount = handoffPlusMsg;
+    if (cell.apiCount > maxApiCount) maxApiCount = cell.apiCount;
+    totalEvents += cell.totalCount;
+    hourlyAggregate[cell.hour] += cell.totalCount;
+
+    if (cell.totalCount > 0 && (!peakCell || cell.totalCount > peakCell.totalCount)) {
+      peakCell = cell;
+    }
+  }
+
+  // Busiest hour of day across all days
+  let busiestHourOfDay: { hour: number; count: number; label: string } | null = null;
+  let activeHourBuckets = 0;
+  for (let h = 0; h < 24; h += 1) {
+    if (hourlyAggregate[h] > 0) {
+      activeHourBuckets += 1;
+      if (!busiestHourOfDay || hourlyAggregate[h] > busiestHourOfDay.count) {
+        busiestHourOfDay = {
+          hour: h,
+          count: hourlyAggregate[h],
+          label: formatHourRange(h, h),
+        };
+      }
+    }
+  }
+
+  // Detect contiguous zero-activity downtime spans across the 24-hour clock
+  const downtimeWindows: DowntimeWindow[] = [];
+  if (totalEvents > 0 && activeHourBuckets < 24) {
+    let h = 0;
+    while (h < 24) {
+      if (hourlyAggregate[h] === 0) {
+        const start = h;
+        while (h < 24 && hourlyAggregate[h] === 0) {
+          h += 1;
+        }
+        const end = h - 1;
+        const durationHours = end - start + 1;
+        downtimeWindows.push({
+          startHour: start,
+          endHour: end,
+          durationHours,
+          label: formatHourRange(start, end),
+        });
+      } else {
+        h += 1;
+      }
+    }
+    // Merge midnight wrap-around downtime span (e.g. 22:00..23:59 + 00:00..04:59)
+    if (
+      downtimeWindows.length >= 2 &&
+      downtimeWindows[0].startHour === 0 &&
+      downtimeWindows[downtimeWindows.length - 1].endHour === 23
+    ) {
+      const first = downtimeWindows.shift()!;
+      const last = downtimeWindows.pop()!;
+      const mergedDuration = last.durationHours + first.durationHours;
+      downtimeWindows.push({
+        startHour: last.startHour,
+        endHour: first.endHour,
+        durationHours: mergedDuration,
+        label: formatHourRange(last.startHour, first.endHour),
+      });
+    }
+    downtimeWindows.sort((a, b) => b.durationHours - a.durationHours);
+  }
+
+  return {
+    cells,
+    maxTotalCount,
+    maxHandoffCount,
+    maxApiCount,
+    totalEvents,
+    peakCell,
+    busiestHourOfDay,
+    downtimeWindows,
+    longestDowntime: downtimeWindows[0] ?? null,
+    activeHourBuckets,
+    idleHourBuckets: 24 - activeHourBuckets,
   };
 }
 

@@ -168,6 +168,7 @@ model AgentThread {
   linkedPageId       String?
   gitBranch          String?
   filePathsJson      String         @default("[]")
+  tagsJson           String         @default("[]")
   reproSteps           String?
   acceptanceCriteria   String?
   summary              String?
@@ -739,6 +740,109 @@ model AgentAuditTrail {
   @@index([environment, createdAt])
   @@index([protocol, createdAt])
   @@index([seq])
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Knowledge Encrypted Public Snapshots (Key stays strictly in URL #hash)
+// ---------------------------------------------------------------------------
+
+model PublicEncryptedSnapshot {
+  id            String    @id @default(cuid())
+  slug          String    @unique
+  titleHint     String    @default("Encrypted Folio Document")
+  ciphertextB64 String
+  ivB64         String
+  expiresAt     DateTime?
+  viewCount     Int       @default(0)
+  createdAt     DateTime  @default(now())
+
+  @@index([expiresAt])
+}
+
+// ---------------------------------------------------------------------------
+// File Attachments for Posts, Pages, Agent Board Threads & Replies
+// ---------------------------------------------------------------------------
+
+model PostAttachment {
+  id            String   @id @default(cuid())
+  clientTempId  String?
+  targetType    String   // thread | message | page
+  targetId      String
+  fileName      String
+  mimeType      String   @default("application/octet-stream")
+  sizeBytes     Int
+  sha256        String
+  category      String   @default("file") // error_report | log | diff | screenshot | data | file
+  description   String   @default("")
+  uploadedBy    String   @default("workspace-user")
+  uploaderType  String   @default("user") // user | agent
+  contentBase64 String
+  createdAt     DateTime @default(now())
+
+  @@index([targetType, targetId, createdAt])
+  @@index([clientTempId])
+}
+
+// ---------------------------------------------------------------------------
+// Native Karpathy LLM Wiki (3-Layer: Immutable Raw Sources, Wiki Articles, Schema + Log)
+// ---------------------------------------------------------------------------
+
+model WikiConfig {
+  id                        String   @id @default("default")
+  name                      String   @default("Folio LLM Wiki")
+  schemaMarkdown            String
+  autoUpdateIndex           Boolean  @default(true)
+  requireSourceImmutability Boolean  @default(true)
+  updatedAt                 DateTime @updatedAt
+}
+
+model WikiRawSource {
+  id                       String    @id @default(cuid())
+  slug                     String    @unique
+  title                    String
+  sourceType               String    @default("note") // note | article | paper | transcript | log | folio_page
+  originUrl                String?
+  linkedPageId             String?
+  contentMarkdown          String
+  contentHash              String
+  immutable                Boolean   @default(true)
+  promptInjectionFlagsJson String    @default("[]")
+  ingestedAt               DateTime?
+  createdAt                DateTime  @default(now())
+
+  @@index([createdAt])
+}
+
+model WikiArticle {
+  id                String   @id @default(cuid())
+  slug              String   @unique
+  title             String
+  category          String   @default("concept") // concept | entity | source_summary | synthesis | comparison | overview
+  summary           String   @default("")
+  bodyMarkdown      String
+  tagsJson          String   @default("[]")
+  sourceSlugsJson   String   @default("[]")
+  outboundLinksJson String   @default("[]")
+  confidence        String   @default("verified") // verified | draft | needs_review | contradiction
+  lastUpdatedBy     String   @default("llm-wiki-compiler")
+  revisionCount     Int      @default(1)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@index([category, updatedAt])
+}
+
+model WikiLogEntry {
+  id                String   @id @default(cuid())
+  operation         String   // ingest | query | lint | update | create | compound | schema
+  title             String
+  summary           String
+  actor             String   @default("llm-wiki-compiler")
+  affectedSlugsJson String   @default("[]")
+  detailsMarkdown   String   @default("")
+  createdAt         DateTime @default(now())
+
+  @@index([createdAt])
 }
 
 

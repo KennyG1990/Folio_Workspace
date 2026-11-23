@@ -48,7 +48,13 @@ import {
   type BatchStyleAction,
   type RectBox,
 } from '../lib/blockSelection';
+import {
+  computeLocalSmartContext,
+  type SmartContextSuggestion,
+} from '../lib/smartContext';
+import { anonymizeText } from '../lib/privacy';
 import { BlockSelectionToolbar } from './BlockSelectionToolbar';
+import { AttachmentStrip } from './AttachmentStrip';
 
 interface BlockEditorProps {
   page: NotionPage;
@@ -75,6 +81,7 @@ interface BlockEditorProps {
   onBatchMoveBlocksToPage?: (targetPageId: string, blockIds: string[]) => void;
   onReplaceBlocksFromMarkdown: (md: string) => void;
   onNavigatePage: (pageId: string) => void;
+  onOpenInSplit?: (pageId: string) => void;
   children?: React.ReactNode;
 }
 
@@ -125,6 +132,7 @@ export function BlockEditor({
   onBatchMoveBlocksToPage,
   onReplaceBlocksFromMarkdown,
   onNavigatePage,
+  onOpenInSplit,
   children,
 }: BlockEditorProps) {
   const orderedBlocks = useMemo(() => getOrderedBlocks(page), [page]);
@@ -158,6 +166,14 @@ export function BlockEditor({
   // Raw Markdown split editor state
   const [rawMarkdown, setRawMarkdown] = useState<string>(() => pageToMarkdown(page));
   const [markdownSyncedBadge, setMarkdownSyncedBadge] = useState(false);
+
+  // Smart Context AI / Local next-block suggestions
+  const [aiSmartSuggestions, setAiSmartSuggestions] = useState<{
+    blockId: string;
+    sourceLabel: string;
+    items: SmartContextSuggestion[];
+  } | null>(null);
+  const [loadingAiSmart, setLoadingAiSmart] = useState(false);
 
   const inputRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
   const blockRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
@@ -407,6 +423,69 @@ export function BlockEditor({
     setSlashState(null);
     if (type !== 'divider' && type !== 'image') {
       focusBlock(blockId);
+    }
+  };
+
+  const applySmartContextSuggestion = (afterBlockId: string, suggestion: SmartContextSuggestion) => {
+    if (suggestion.blockType === 'database') {
+      onAttachInlineDatabase?.();
+      showTemporaryNotice('Smart Context attached inline database');
+      return;
+    }
+    const createdId = onAddBlock(afterBlockId, {
+      type: suggestion.blockType,
+      content: suggestion.starterContent ?? '',
+      checked: suggestion.blockType === 'todo' ? false : undefined,
+      collapsed: suggestion.blockType === 'toggle' ? false : undefined,
+      toggleBody: suggestion.blockType === 'toggle' ? '' : undefined,
+      language: suggestion.blockType === 'code' ? suggestion.language || 'typescript' : undefined,
+      icon: suggestion.blockType === 'callout' ? suggestion.icon || '💡' : undefined,
+    });
+    setAiSmartSuggestions(null);
+    if (suggestion.blockType !== 'divider') {
+      focusBlock(createdId);
+    }
+  };
+
+  const requestAiSmartContext = async (block: NotionBlock, index: number) => {
+    setLoadingAiSmart(true);
+    try {
+      const sanitizedCurrent = anonymizeText(block.content).sanitized;
+      const preceding = orderedBlocks
+        .slice(Math.max(0, index - 3), index)
+        .map((b) => ({ type: b.type, content: anonymizeText(b.content).sanitized }));
+      const res = await fetch('/api/ai/smart-context', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pageTitle: anonymizeText(page.title).sanitized,
+          currentBlockType: block.type,
+          currentContent: sanitizedCurrent,
+          previousBlocks: preceding,
+          useAi: true,
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          source: string;
+          providerUsed?: string;
+          suggestions?: SmartContextSuggestion[];
+        };
+        if (Array.isArray(data.suggestions) && data.suggestions.length > 0) {
+          setAiSmartSuggestions({
+            blockId: block.id,
+            sourceLabel:
+              data.source === 'ai'
+                ? `AI (${data.providerUsed || 'configured provider'})`
+                : 'Local Smart Context',
+            items: data.suggestions,
+          });
+        }
+      }
+    } catch {
+      // Keep instant local suggestions active offline
+    } finally {
+      setLoadingAiSmart(false);
     }
   };
 
@@ -834,11 +913,31 @@ export function BlockEditor({
                         >
                           {bl.title}
                         </button>
+                        {onOpenInSplit && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenInSplit(bl.id)}
+                            title={`Open ${bl.title} side-by-side`}
+                            className="rounded px-1 text-[10.5px] text-[#2383E2] hover:bg-[#2383E2]/10"
+                          >
+                            split
+                          </button>
+                        )}
                       </React.Fragment>
                     ))}
                   </span>
                 </>
               )}
+            </div>
+
+            {/* Online + Offline File Attachments for this Post / Page */}
+            <div className="mt-3">
+              <AttachmentStrip
+                targetType="page"
+                targetId={page.id}
+                compact
+                heading="Post Attachments"
+              />
             </div>
           </div>
         </div>
@@ -1569,6 +1668,67 @@ export function BlockEditor({
                         </div>
                       </div>
                     )}
+                    {/* Smart Context Next-Block Suggestion Strip (instant local + optional AI) */}
+                    {isFocused &&
+                      !slashState &&
+                      block.content.trim().length >= 4 &&
+                      (() => {
+                        const localSugs = computeLocalSmartContext({
+                          pageTitle: page.title,
+                          currentBlockType: block.type,
+                          currentContent: block.content,
+                          previousBlocks: orderedBlocks
+                            .slice(Math.max(0, index - 2), index)
+                            .map((b) => ({ type: b.type, content: b.content })),
+                        });
+                        const activeSugs =
+                          aiSmartSuggestions && aiSmartSuggestions.blockId === block.id
+                            ? aiSmartSuggestions.items
+                            : localSugs;
+                        const sourceTag =
+                          aiSmartSuggestions && aiSmartSuggestions.blockId === block.id
+                            ? aiSmartSuggestions.sourceLabel
+                            : 'Smart Context';
+
+                        return (
+                          <div
+                            data-testid="smart-context-bar"
+                            onMouseDown={(e) => e.preventDefault()}
+                            className="mt-1.5 flex flex-wrap items-center gap-1.5 rounded-md border border-black/[0.08] bg-[#FBFBFA] px-2.5 py-1.5 text-[11.5px] dark:border-white/[0.09] dark:bg-[#202020]"
+                          >
+                            <span className="inline-flex items-center gap-1 font-medium text-[#2383E2]">
+                              <Sparkles className="h-3 w-3" />
+                              {sourceTag}
+                            </span>
+                            <span className="text-[#9B9A97]" aria-hidden="true">
+                              ·
+                            </span>
+                            {activeSugs.map((sug, sugIdx) => (
+                              <button
+                                key={`${sug.blockType}-${sugIdx}`}
+                                type="button"
+                                data-testid={`smart-context-chip-${sug.blockType}`}
+                                title={sug.reason}
+                                onClick={() => applySmartContextSuggestion(block.id, sug)}
+                                className="inline-flex items-center gap-1 rounded border border-black/[0.09] bg-white px-2 py-0.5 text-[11.5px] font-medium text-[#37352F] transition-colors hover:border-[#2383E2]/50 hover:text-[#2383E2] dark:border-white/[0.11] dark:bg-[#2A2A2A] dark:text-[#E6E5E1] dark:hover:border-[#529CCA]"
+                              >
+                                <Plus className="h-3 w-3 opacity-70" />
+                                <span>{sug.label}</span>
+                              </button>
+                            ))}
+                            <button
+                              type="button"
+                              data-testid="smart-context-ai-btn"
+                              disabled={loadingAiSmart}
+                              onClick={() => void requestAiSmartContext(block, index)}
+                              title="Ask your configured AI provider (PII anonymized locally before send)"
+                              className="ml-auto inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10.5px] text-[#787774] transition-colors hover:bg-black/[0.06] hover:text-[#37352F] disabled:opacity-50 dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+                            >
+                              {loadingAiSmart ? 'Thinking…' : 'AI Suggest'}
+                            </button>
+                          </div>
+                        );
+                      })()}
                   </div>
                 </div>
               );

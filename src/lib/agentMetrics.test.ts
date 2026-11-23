@@ -262,3 +262,76 @@ test('exportAgentMetricsToCsv formats agent metrics cleanly and neutralizes CSV 
   assert.ok(csv.includes('claude-architect → codex-swe: =SUM(A1:A2), Fix race'));
 });
 
+test('computeActivityHeatmap builds 7x24 grid, detects peak workload spike and contiguous downtime window', async () => {
+  const { computeActivityHeatmap } = await import('./agentMetrics');
+
+  // Monday 2026-11-23 at 14:00 UTC (peak) and 15:00 UTC
+  const mon14 = new Date('2026-11-23T14:15:00.000Z');
+  const mon14b = new Date('2026-11-23T14:40:00.000Z');
+  const mon15 = new Date('2026-11-23T15:10:00.000Z');
+
+  const heatmap = computeActivityHeatmap(
+    [
+      {
+        id: 't1',
+        channelId: 'c1',
+        title: 'Peak spike thread',
+        kind: 'handoff',
+        priority: 'high',
+        status: 'open',
+        fromAgent: 'claude-architect',
+        toAgent: 'codex-swe',
+        claimedBy: null,
+        createdAt: mon14,
+        updatedAt: mon14b,
+        messages: [
+          {
+            id: 'm1',
+            threadId: 't1',
+            senderAgent: 'codex-swe',
+            senderProvider: 'codex',
+            messageType: 'comment',
+            createdAt: mon14b,
+          },
+          {
+            id: 'm2',
+            threadId: 't1',
+            senderAgent: 'codex-swe',
+            senderProvider: 'codex',
+            messageType: 'comment',
+            createdAt: mon15,
+          },
+        ],
+      },
+    ],
+    [
+      {
+        id: 'a1',
+        provider: 'codex',
+        method: 'POST',
+        path: '/api/mcp',
+        statusCode: 200,
+        latencyMs: 22,
+        summary: 'MCP tool call',
+        createdAt: mon14b,
+      },
+    ]
+  );
+
+  assert.equal(heatmap.cells.length, 168);
+  assert.equal(heatmap.totalEvents, 4);
+  assert.ok(heatmap.peakCell);
+  assert.equal(heatmap.peakCell.dayLabel, 'Mon');
+  assert.equal(heatmap.peakCell.hour, 14);
+  assert.equal(heatmap.peakCell.totalCount, 3); // thread create + msg + api
+  assert.equal(heatmap.peakCell.handoffCount, 1);
+  assert.equal(heatmap.peakCell.messageCount, 1);
+  assert.equal(heatmap.peakCell.apiCount, 1);
+  assert.equal(heatmap.activeHourBuckets, 2);
+  assert.equal(heatmap.idleHourBuckets, 22);
+  assert.ok(heatmap.longestDowntime);
+  assert.equal(heatmap.longestDowntime.durationHours, 22);
+  assert.equal(heatmap.longestDowntime.label, '16:00–14:00 UTC');
+});
+
+
