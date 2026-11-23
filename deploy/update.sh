@@ -43,14 +43,6 @@ if [ -f "$app/failed-release" ] && [ "$(cat "$app/failed-release")" = "$revision
   echo "Folio release $revision failed earlier. Waiting for a newer GitHub revision or operator retry." >&2
   exit 1
 fi
-if (( !check_only )) && ! curl -fsS --max-time 8 http://127.0.0.1:3300/api/health | python3 -c '
-import json, sys
-assert json.load(sys.stdin).get("activeCollaborators") == 0
-'; then
-  echo "Folio deployment of $revision deferred until the workspace has no connected browsers."
-  exit 0
-fi
-
 stage="$(mktemp -d "$app/.stage.XXXXXXXX")"
 cleanup() {
   result=$?
@@ -68,7 +60,7 @@ if (( check_only )); then
   echo "Source for $revision was authenticated, staged and validated."
   exit 0
 fi
-FOLIO_AUTOMATIC=1 bash "$app/bin/release.sh" "$stage/source" "$revision" || {
+bash "$app/bin/release.sh" "$stage/source" "$revision" || {
   result=$?
   if (( result != 75 )); then exit "$result"; fi
 }
