@@ -227,6 +227,17 @@ export function evaluateDatabaseFormula(
             const factor = Math.pow(10, Math.max(0, Math.min(4, digits)));
             return Math.round(n * factor) / factor;
           }
+          if (fn === 'abs') {
+            return Math.abs(Number(args[0] ?? 0));
+          }
+          if (fn === 'min') {
+            const nums = args.map((a) => Number(a)).filter((n) => Number.isFinite(n));
+            return nums.length > 0 ? Math.min(...nums) : 0;
+          }
+          if (fn === 'max') {
+            const nums = args.map((a) => Number(a)).filter((n) => Number.isFinite(n));
+            return nums.length > 0 ? Math.max(...nums) : 0;
+          }
           if (fn === 'daysuntil') {
             const dateStr = String(args[0] ?? '').trim();
             if (!dateStr) return 'No date';

@@ -466,6 +466,44 @@ export function buildUnifiedApiRegistry(originInput?: string): UnifiedApiRegistr
       },
       sampleCurl: `curl -X POST "${origin}/api/mcp" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer <AGENT_TOKEN>" \\\n  -d '{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"wiki_read_index","arguments":{}}}'`,
     },
+    {
+      id: 'rest-notebooklm-library',
+      category: 'mcp_tools',
+      protocol: 'REST',
+      method: 'GET',
+      path: '/api/notebooklm/notebooks',
+      title: 'NotebookLM Library & Studio Environment',
+      summary:
+        'List all NotebookLM notebooks (Local Grounded Studio & Google NotebookLM Enterprise synced), inspect sources, query with inline citations, generate Video/Audio Overviews, and import artifacts to Folio boards.',
+      authScope: 'Session or Bearer token',
+      safeToTry: true,
+      sampleCurl: `curl "${origin}/api/notebooklm/notebooks"`,
+    },
+    {
+      id: 'mcp-notebooklm-tools',
+      category: 'mcp_tools',
+      protocol: 'MCP',
+      method: 'POST',
+      path: '/api/mcp',
+      title: 'MCP Tools: notebooklm_list_notebooks, notebooklm_add_source, notebooklm_query, notebooklm_generate_artifact, notebooklm_import_to_board',
+      summary:
+        'Full agent-callable NotebookLM environment over MCP JSON-RPC 2.0. Agents can create notebooks, ingest files/URLs/Folio pages, run grounded cited Q&A, generate Video Overviews, Audio Overviews, Briefing Docs, Study Guides, Timelines, Mind Maps, and push artifacts directly into Folio Agent Handoff Boards.',
+      authScope: 'mcp:execute (read/query) + guardrailed write quotas (create/add_source/generate/import)',
+      safeToTry: true,
+      sampleRequest: {
+        jsonrpc: '2.0',
+        id: 22,
+        method: 'tools/call',
+        params: { name: 'notebooklm_list_notebooks', arguments: {} },
+      },
+      sampleMcpJsonRpc: {
+        jsonrpc: '2.0',
+        id: 22,
+        method: 'tools/call',
+        params: { name: 'notebooklm_list_notebooks', arguments: {} },
+      },
+      sampleCurl: `curl -X POST "${origin}/api/mcp" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer <AGENT_TOKEN>" \\\n  -d '{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"notebooklm_list_notebooks","arguments":{}}}'`,
+    },
   ];
 
   return {

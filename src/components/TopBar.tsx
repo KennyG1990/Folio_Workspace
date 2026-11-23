@@ -10,6 +10,10 @@ import {
   GitBranch,
   GlobeLock,
   History,
+  KeyRound,
+  LayoutGrid,
+  LogIn,
+  LogOut,
   Moon,
   MoreHorizontal,
   Network,
@@ -20,13 +24,14 @@ import {
   Sparkles,
   Star,
   Sun,
+  Table2,
   Terminal,
   Trash2,
   Undo2,
   Upload,
   Users,
 } from 'lucide-react';
-import type { CollaboratorPresence, NotionPage, PageStyle } from '../types/notion';
+import type { AuthUserProfile, CollaboratorPresence, NotionPage, PageStyle } from '../types/notion';
 import { pageToMarkdown } from '../lib/markdown';
 
 interface TopBarProps {
@@ -36,6 +41,7 @@ interface TopBarProps {
     | 'page'
     | 'knowledge-graph'
     | 'llm-wiki'
+    | 'notebooklm'
     | 'agent-board'
     | 'github-hub'
     | 'enterprise-hub'
@@ -53,10 +59,17 @@ interface TopBarProps {
   canUndo?: boolean;
   canRedo?: boolean;
   splitActive?: boolean;
+  isCanvasMode?: boolean;
+  authUser?: AuthUserProfile | null;
   onUndo?: () => void;
   onRedo?: () => void;
   onToggleSplit?: () => void;
+  onToggleCanvasMode?: () => void;
+  onSetCanvasMode?: (mode: 'document' | 'canvas') => void;
   onOpenPublish?: () => void;
+  onOpenAuth?: () => void;
+  onLogout?: () => void;
+  onChangePassword?: (currentPassword: string, newPassword: string) => Promise<{ ok: boolean; error?: string }>;
   onChangeDisplayName: (name: string) => void;
   onToggleSidebar: () => void;
   onSelectPage: (id: string) => void;
@@ -86,10 +99,17 @@ export function TopBar({
   canUndo = false,
   canRedo = false,
   splitActive = false,
+  isCanvasMode = false,
+  authUser = null,
   onUndo,
   onRedo,
   onToggleSplit,
+  onToggleCanvasMode,
+  onSetCanvasMode,
   onOpenPublish,
+  onOpenAuth,
+  onLogout,
+  onChangePassword,
   onChangeDisplayName,
   onToggleSidebar,
   onSelectPage,
@@ -106,6 +126,11 @@ export function TopBar({
 }: TopBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [collabOpen, setCollabOpen] = useState(false);
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [showPwForm, setShowPwForm] = useState(false);
+  const [currPw, setCurrPw] = useState('');
+  const [nextPw, setNextPw] = useState('');
+  const [pwFeedback, setPwFeedback] = useState<string | null>(null);
   const [nameDraft, setNameDraft] = useState(displayName);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -196,6 +221,11 @@ export function TopBar({
           <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
             <BookMarked className="h-4 w-4 text-[#0F7B6C] dark:text-[#4DAB9A]" />
             <span>LLM Wiki</span>
+          </div>
+        ) : activeView === 'notebooklm' ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <BookOpen className="h-4 w-4 text-[#2383E2]" />
+            <span>NotebookLM Library</span>
           </div>
         ) : activeView === 'api-registry' ? (
           <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
@@ -409,23 +439,47 @@ export function TopBar({
               <button
                 type="button"
                 role="tab"
-                aria-selected={editorMode === 'blocks'}
-                onClick={() => onSetEditorMode('blocks')}
-                className={`rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
-                  editorMode === 'blocks'
+                data-testid="topbar-mode-standard"
+                aria-selected={!isCanvasMode && editorMode === 'blocks'}
+                onClick={() => {
+                  onSetCanvasMode?.('document');
+                  onSetEditorMode('blocks');
+                }}
+                className={`flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  !isCanvasMode && editorMode === 'blocks'
                     ? 'bg-white text-[#37352F] shadow-xs dark:bg-[#2E2E2E] dark:text-white'
                     : 'text-[#787774] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white'
                 }`}
               >
-                Blocks
+                {page.database ? <Table2 className="h-3.5 w-3.5" /> : null}
+                {page.database ? 'Table' : 'Blocks'}
               </button>
               <button
                 type="button"
                 role="tab"
-                aria-selected={editorMode === 'markdown'}
-                onClick={() => onSetEditorMode('markdown')}
-                className={`flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
-                  editorMode === 'markdown'
+                data-testid="topbar-mode-canvas"
+                aria-selected={isCanvasMode}
+                onClick={() => onSetCanvasMode?.('canvas')}
+                className={`flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  isCanvasMode
+                    ? 'bg-white text-[#2383E2] shadow-xs dark:bg-[#2E2E2E] dark:text-[#7EB9F0]'
+                    : 'text-[#787774] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white'
+                }`}
+              >
+                <LayoutGrid className="h-3.5 w-3.5" />
+                Canvas
+              </button>
+              <button
+                type="button"
+                role="tab"
+                data-testid="topbar-mode-markdown"
+                aria-selected={!isCanvasMode && editorMode === 'markdown'}
+                onClick={() => {
+                  onSetCanvasMode?.('document');
+                  onSetEditorMode('markdown');
+                }}
+                className={`flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  !isCanvasMode && editorMode === 'markdown'
                     ? 'bg-white text-[#37352F] shadow-xs dark:bg-[#2E2E2E] dark:text-white'
                     : 'text-[#787774] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white'
                 }`}
@@ -447,6 +501,144 @@ export function TopBar({
             </button>
           </>
         )}
+
+        {/* Account Menu / Sign In Trigger */}
+        <div className="relative">
+          {authUser ? (
+            <button
+              type="button"
+              data-testid="topbar-account-btn"
+              onClick={() => {
+                setAccountOpen((v) => !v);
+                setMenuOpen(false);
+                setCollabOpen(false);
+              }}
+              aria-label={`Account menu for ${authUser.displayName}`}
+              className="flex h-7 items-center gap-1.5 rounded-md border border-black/[0.09] px-2 text-xs font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] dark:border-white/[0.12] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+            >
+              <span
+                className="flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-semibold text-white"
+                style={{ backgroundColor: authUser.avatarColor }}
+              >
+                {authUser.displayName.slice(0, 1).toUpperCase()}
+              </span>
+              <span className="hidden max-w-[110px] truncate xl:inline">{authUser.displayName}</span>
+            </button>
+          ) : (
+            onOpenAuth && (
+              <button
+                type="button"
+                data-testid="topbar-signin-btn"
+                onClick={onOpenAuth}
+                className="flex h-7 items-center gap-1 rounded-md border border-black/[0.1] px-2 text-xs font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] dark:border-white/[0.12] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              >
+                <LogIn className="h-3.5 w-3.5 text-[#2383E2]" />
+                <span className="hidden sm:inline">Sign In</span>
+              </button>
+            )
+          )}
+
+          {accountOpen && authUser && (
+            <div
+              role="dialog"
+              aria-label="Account settings"
+              data-testid="topbar-account-popover"
+              className="absolute right-0 top-9 z-40 w-72 rounded-lg border border-black/[0.1] bg-white p-3.5 shadow-xl dark:border-white/[0.12] dark:bg-[#252525]"
+            >
+              <div className="flex items-center gap-2.5">
+                <span
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white"
+                  style={{ backgroundColor: authUser.avatarColor }}
+                >
+                  {authUser.displayName.slice(0, 1).toUpperCase()}
+                </span>
+                <div className="min-w-0">
+                  <div className="truncate text-xs font-semibold text-[#37352F] dark:text-white">
+                    {authUser.displayName}
+                  </div>
+                  <div className="truncate text-[11px] text-[#787774]">{authUser.email}</div>
+                </div>
+              </div>
+              <div className="mt-2 text-[11px] text-[#787774]">
+                Role: <span className="font-medium capitalize text-[#37352F] dark:text-[#E6E5E1]">{authUser.role}</span> · Salted password account
+              </div>
+
+              {onChangePassword && (
+                <div className="mt-3 border-t border-black/[0.07] pt-2.5 dark:border-white/[0.08]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowPwForm((v) => !v);
+                      setPwFeedback(null);
+                    }}
+                    className="flex w-full items-center gap-2 rounded px-1.5 py-1 text-left text-xs text-[#37352F] hover:bg-black/[0.04] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+                  >
+                    <KeyRound className="h-3.5 w-3.5 text-[#787774]" />
+                    Change Password
+                  </button>
+
+                  {showPwForm && (
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        const res = await onChangePassword(currPw, nextPw);
+                        if (res.ok) {
+                          setCurrPw('');
+                          setNextPw('');
+                          setPwFeedback('Password updated.');
+                        } else {
+                          setPwFeedback(res.error || 'Could not update password.');
+                        }
+                      }}
+                      className="mt-2 space-y-2"
+                    >
+                      <input
+                        type="password"
+                        required
+                        value={currPw}
+                        onChange={(e) => setCurrPw(e.target.value)}
+                        placeholder="Current password"
+                        className="h-7 w-full rounded border border-black/[0.12] bg-transparent px-2 text-xs outline-none focus:border-[#2383E2] dark:border-white/[0.14]"
+                      />
+                      <input
+                        type="password"
+                        required
+                        value={nextPw}
+                        onChange={(e) => setNextPw(e.target.value)}
+                        placeholder="New password (8+ chars, number)"
+                        className="h-7 w-full rounded border border-black/[0.12] bg-transparent px-2 text-xs outline-none focus:border-[#2383E2] dark:border-white/[0.14]"
+                      />
+                      {pwFeedback && <div className="text-[11px] text-[#2383E2]">{pwFeedback}</div>}
+                      <button
+                        type="submit"
+                        className="h-7 w-full rounded bg-[#37352F] text-xs font-medium text-white dark:bg-[#E6E5E1] dark:text-[#191919]"
+                      >
+                        Save New Password
+                      </button>
+                    </form>
+                  )}
+                </div>
+              )}
+
+              {onLogout && (
+                <div className="mt-2.5 border-t border-black/[0.07] pt-2 dark:border-white/[0.08]">
+                  <button
+                    type="button"
+                    data-testid="topbar-signout-btn"
+                    onClick={() => {
+                      setAccountOpen(false);
+                      onLogout();
+                    }}
+                    className="flex w-full items-center gap-2 rounded px-1.5 py-1.5 text-left text-xs font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
+                  >
+                    <LogOut className="h-3.5 w-3.5" />
+                    Sign Out
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
 
         <button
           type="button"
@@ -527,6 +719,23 @@ export function TopBar({
                     onChange={(e) =>
                       onUpdateStyle({ ...page.style, fullWidth: e.target.checked })
                     }
+                    className="h-3.5 w-3.5 accent-[#2383E2]"
+                  />
+                </label>
+
+                <label className="flex cursor-pointer items-center justify-between rounded px-2 py-1.5 text-xs text-[#37352F] hover:bg-black/[0.04] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]">
+                  <span className="flex items-center gap-1.5">
+                    <LayoutGrid className="h-3.5 w-3.5 text-[#2383E2]" />
+                    Spatial Canvas view
+                  </span>
+                  <input
+                    type="checkbox"
+                    data-testid="menu-canvas-mode-toggle"
+                    checked={isCanvasMode}
+                    onChange={() => {
+                      onToggleCanvasMode?.();
+                      setMenuOpen(false);
+                    }}
                     className="h-3.5 w-3.5 accent-[#2383E2]"
                   />
                 </label>

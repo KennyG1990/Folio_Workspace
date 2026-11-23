@@ -477,10 +477,372 @@ export interface PageTemplate {
   description: string;
   pageType: 'page' | 'database';
   cover?: string;
+  mcpExposed?: boolean;
   blocks: Array<Omit<NotionBlock, 'id' | 'order' | 'hlc'>>;
+  buildDatabase?: (hlc: string) => NotionDatabase;
+}
+
+function buildInvestmentPortfolioDatabase(hlc: string): NotionDatabase {
+  const rowKeys = generateSequentialOrderKeys(7);
+  return {
+    id: `db_portfolio_${Date.now().toString(36)}`,
+    title: 'Investment Portfolio Profile',
+    icon: '📈',
+    description: 'Private E2EE portfolio ledger with live formula rollups, allocation rebalance, and historical snapshots.',
+    defaultView: 'split',
+    groupByPropertyId: 'prop_asset_class',
+    hlc,
+    properties: [
+      { id: 'prop_ticker', name: 'Ticker / Asset', type: 'title', width: 210 },
+      {
+        id: 'prop_asset_class',
+        name: 'Asset Class',
+        type: 'select',
+        options: ['US Equities', 'Intl Equities', 'Fixed Income', 'Crypto', 'Cash'],
+        width: 125,
+      },
+      {
+        id: 'prop_account',
+        name: 'Account',
+        type: 'select',
+        options: ['Taxable Brokerage', 'Roth IRA', '401(k)', 'Cold Vault', 'HYSA'],
+        width: 135,
+      },
+      { id: 'prop_shares', name: 'Shares', type: 'number', format: 'number', width: 90 },
+      { id: 'prop_avg_cost', name: 'Avg Cost', type: 'number', format: 'currency', width: 105 },
+      { id: 'prop_price', name: 'Current Price', type: 'number', format: 'currency', width: 115 },
+      { id: 'prop_target_wt', name: 'Target Weight %', type: 'number', format: 'percent', width: 120 },
+      {
+        id: 'prop_cost_basis',
+        name: 'Cost Basis',
+        type: 'formula',
+        formula: 'round(prop("Shares") * prop("Avg Cost"), 2)',
+        format: 'currency',
+        width: 120,
+      },
+      {
+        id: 'prop_market_value',
+        name: 'Market Value',
+        type: 'formula',
+        formula: 'round(prop("Shares") * prop("Current Price"), 2)',
+        format: 'currency',
+        width: 125,
+      },
+      {
+        id: 'prop_gain_loss',
+        name: 'Gain / Loss',
+        type: 'formula',
+        formula: 'round((prop("Current Price") - prop("Avg Cost")) * prop("Shares"), 2)',
+        format: 'currency',
+        width: 120,
+      },
+      {
+        id: 'prop_return_pct',
+        name: 'Return %',
+        type: 'formula',
+        formula: 'round(((prop("Current Price") - prop("Avg Cost")) / max(prop("Avg Cost"), 0.01)) * 100, 1)',
+        format: 'percent',
+        width: 100,
+      },
+    ],
+    rows: {
+      port_voo: {
+        id: 'port_voo',
+        order: rowKeys[0],
+        hlc,
+        properties: {
+          prop_ticker: 'VOO · Vanguard S&P 500',
+          prop_asset_class: 'US Equities',
+          prop_account: '401(k)',
+          prop_shares: 95,
+          prop_avg_cost: 442,
+          prop_price: 538,
+          prop_target_wt: 35,
+        },
+      },
+      port_qqqm: {
+        id: 'port_qqqm',
+        order: rowKeys[1],
+        hlc,
+        properties: {
+          prop_ticker: 'QQQM · Nasdaq 100 ETF',
+          prop_asset_class: 'US Equities',
+          prop_account: 'Roth IRA',
+          prop_shares: 130,
+          prop_avg_cost: 174,
+          prop_price: 214,
+          prop_target_wt: 20,
+        },
+      },
+      port_vxus: {
+        id: 'port_vxus',
+        order: rowKeys[2],
+        hlc,
+        properties: {
+          prop_ticker: 'VXUS · Total Intl Stock',
+          prop_asset_class: 'Intl Equities',
+          prop_account: 'Taxable Brokerage',
+          prop_shares: 260,
+          prop_avg_cost: 57,
+          prop_price: 64,
+          prop_target_wt: 12,
+        },
+      },
+      port_nvda: {
+        id: 'port_nvda',
+        order: rowKeys[3],
+        hlc,
+        properties: {
+          prop_ticker: 'NVDA · NVIDIA Corp',
+          prop_asset_class: 'US Equities',
+          prop_account: 'Taxable Brokerage',
+          prop_shares: 120,
+          prop_avg_cost: 96,
+          prop_price: 142,
+          prop_target_wt: 10,
+        },
+      },
+      port_bnd: {
+        id: 'port_bnd',
+        order: rowKeys[4],
+        hlc,
+        properties: {
+          prop_ticker: 'BND · Total Bond Market',
+          prop_asset_class: 'Fixed Income',
+          prop_account: '401(k)',
+          prop_shares: 200,
+          prop_avg_cost: 73,
+          prop_price: 74,
+          prop_target_wt: 10,
+        },
+      },
+      port_btc: {
+        id: 'port_btc',
+        order: rowKeys[5],
+        hlc,
+        properties: {
+          prop_ticker: 'BTC · Bitcoin',
+          prop_asset_class: 'Crypto',
+          prop_account: 'Cold Vault',
+          prop_shares: 0.22,
+          prop_avg_cost: 61500,
+          prop_price: 89000,
+          prop_target_wt: 8,
+        },
+      },
+      port_cash: {
+        id: 'port_cash',
+        order: rowKeys[6],
+        hlc,
+        properties: {
+          prop_ticker: 'HYSA · Treasury Reserve',
+          prop_asset_class: 'Cash',
+          prop_account: 'HYSA',
+          prop_shares: 9500,
+          prop_avg_cost: 1,
+          prop_price: 1,
+          prop_target_wt: 5,
+        },
+      },
+    },
+    snapshots: [
+      { id: 'snap_p1', date: '2026-07-01', label: 'Jul', primaryTotal: 118400, secondaryTotal: 106200, deltaTotal: 12200, rowCount: 7 },
+      { id: 'snap_p2', date: '2026-08-01', label: 'Aug', primaryTotal: 124900, secondaryTotal: 109500, deltaTotal: 15400, rowCount: 7 },
+      { id: 'snap_p3', date: '2026-09-01', label: 'Sep', primaryTotal: 131200, secondaryTotal: 113400, deltaTotal: 17800, rowCount: 7 },
+      { id: 'snap_p4', date: '2026-10-01', label: 'Oct', primaryTotal: 144800, secondaryTotal: 116800, deltaTotal: 28000, rowCount: 7 },
+      { id: 'snap_p5', date: '2026-11-01', label: 'Nov', primaryTotal: 156490, secondaryTotal: 118570, deltaTotal: 37920, rowCount: 7 },
+    ],
+  };
+}
+
+function buildCostsVsSpendingDatabase(hlc: string): NotionDatabase {
+  const rowKeys = generateSequentialOrderKeys(7);
+  return {
+    id: `db_spending_${Date.now().toString(36)}`,
+    title: 'Costs vs. Spending & Cashflow',
+    icon: '💳',
+    description: 'Track monthly budgeted costs against actual spending with real-time variance and category share charts.',
+    defaultView: 'split',
+    groupByPropertyId: 'prop_category',
+    hlc,
+    properties: [
+      { id: 'prop_item', name: 'Line Item', type: 'title', width: 220 },
+      {
+        id: 'prop_category',
+        name: 'Category',
+        type: 'select',
+        options: ['Housing', 'AI & Cloud', 'Food & Dining', 'Software SaaS', 'Transport', 'Health', 'Savings'],
+        width: 130,
+      },
+      {
+        id: 'prop_type',
+        name: 'Cost Type',
+        type: 'status',
+        options: ['Fixed', 'Variable', 'Subscription', 'Allocation'],
+        width: 115,
+      },
+      { id: 'prop_budget', name: 'Budgeted', type: 'number', format: 'currency', width: 110 },
+      { id: 'prop_actual', name: 'Actual', type: 'number', format: 'currency', width: 110 },
+      {
+        id: 'prop_variance',
+        name: 'Variance',
+        type: 'formula',
+        formula: 'round(prop("Budgeted") - prop("Actual"), 2)',
+        format: 'currency',
+        width: 115,
+      },
+      {
+        id: 'prop_pct_used',
+        name: '% Used',
+        type: 'formula',
+        formula: 'round((prop("Actual") / max(prop("Budgeted"), 1)) * 100, 1)',
+        format: 'percent',
+        width: 95,
+      },
+      { id: 'prop_date', name: 'Date', type: 'date', width: 120 },
+    ],
+    rows: {
+      spend_rent: {
+        id: 'spend_rent',
+        order: rowKeys[0],
+        hlc,
+        properties: {
+          prop_item: 'Apartment Rent & Utilities',
+          prop_category: 'Housing',
+          prop_type: 'Fixed',
+          prop_budget: 2650,
+          prop_actual: 2620,
+          prop_date: '2026-11-01',
+        },
+      },
+      spend_cloud: {
+        id: 'spend_cloud',
+        order: rowKeys[1],
+        hlc,
+        properties: {
+          prop_item: 'LLM APIs, GPU & Hosting',
+          prop_category: 'AI & Cloud',
+          prop_type: 'Variable',
+          prop_budget: 450,
+          prop_actual: 540,
+          prop_date: '2026-11-05',
+        },
+      },
+      spend_food: {
+        id: 'spend_food',
+        order: rowKeys[2],
+        hlc,
+        properties: {
+          prop_item: 'Groceries & Dining Out',
+          prop_category: 'Food & Dining',
+          prop_type: 'Variable',
+          prop_budget: 850,
+          prop_actual: 790,
+          prop_date: '2026-11-12',
+        },
+      },
+      spend_saas: {
+        id: 'spend_saas',
+        order: rowKeys[3],
+        hlc,
+        properties: {
+          prop_item: 'Dev Tools & Productivity SaaS',
+          prop_category: 'Software SaaS',
+          prop_type: 'Subscription',
+          prop_budget: 180,
+          prop_actual: 165,
+          prop_date: '2026-11-03',
+        },
+      },
+      spend_transit: {
+        id: 'spend_transit',
+        order: rowKeys[4],
+        hlc,
+        properties: {
+          prop_item: 'Fuel, Transit & Parking',
+          prop_category: 'Transport',
+          prop_type: 'Variable',
+          prop_budget: 320,
+          prop_actual: 285,
+          prop_date: '2026-11-15',
+        },
+      },
+      spend_health: {
+        id: 'spend_health',
+        order: rowKeys[5],
+        hlc,
+        properties: {
+          prop_item: 'Gym, Wellness & Insurance',
+          prop_category: 'Health',
+          prop_type: 'Fixed',
+          prop_budget: 360,
+          prop_actual: 360,
+          prop_date: '2026-11-02',
+        },
+      },
+      spend_invest: {
+        id: 'spend_invest',
+        order: rowKeys[6],
+        hlc,
+        properties: {
+          prop_item: 'Automated Index Contribution',
+          prop_category: 'Savings',
+          prop_type: 'Allocation',
+          prop_budget: 1800,
+          prop_actual: 1800,
+          prop_date: '2026-11-01',
+        },
+      },
+    },
+    snapshots: [
+      { id: 'snap_s1', date: '2026-07-31', label: 'Jul', primaryTotal: 6420, secondaryTotal: 6500, deltaTotal: 80, rowCount: 7 },
+      { id: 'snap_s2', date: '2026-08-31', label: 'Aug', primaryTotal: 6780, secondaryTotal: 6550, deltaTotal: -230, rowCount: 7 },
+      { id: 'snap_s3', date: '2026-09-30', label: 'Sep', primaryTotal: 6390, secondaryTotal: 6600, deltaTotal: 210, rowCount: 7 },
+      { id: 'snap_s4', date: '2026-10-31', label: 'Oct', primaryTotal: 6640, secondaryTotal: 6610, deltaTotal: -30, rowCount: 7 },
+      { id: 'snap_s5', date: '2026-11-23', label: 'Nov', primaryTotal: 6560, secondaryTotal: 6610, deltaTotal: 50, rowCount: 7 },
+    ],
+  };
 }
 
 export const PAGE_TEMPLATES: PageTemplate[] = [
+  {
+    id: 'tpl_investment_portfolio',
+    name: 'Investment Portfolio Profile',
+    icon: '📈',
+    description:
+      'Spreadsheet + Live Data Canvas for stocks, ETFs, crypto & cash with cost basis, unrealized P&L, rebalance drift, stealth blur, and E2EE privacy.',
+    pageType: 'database',
+    cover: COVER_GALLERY[2].url,
+    mcpExposed: false,
+    blocks: [
+      {
+        type: 'callout',
+        icon: '🔐',
+        content:
+          'Private E2EE Portfolio: Agent Access is turned OFF by default. Edit any Shares or Current Price cell in the spreadsheet to see every Canvas chart update live.',
+      },
+    ],
+    buildDatabase: buildInvestmentPortfolioDatabase,
+  },
+  {
+    id: 'tpl_costs_spending',
+    name: 'Costs vs. Spending Tracker',
+    icon: '💳',
+    description:
+      'Live Spreadsheet + Data Canvas comparing budgeted costs vs. actual spending with category share donuts, variance bars, and monthly velocity trends.',
+    pageType: 'database',
+    cover: COVER_GALLERY[1].url,
+    mcpExposed: false,
+    blocks: [
+      {
+        type: 'callout',
+        icon: '📊',
+        content:
+          'Private E2EE Finance Sheet: Track fixed costs, subscriptions, AI/cloud spend, and monthly variance in Split (Spreadsheet + Canvas) mode.',
+      },
+    ],
+    buildDatabase: buildCostsVsSpendingDatabase,
+  },
   {
     id: 'tpl_meeting',
     name: 'Meeting Notes',
@@ -517,11 +879,11 @@ export const PAGE_TEMPLATES: PageTemplate[] = [
     id: 'tpl_tracker',
     name: 'Project Tracker Database',
     icon: '🗂️',
-    description: 'Multi-view database pre-configured with Table, Board, List, and Gallery views.',
+    description: 'Multi-view database pre-configured with Table, Split Canvas, Board, List, and Gallery views.',
     pageType: 'database',
     cover: COVER_GALLERY[1].url,
     blocks: [
-      { type: 'paragraph', content: 'Use the view tabs below to organize deliverables by table, kanban board, list, or gallery.' },
+      { type: 'paragraph', content: 'Use the view tabs below to organize deliverables or convert this sheet into a Live Data Canvas.' },
     ],
   },
   {
@@ -539,3 +901,4 @@ export const PAGE_TEMPLATES: PageTemplate[] = [
     ],
   },
 ];
+
