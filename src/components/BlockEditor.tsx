@@ -38,6 +38,17 @@ import {
   parseInlineMarkdown,
 } from '../lib/markdown';
 import { COVER_GALLERY, ICON_CHOICES } from '../lib/seedData';
+import {
+  computeMarqueeSelectedIds,
+  computeShiftSelectionRange,
+  getBlockTintClass,
+  normalizeMarqueeRect,
+  toggleBlockInSelection,
+  type BatchMoveTarget,
+  type BatchStyleAction,
+  type RectBox,
+} from '../lib/blockSelection';
+import { BlockSelectionToolbar } from './BlockSelectionToolbar';
 
 interface BlockEditorProps {
   page: NotionPage;
@@ -58,6 +69,10 @@ interface BlockEditorProps {
   onUpdateBlock: (blockId: string, patch: Partial<Omit<NotionBlock, 'id' | 'hlc'>>) => void;
   onDeleteBlock: (blockId: string) => void;
   onMoveBlock: (blockId: string, targetIndex: number) => void;
+  onBatchDeleteBlocks?: (blockIds: string[]) => void;
+  onBatchApplyStyle?: (blockIds: string[], action: BatchStyleAction) => void;
+  onBatchMoveBlocks?: (blockIds: string[], target: BatchMoveTarget) => void;
+  onBatchMoveBlocksToPage?: (targetPageId: string, blockIds: string[]) => void;
   onReplaceBlocksFromMarkdown: (md: string) => void;
   onNavigatePage: (pageId: string) => void;
   children?: React.ReactNode;
@@ -104,14 +119,30 @@ export function BlockEditor({
   onUpdateBlock,
   onDeleteBlock,
   onMoveBlock,
+  onBatchDeleteBlocks,
+  onBatchApplyStyle,
+  onBatchMoveBlocks,
+  onBatchMoveBlocksToPage,
   onReplaceBlocksFromMarkdown,
   onNavigatePage,
   children,
 }: BlockEditorProps) {
   const orderedBlocks = useMemo(() => getOrderedBlocks(page), [page]);
+  const orderedBlockIds = useMemo(() => orderedBlocks.map((b) => b.id), [orderedBlocks]);
   const backlinks = useMemo(() => getBacklinks(allPages, page), [allPages, page]);
+  const otherPages = useMemo(
+    () =>
+      Object.values(allPages)
+        .filter((p) => !p.isTrashed && p.id !== page.id)
+        .sort((a, b) => a.title.localeCompare(b.title)),
+    [allPages, page.id]
+  );
 
   const [focusedBlockId, setFocusedBlockId] = useState<string | null>(null);
+  const [selectedBlockIds, setSelectedBlockIds] = useState<string[]>([]);
+  const [selectionAnchorId, setSelectionAnchorId] = useState<string | null>(null);
+  const [marqueeRect, setMarqueeRect] = useState<RectBox | null>(null);
+  const [batchNotice, setBatchNotice] = useState<string | null>(null);
   const [slashState, setSlashState] = useState<{
     blockId: string;
     query: string;
@@ -129,6 +160,8 @@ export function BlockEditor({
   const [markdownSyncedBadge, setMarkdownSyncedBadge] = useState(false);
 
   const inputRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
+  const blockRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const selectedBlockSet = useMemo(() => new Set(selectedBlockIds), [selectedBlockIds]);
 
   useEffect(() => {
     onFocusBlockChange?.(focusedBlockId);
@@ -137,7 +170,181 @@ export function BlockEditor({
   useEffect(() => {
     setCoverFailed(false);
     setRawMarkdown(pageToMarkdown(page));
+    setSelectedBlockIds([]);
+    setSelectionAnchorId(null);
+    setMarqueeRect(null);
   }, [page.id, editorMode]);
+
+  // Prune any selected block IDs that no longer exist on the page
+  useEffect(() => {
+    setSelectedBlockIds((prev) => {
+      if (prev.length === 0) return prev;
+      const liveSet = new Set(orderedBlockIds);
+      const next = prev.filter((id) => liveSet.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [orderedBlockIds]);
+
+  const showTemporaryNotice = (message: string) => {
+    setBatchNotice(message);
+    window.setTimeout(() => {
+      setBatchNotice((cur) => (cur === message ? null : cur));
+    }, 2400);
+  };
+
+  const handleBatchDelete = () => {
+    if (selectedBlockIds.length === 0) return;
+    if (onBatchDeleteBlocks) {
+      onBatchDeleteBlocks(selectedBlockIds);
+    } else {
+      selectedBlockIds.forEach((id) => onDeleteBlock(id));
+    }
+    setSelectedBlockIds([]);
+    setSelectionAnchorId(null);
+  };
+
+  const handleBatchStyle = (action: BatchStyleAction) => {
+    if (selectedBlockIds.length === 0) return;
+    onBatchApplyStyle?.(selectedBlockIds, action);
+  };
+
+  const handleBatchMove = (target: BatchMoveTarget) => {
+    if (selectedBlockIds.length === 0) return;
+    onBatchMoveBlocks?.(selectedBlockIds, target);
+  };
+
+  const handleBatchMoveToPage = (targetPageId: string) => {
+    if (selectedBlockIds.length === 0 || !onBatchMoveBlocksToPage) return;
+    const targetPage = allPages[targetPageId];
+    const count = selectedBlockIds.length;
+    onBatchMoveBlocksToPage(targetPageId, selectedBlockIds);
+    setSelectedBlockIds([]);
+    setSelectionAnchorId(null);
+    if (targetPage) {
+      showTemporaryNotice(`Moved ${count} ${count === 1 ? 'block' : 'blocks'} to ${targetPage.title || 'Untitled'}`);
+    }
+  };
+
+  // Global keyboard shortcuts when multi-selecting blocks
+  useEffect(() => {
+    if (selectedBlockIds.length === 0) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditingText =
+        target &&
+        (target.tagName === 'TEXTAREA' ||
+          target.tagName === 'INPUT' ||
+          target.isContentEditable);
+
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSelectedBlockIds([]);
+        return;
+      }
+
+      if ((e.key === 'Backspace' || e.key === 'Delete') && !isEditingText) {
+        e.preventDefault();
+        handleBatchDelete();
+        return;
+      }
+
+      if (e.altKey && e.key === 'ArrowUp') {
+        e.preventDefault();
+        handleBatchMove({ kind: 'up' });
+        return;
+      }
+
+      if (e.altKey && e.key === 'ArrowDown') {
+        e.preventDefault();
+        handleBatchMove({ kind: 'down' });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedBlockIds, onBatchDeleteBlocks, onBatchMoveBlocks]);
+
+  // Cmd+Drag / Ctrl+Drag marquee box selection + Cmd+Click toggle
+  const startMarqueeOrToggle = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!(e.metaKey || e.ctrlKey) || e.button !== 0 || editorMode !== 'blocks') return;
+
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest('[data-testid="block-selection-toolbar"]')) return;
+
+    const clickedBlockEl = targetEl?.closest<HTMLElement>('[data-block-id]');
+    const clickedBlockId = clickedBlockEl?.getAttribute('data-block-id') ?? null;
+
+    e.preventDefault();
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    setFocusedBlockId(null);
+    setBlockMenuId(null);
+    setSlashState(null);
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let hasDragged = false;
+
+    const onMouseMove = (moveEv: MouseEvent) => {
+      const dx = Math.abs(moveEv.clientX - startX);
+      const dy = Math.abs(moveEv.clientY - startY);
+      if (!hasDragged && dx < 5 && dy < 5) return;
+      hasDragged = true;
+
+      const rect = normalizeMarqueeRect(startX, startY, moveEv.clientX, moveEv.clientY);
+      setMarqueeRect(rect);
+
+      const entries = orderedBlockIds
+        .map((id) => {
+          const el = blockRowRefs.current[id];
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return {
+            id,
+            rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+          };
+        })
+        .filter((entry): entry is { id: string; rect: RectBox } => entry !== null);
+
+      const hitIds = computeMarqueeSelectedIds(entries, rect);
+      setSelectedBlockIds(hitIds);
+      if (hitIds.length > 0) {
+        setSelectionAnchorId(hitIds[0]);
+      }
+    };
+
+    const onMouseUp = () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+      setMarqueeRect(null);
+
+      if (!hasDragged && clickedBlockId) {
+        setSelectedBlockIds((prev) => toggleBlockInSelection(orderedBlockIds, prev, clickedBlockId));
+        setSelectionAnchorId(clickedBlockId);
+      }
+    };
+
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+  };
+
+  const canBatchMoveUp = useMemo(() => {
+    if (selectedBlockIds.length === 0) return false;
+    const firstSelectedIndex = orderedBlockIds.findIndex((id) => selectedBlockSet.has(id));
+    return firstSelectedIndex > 0;
+  }, [orderedBlockIds, selectedBlockIds.length, selectedBlockSet]);
+
+  const canBatchMoveDown = useMemo(() => {
+    if (selectedBlockIds.length === 0) return false;
+    let lastSelectedIndex = -1;
+    for (let i = orderedBlockIds.length - 1; i >= 0; i -= 1) {
+      if (selectedBlockSet.has(orderedBlockIds[i])) {
+        lastSelectedIndex = i;
+        break;
+      }
+    }
+    return lastSelectedIndex !== -1 && lastSelectedIndex < orderedBlockIds.length - 1;
+  }, [orderedBlockIds, selectedBlockIds.length, selectedBlockSet]);
 
   const filteredSlashOptions = useMemo(() => {
     if (!slashState) return [];
@@ -151,6 +358,8 @@ export function BlockEditor({
   }, [slashState]);
 
   const focusBlock = (blockId: string) => {
+    setSelectedBlockIds([]);
+    setSelectionAnchorId(blockId);
     setFocusedBlockId(blockId);
     requestAnimationFrame(() => {
       const el = inputRefs.current[blockId];
@@ -688,7 +897,24 @@ export function BlockEditor({
             </div>
           </div>
         ) : (
-          <div className={`mt-6 space-y-1 ${baseTextClass}`}>
+          <div
+            data-testid="blocks-canvas"
+            onMouseDown={startMarqueeOrToggle}
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
+                setSelectedBlockIds([]);
+              }
+            }}
+            className={`mt-6 space-y-1 ${baseTextClass} ${marqueeRect ? 'select-none' : ''}`}
+          >
+            {batchNotice && (
+              <div
+                role="status"
+                className="mb-2 rounded-md border border-[#2383E2]/25 bg-[#2383E2]/[0.08] px-3 py-1.5 text-xs font-medium text-[#2383E2]"
+              >
+                {batchNotice}
+              </div>
+            )}
             {orderedBlocks.map((block, index) => {
               if (block.type === 'numbered_list') {
                 numberedCounter += 1;
@@ -697,25 +923,89 @@ export function BlockEditor({
               }
               const currentNumber = numberedCounter;
               const isFocused = focusedBlockId === block.id;
+              const isSelected = selectedBlockSet.has(block.id);
+              const tintClass = getBlockTintClass(block.bgColor);
 
               return (
                 <div
                   key={block.id}
-                  draggable
-                  onDragStart={() => setDragBlockId(block.id)}
+                  ref={(el) => {
+                    blockRowRefs.current[block.id] = el;
+                  }}
+                  data-block-id={block.id}
+                  data-block-type={block.type}
+                  data-block-color={block.bgColor ?? 'default'}
+                  data-selected={isSelected ? 'true' : 'false'}
+                  draggable={!marqueeRect}
+                  onMouseDownCapture={(e) => {
+                    if (e.shiftKey && e.button === 0) {
+                      const target = e.target as HTMLElement | null;
+                      if (target?.closest('[role="menu"]')) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (document.activeElement instanceof HTMLElement) {
+                        document.activeElement.blur();
+                      }
+                      setFocusedBlockId(null);
+                      const anchor = selectionAnchorId ?? focusedBlockId ?? block.id;
+                      const range = computeShiftSelectionRange(orderedBlockIds, anchor, block.id);
+                      setSelectedBlockIds(range);
+                      if (!selectionAnchorId) {
+                        setSelectionAnchorId(anchor);
+                      }
+                      return;
+                    }
+                    if (!e.metaKey && !e.ctrlKey && !e.shiftKey) {
+                      setSelectionAnchorId(block.id);
+                      if (selectedBlockIds.length > 0) {
+                        setSelectedBlockIds([]);
+                      }
+                    }
+                  }}
+                  onClickCapture={(e) => {
+                    if (e.shiftKey || e.metaKey || e.ctrlKey) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }
+                  }}
+                  onDragStart={(e) => {
+                    if (e.metaKey || e.ctrlKey || marqueeRect) {
+                      e.preventDefault();
+                      return;
+                    }
+                    setDragBlockId(block.id);
+                  }}
                   onDragOver={(e) => e.preventDefault()}
                   onDrop={(e) => {
                     e.preventDefault();
                     if (dragBlockId && dragBlockId !== block.id) {
-                      onMoveBlock(dragBlockId, index);
+                      if (
+                        selectedBlockSet.has(dragBlockId) &&
+                        selectedBlockIds.length > 1 &&
+                        onBatchMoveBlocks
+                      ) {
+                        onBatchMoveBlocks(selectedBlockIds, { kind: 'index', targetIndex: index });
+                      } else {
+                        onMoveBlock(dragBlockId, index);
+                      }
                     }
                     setDragBlockId(null);
                   }}
-                  className="group/block relative flex items-start gap-1 rounded-md py-0.5"
-                  style={{ paddingLeft: `${(block.indent ?? 0) * 24}px` }}
+                  className={`group/block relative flex items-start gap-1 rounded-md px-1.5 py-0.5 transition-colors ${
+                    isSelected
+                      ? 'bg-[#2383E2]/[0.11] ring-1 ring-[#2383E2]/45 dark:bg-[#2383E2]/[0.18] dark:ring-[#2383E2]/55'
+                      : tintClass
+                  }`}
+                  style={{ paddingLeft: `${(block.indent ?? 0) * 24 + 6}px` }}
                 >
-                  {/* Left Notion Gutter (+ and drag handle overhanging left margin on desktop) */}
-                  <div className="mt-0.5 flex shrink-0 items-center opacity-0 transition-opacity group-hover/block:opacity-100 focus-within:opacity-100 sm:absolute sm:-left-11 sm:top-0.5 sm:mt-0">
+                  {/* Left Notion Gutter (+ and drag/select handle overhanging left margin on desktop) */}
+                  <div
+                    className={`mt-0.5 flex shrink-0 items-center transition-opacity sm:absolute sm:-left-11 sm:top-0.5 sm:mt-0 ${
+                      isSelected
+                        ? 'opacity-100'
+                        : 'opacity-0 group-hover/block:opacity-100 focus-within:opacity-100'
+                    }`}
+                  >
                     <button
                       type="button"
                       onClick={() => {
@@ -729,9 +1019,30 @@ export function BlockEditor({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setBlockMenuId(blockMenuId === block.id ? null : block.id)}
-                      aria-label="Block options and drag handle"
-                      className="flex h-6 w-5 cursor-grab items-center justify-center rounded text-[#A09F9A] hover:bg-black/[0.06] hover:text-[#37352F] active:cursor-grabbing dark:hover:bg-white/[0.08] dark:hover:text-white"
+                      onClick={(e) => {
+                        if (e.shiftKey) {
+                          const anchor = selectionAnchorId ?? focusedBlockId ?? block.id;
+                          setSelectedBlockIds(
+                            computeShiftSelectionRange(orderedBlockIds, anchor, block.id)
+                          );
+                          return;
+                        }
+                        if (e.metaKey || e.ctrlKey) {
+                          setSelectedBlockIds((prev) =>
+                            toggleBlockInSelection(orderedBlockIds, prev, block.id)
+                          );
+                          setSelectionAnchorId(block.id);
+                          return;
+                        }
+                        setBlockMenuId(blockMenuId === block.id ? null : block.id);
+                      }}
+                      aria-label="Block options and drag handle (Shift+Click to multi-select)"
+                      title="Drag to reorder · Click for options · Shift+Click to multi-select"
+                      className={`flex h-6 w-5 cursor-grab items-center justify-center rounded active:cursor-grabbing ${
+                        isSelected
+                          ? 'bg-[#2383E2]/15 text-[#2383E2]'
+                          : 'text-[#A09F9A] hover:bg-black/[0.06] hover:text-[#37352F] dark:hover:bg-white/[0.08] dark:hover:text-white'
+                      }`}
                     >
                       <GripVertical className="h-3.5 w-3.5" />
                     </button>
@@ -1061,7 +1372,10 @@ export function BlockEditor({
                             />
                           ) : (
                             <div
-                              onClick={() => focusBlock(block.id)}
+                              onClick={(e) => {
+                                if (e.shiftKey || e.metaKey || e.ctrlKey) return;
+                                focusBlock(block.id);
+                              }}
                               className="cursor-text leading-relaxed text-[#37352F] dark:text-[#E6E5E1]"
                             >
                               {block.content ? renderInlineContent(block.content) : <span className="text-[#9B9A97]">Callout note...</span>}
@@ -1184,7 +1498,10 @@ export function BlockEditor({
                             />
                           ) : (
                             <div
-                              onClick={() => focusBlock(block.id)}
+                              onClick={(e) => {
+                                if (e.shiftKey || e.metaKey || e.ctrlKey) return;
+                                focusBlock(block.id);
+                              }}
                               className={`cursor-text whitespace-pre-wrap ${
                                 block.type === 'heading1'
                                   ? 'mt-4 text-[28px] font-bold leading-tight tracking-[-0.02em] text-[#37352F] dark:text-white'
@@ -1258,24 +1575,57 @@ export function BlockEditor({
             })}
 
             {/* Click-below-to-add-block affordance */}
-            <button
-              type="button"
-              onClick={() => {
-                const last = orderedBlocks[orderedBlocks.length - 1];
-                const id = onAddBlock(last?.id ?? null, { type: 'paragraph', content: '' });
-                focusBlock(id);
-              }}
-              className="mt-2 flex w-full items-center gap-2 rounded-md py-2 text-left text-xs text-[#9B9A97] opacity-70 transition-opacity hover:opacity-100"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Click to add a block, or type &ldquo;/&rdquo; for commands
-            </button>
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const last = orderedBlocks[orderedBlocks.length - 1];
+                  const id = onAddBlock(last?.id ?? null, { type: 'paragraph', content: '' });
+                  focusBlock(id);
+                }}
+                className="flex items-center gap-2 rounded-md py-2 text-left text-xs text-[#9B9A97] opacity-75 transition-opacity hover:opacity-100"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Click to add a block, or type &ldquo;/&rdquo; for commands
+              </button>
+              <span className="text-[11px] text-[#9B9A97]/80">
+                Shift+Click or ⌘/Ctrl+Drag to multi-select · ⌘/ for shortcuts
+              </span>
+            </div>
           </div>
         )}
 
         {/* Embedded Database Area (when page has a NotionDatabase) */}
         {children && <div className="mt-8">{children}</div>}
       </div>
+
+      {/* Cmd+Drag / Ctrl+Drag Marquee Selection Box */}
+      {marqueeRect && (
+        <div
+          data-testid="block-marquee-box"
+          aria-hidden="true"
+          className="pointer-events-none fixed z-50 rounded border border-[#2383E2]/70 bg-[#2383E2]/12"
+          style={{
+            left: `${marqueeRect.left}px`,
+            top: `${marqueeRect.top}px`,
+            width: `${Math.max(2, marqueeRect.right - marqueeRect.left)}px`,
+            height: `${Math.max(2, marqueeRect.bottom - marqueeRect.top)}px`,
+          }}
+        />
+      )}
+
+      {/* Floating Batch Action Toolbar */}
+      <BlockSelectionToolbar
+        selectedCount={selectedBlockIds.length}
+        canMoveUp={canBatchMoveUp}
+        canMoveDown={canBatchMoveDown}
+        otherPages={otherPages}
+        onApplyStyle={handleBatchStyle}
+        onMove={handleBatchMove}
+        onMoveToPage={handleBatchMoveToPage}
+        onDelete={handleBatchDelete}
+        onClear={() => setSelectedBlockIds([])}
+      />
     </div>
   );
 }

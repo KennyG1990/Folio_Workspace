@@ -39,6 +39,12 @@ import {
   verifyVaultKey,
 } from '../lib/crypto';
 import { markdownToBlocks, pageToMarkdown } from '../lib/markdown';
+import {
+  planBatchMoveOrders,
+  planBatchStylePatch,
+  type BatchMoveTarget,
+  type BatchStyleAction,
+} from '../lib/blockSelection';
 import { createInitialWorkspace, type PageTemplate } from '../lib/seedData';
 import {
   createSyncChannel,
@@ -982,6 +988,182 @@ export function useWorkspaceEngine() {
     [mutatePage]
   );
 
+  const batchDeleteBlocks = useCallback(
+    (pageId: string, blockIds: string[]) => {
+      if (blockIds.length === 0) return;
+      const targetSet = new Set(blockIds);
+      mutatePage(pageId, (page, hlc) => {
+        const nextBlocks: Record<string, NotionBlock> = { ...page.blocks };
+        for (const id of targetSet) {
+          const existing = nextBlocks[id];
+          if (existing) {
+            nextBlocks[id] = { ...existing, deleted: true, hlc };
+          }
+        }
+        // Never leave a page with zero editable blocks
+        const remainingLive = Object.values(nextBlocks).filter((b) => !b.deleted);
+        if (remainingLive.length === 0) {
+          const fallbackId = `blk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+          nextBlocks[fallbackId] = {
+            id: fallbackId,
+            type: 'paragraph',
+            content: '',
+            order: generateOrderKey(null, null),
+            hlc,
+          };
+        }
+        return {
+          ...page,
+          blocks: nextBlocks,
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const batchApplyBlockStyle = useCallback(
+    (pageId: string, blockIds: string[], action: BatchStyleAction) => {
+      if (blockIds.length === 0) return;
+      const targetSet = new Set(blockIds);
+      mutatePage(pageId, (page, hlc) => {
+        const nextBlocks: Record<string, NotionBlock> = { ...page.blocks };
+        let changed = false;
+        for (const id of targetSet) {
+          const existing = nextBlocks[id];
+          if (!existing || existing.deleted) continue;
+          const patch = planBatchStylePatch(existing, action);
+          if (patch) {
+            nextBlocks[id] = { ...existing, ...patch, hlc };
+            changed = true;
+          }
+        }
+        if (!changed) return page;
+        return {
+          ...page,
+          blocks: nextBlocks,
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const batchMoveBlocks = useCallback(
+    (pageId: string, blockIds: string[], target: BatchMoveTarget) => {
+      if (blockIds.length === 0) return;
+      mutatePage(pageId, (page, hlc) => {
+        const ordered = getOrderedBlocks(page);
+        const orderUpdates = planBatchMoveOrders(ordered, blockIds, target);
+        const entries = Object.entries(orderUpdates);
+        if (entries.length === 0) return page;
+        const nextBlocks: Record<string, NotionBlock> = { ...page.blocks };
+        for (const [id, order] of entries) {
+          const existing = nextBlocks[id];
+          if (existing) {
+            nextBlocks[id] = { ...existing, order, hlc };
+          }
+        }
+        return {
+          ...page,
+          blocks: nextBlocks,
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const batchMoveBlocksToPage = useCallback(
+    (sourcePageId: string, targetPageId: string, blockIds: string[]) => {
+      if (!blockIds.length || sourcePageId === targetPageId) return;
+      const hlc = nextHlc();
+      const targetSet = new Set(blockIds);
+
+      setWorkspace((prev) => {
+        const sourcePage = prev.pages[sourcePageId];
+        const targetPage = prev.pages[targetPageId];
+        if (!sourcePage || !targetPage || targetPage.isTrashed) return prev;
+
+        const movingBlocks = getOrderedBlocks(sourcePage).filter((b) => targetSet.has(b.id));
+        if (movingBlocks.length === 0) return prev;
+
+        // 1. Append cloned blocks to targetPage with fresh IDs and order keys
+        const targetOrdered = getOrderedBlocks(targetPage);
+        let cursor = targetOrdered.length > 0 ? targetOrdered[targetOrdered.length - 1].order : null;
+        const nextTargetBlocks: Record<string, NotionBlock> = { ...targetPage.blocks };
+        movingBlocks.forEach((blk, idx) => {
+          const clonedId = `blk_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+          const newOrder = generateOrderKey(cursor, null);
+          cursor = newOrder;
+          nextTargetBlocks[clonedId] = {
+            ...blk,
+            id: clonedId,
+            order: newOrder,
+            hlc,
+            deleted: undefined,
+          };
+        });
+
+        // 2. Soft-delete moved blocks from sourcePage (preserve at least 1 editable paragraph)
+        const nextSourceBlocks: Record<string, NotionBlock> = { ...sourcePage.blocks };
+        for (const blk of movingBlocks) {
+          nextSourceBlocks[blk.id] = { ...blk, deleted: true, hlc };
+        }
+        if (Object.values(nextSourceBlocks).filter((b) => !b.deleted).length === 0) {
+          const fallbackId = `blk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+          nextSourceBlocks[fallbackId] = {
+            id: fallbackId,
+            type: 'paragraph',
+            content: '',
+            order: generateOrderKey(null, null),
+            hlc,
+          };
+        }
+
+        const now = Date.now();
+        const updatedSource: NotionPage = {
+          ...sourcePage,
+          blocks: nextSourceBlocks,
+          updatedAt: now,
+          hlc,
+        };
+        const updatedTarget: NotionPage = {
+          ...targetPage,
+          blocks: nextTargetBlocks,
+          updatedAt: now,
+          hlc,
+        };
+
+        const nextPages = {
+          ...prev.pages,
+          [sourcePageId]: updatedSource,
+          [targetPageId]: updatedTarget,
+        };
+        const nextWs: WorkspaceState = {
+          ...prev,
+          pages: nextPages,
+          lastHlc: hlc,
+        };
+
+        void saveLocalWorkspace(nextWs);
+        syncChannelRef.current?.post({
+          type: 'CRDT_WORKSPACE_UPDATE',
+          deviceId: deviceIdRef.current,
+          senderTabId: tabIdRef.current,
+          state: nextWs,
+        });
+        void enqueueEncryptedPage(updatedSource, nextPages);
+        void enqueueEncryptedPage(updatedTarget, nextPages);
+        return nextWs;
+      });
+    },
+    [enqueueEncryptedPage, nextHlc]
+  );
+
   const replacePageBlocksFromMarkdown = useCallback(
     (pageId: string, markdownText: string) => {
       mutatePage(pageId, (page, hlc) => {
@@ -1464,6 +1646,10 @@ export function useWorkspaceEngine() {
     updateBlock,
     deleteBlock,
     moveBlock,
+    batchDeleteBlocks,
+    batchApplyBlockStyle,
+    batchMoveBlocks,
+    batchMoveBlocksToPage,
     replacePageBlocksFromMarkdown,
     addDatabaseRow,
     updateDatabaseRow,

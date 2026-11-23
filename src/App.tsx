@@ -41,6 +41,7 @@ export default function App() {
   const [openAgentBlockers, setOpenAgentBlockers] = useState<number>(0);
   const [editorMode, setEditorMode] = useState<'blocks' | 'markdown'>('blocks');
   const [searchOpen, setSearchOpen] = useState(false);
+  const [searchModalMode, setSearchModalMode] = useState<'search' | 'help'>('search');
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -96,12 +97,17 @@ export default function App() {
       });
   }, [engine.agentBoardEventTick]);
 
-  // Global Cmd+K / Ctrl+K Quick Search & Cmd+\ Sidebar Toggle
+  // Global Cmd+K Quick Search, Cmd+/ Shortcuts Help & Cmd+\ Sidebar Toggle
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        setSearchModalMode('search');
         setSearchOpen((v) => !v);
+      } else if ((e.metaKey || e.ctrlKey) && e.key === '/') {
+        e.preventDefault();
+        setSearchModalMode('help');
+        setSearchOpen(true);
       } else if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
         e.preventDefault();
         setSidebarOpen((v) => !v);
@@ -316,7 +322,10 @@ export default function App() {
           engine.restorePage(id);
           setActiveView('page');
         }}
-        onOpenSearch={() => setSearchOpen(true)}
+        onOpenSearch={() => {
+          setSearchModalMode('search');
+          setSearchOpen(true);
+        }}
         onOpenTemplates={() => setTemplatesOpen(true)}
         onOpenOnboarding={() => setOnboardingOpen(true)}
         onOpenSettings={(tab = 'mcp') => setSettingsModal({ open: true, tab })}
@@ -464,6 +473,16 @@ export default function App() {
               onUpdateBlock={(blockId, patch) => engine.updateBlock(activePage.id, blockId, patch)}
               onDeleteBlock={(blockId) => engine.deleteBlock(activePage.id, blockId)}
               onMoveBlock={(blockId, targetIdx) => engine.moveBlock(activePage.id, blockId, targetIdx)}
+              onBatchDeleteBlocks={(blockIds) => engine.batchDeleteBlocks(activePage.id, blockIds)}
+              onBatchApplyStyle={(blockIds, action) =>
+                engine.batchApplyBlockStyle(activePage.id, blockIds, action)
+              }
+              onBatchMoveBlocks={(blockIds, target) =>
+                engine.batchMoveBlocks(activePage.id, blockIds, target)
+              }
+              onBatchMoveBlocksToPage={(targetPageId, blockIds) =>
+                engine.batchMoveBlocksToPage(activePage.id, targetPageId, blockIds)
+              }
               onReplaceBlocksFromMarkdown={(md) =>
                 engine.replacePageBlocksFromMarkdown(activePage.id, md)
               }
@@ -513,6 +532,7 @@ export default function App() {
 
       <QuickSearchModal
         isOpen={searchOpen}
+        initialMode={searchModalMode}
         pages={engine.workspace.pages}
         onClose={() => setSearchOpen(false)}
         onSelectPage={(id) => {
