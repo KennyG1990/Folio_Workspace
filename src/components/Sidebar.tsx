@@ -7,6 +7,7 @@ import {
   Database,
   Download,
   FilePlus2,
+  GitBranch,
   LayoutTemplate,
   MoreHorizontal,
   PanelLeftClose,
@@ -15,6 +16,7 @@ import {
   Search,
   Settings,
   Shield,
+  Sliders,
   Star,
   Trash2,
 } from 'lucide-react';
@@ -25,7 +27,7 @@ interface SidebarProps {
   workspaceName: string;
   pages: Record<string, NotionPage>;
   activePageId: string;
-  activeView: 'page' | 'agent-board';
+  activeView: 'page' | 'agent-board' | 'github-hub' | 'enterprise-hub';
   openAgentBlockers: number;
   isOpen: boolean;
   syncStatus: SyncStatus;
@@ -34,6 +36,8 @@ interface SidebarProps {
   onToggleCollapse: () => void;
   onSelectPage: (id: string) => void;
   onSelectAgentBoard: () => void;
+  onSelectGitHubHub: () => void;
+  onSelectEnterpriseHub: () => void;
   onCreatePage: (parentId?: string | null, pageType?: 'page' | 'database') => void;
   onDuplicatePage: (id: string) => void;
   onToggleFavorite: (id: string, isFavorite: boolean) => void;
@@ -57,6 +61,8 @@ export function Sidebar({
   onToggleCollapse,
   onSelectPage,
   onSelectAgentBoard,
+  onSelectGitHubHub,
+  onSelectEnterpriseHub,
   onCreatePage,
   onDuplicatePage,
   onToggleFavorite,
@@ -320,6 +326,40 @@ export function Sidebar({
                 !{openAgentBlockers}
               </span>
             )}
+          </button>
+
+          <button
+            type="button"
+            data-testid="sidebar-github-hub-btn"
+            onClick={() => {
+              onSelectGitHubHub();
+              onCloseMobile();
+            }}
+            className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13.5px] transition-colors ${
+              activeView === 'github-hub'
+                ? 'bg-black/[0.08] font-medium text-[#37352F] dark:bg-white/[0.1] dark:text-white'
+                : 'text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white'
+            }`}
+          >
+            <GitBranch className="h-4 w-4 text-[#0F7B6C] dark:text-[#4DAB9A]" />
+            GitHub &amp; Actions
+          </button>
+
+          <button
+            type="button"
+            data-testid="sidebar-enterprise-hub-btn"
+            onClick={() => {
+              onSelectEnterpriseHub();
+              onCloseMobile();
+            }}
+            className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13.5px] transition-colors ${
+              activeView === 'enterprise-hub'
+                ? 'bg-black/[0.08] font-medium text-[#37352F] dark:bg-white/[0.1] dark:text-white'
+                : 'text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white'
+            }`}
+          >
+            <Sliders className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+            Automations &amp; Storage
           </button>
 
           <button

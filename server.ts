@@ -14,12 +14,75 @@ import {
   runAiAssist,
 } from './src/server/aiRouter';
 import {
+  getAgentOperationsMetrics,
   getAgentThreadDetail,
   listAgentChannels,
   listAgentThreads,
   seedDefaultAgentBoard,
 } from './src/server/agentBoard';
-import type { AiProviderId, AiTaskType, CollaboratorPresence } from './src/types/notion';
+import {
+  completeGitHubOAuthCallback,
+  consumeGitHubOAuthState,
+  createGitHubAuthorizeUrl,
+  executeWorkflowRun,
+  fetchGitHubUserRepos,
+  getGitHubConnectionStatus,
+  listFolioReleases,
+  listFolioWorkflows,
+  listGitHubConnectors,
+  listTrackedItems,
+  listWorkflowRuns,
+  seedDefaultGitHubHub,
+  syncGitHubConnector,
+  verifyGitHubWebhookSignature,
+} from './src/server/githubHub';
+import {
+  decryptSecretValue,
+  encryptSecretValue,
+  listWorkspaceSecrets,
+  upsertWorkspaceSecret,
+} from './src/server/secretsVault';
+import { maskSecretHint, parseWorkflowYaml } from './src/lib/folioActions';
+import {
+  applyEnterpriseSecurityHeaders,
+  createAdminLockGuard,
+  createSlidingWindowRateLimiter,
+  enforceSameOriginOnMutations,
+  getEnterpriseSecurityStatus,
+  getWorkspaceSecurityConfig,
+  hashPasscodeScrypt,
+  issueAdminSessionToken,
+  revokeAdminSessionHeader,
+  verifyEnvPasscode,
+  verifyPasscodeScrypt,
+} from './src/server/security';
+import {
+  approveRetirementBatch,
+  emitFolioEvent,
+  exportEncryptedDatabaseBundle,
+  getClerkPolicy,
+  getStorageBackendConfig,
+  importEncryptedDatabaseBundle,
+  listClerkArchives,
+  listClerkRuns,
+  listTriggerExecutions,
+  listTriggerRules,
+  pushBundleToRemoteServer,
+  runBoardClerk,
+  seedDefaultEnterpriseToolkit,
+  updateClerkPolicy,
+  updateStorageBackendConfig,
+  type EncryptedDatabaseBundle,
+} from './src/server/enterpriseEngine';
+import type {
+  AgentMetricsWindow,
+  AiProviderId,
+  AiTaskType,
+  CollaboratorPresence,
+  SecretScope,
+  StorageBackendMode,
+  TriggerEventType,
+} from './src/types/notion';
 
 if (!process.env.DATABASE_URL) {
   process.env.DATABASE_URL = 'file:./folio.db';
@@ -222,6 +285,8 @@ async function seedDefaultDatabaseState(): Promise<void> {
 
   await ensureDefaultAiRouteRules(prisma);
   await seedDefaultAgentBoard(prisma);
+  await seedDefaultGitHubHub(prisma);
+  await seedDefaultEnterpriseToolkit(prisma);
 }
 
 async function bootstrapServer() {
@@ -229,13 +294,36 @@ async function bootstrapServer() {
 
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '5mb' }));
+  app.use(
+    express.json({
+      limit: '8mb',
+      verify: (req, _res, buf) => {
+        (req as Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+      },
+    })
+  );
 
-  app.use((_req: Request, res: Response, next: NextFunction) => {
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    next();
+  // Enterprise security headers, same-origin CSRF check on mutations, and tiered rate limits
+  app.use(applyEnterpriseSecurityHeaders);
+  app.use('/api', enforceSameOriginOnMutations);
+
+  const authRateLimiter = createSlidingWindowRateLimiter({
+    maxRequests: 30,
+    windowMs: 60_000,
+    bucketPrefix: 'auth',
   });
+  const apiRateLimiter = createSlidingWindowRateLimiter({
+    maxRequests: 240,
+    windowMs: 60_000,
+    bucketPrefix: 'api',
+  });
+  const adminLockGuard = createAdminLockGuard(prisma);
+
+  app.use('/api/oauth/token', authRateLimiter);
+  app.use('/api/security/unlock', authRateLimiter);
+  app.use('/api/security/claim-admin', authRateLimiter);
+  app.use('/api/github/webhook', authRateLimiter);
+  app.use('/api', apiRateLimiter);
 
   // ---------------------------------------------------------------------------
   // 1. HEALTH & DISCOVERY
@@ -720,6 +808,17 @@ async function bootstrapServer() {
     res.json({ channels });
   });
 
+  app.get('/api/agents/metrics', async (req, res) => {
+    const rawWindow = String(req.query.window || 'all');
+    const window: AgentMetricsWindow =
+      rawWindow === '24h' || rawWindow === '7d' || rawWindow === '30d' || rawWindow === 'all'
+        ? rawWindow
+        : 'all';
+    const channelId = req.query.channelId ? String(req.query.channelId) : 'all';
+    const metrics = await getAgentOperationsMetrics(prisma, { channelId, window });
+    res.json({ metrics });
+  });
+
   const createChannelSchema = z.object({
     name: z.string().min(2).max(50),
     description: z.string().max(240).default(''),
@@ -758,6 +857,9 @@ async function bootstrapServer() {
       kind: req.query.kind ? String(req.query.kind) : undefined,
       status: req.query.status ? String(req.query.status) : undefined,
       agent: req.query.agent ? String(req.query.agent) : undefined,
+      awaiting: req.query.awaiting ? String(req.query.awaiting) : undefined,
+      verdict: req.query.verdict ? String(req.query.verdict) : undefined,
+      includeArchived: req.query.includeArchived === 'true',
       q: req.query.q ? String(req.query.q) : undefined,
     });
     res.json({ threads });
@@ -779,6 +881,13 @@ async function bootstrapServer() {
     priority: z.enum(['critical', 'high', 'medium', 'low']).default('medium'),
     fromAgent: z.string().min(1).max(60),
     toAgent: z.string().min(1).max(60).default('any'),
+    awaitingActor: z.string().max(60).optional(),
+    verdict: z.enum(['PENDING', 'VERIFIED', 'WITHDRAWN', 'SUPERSEDED']).default('PENDING'),
+    isProtected: z.boolean().default(false),
+    isStandingChannel: z.boolean().default(false),
+    lastCommitSha: z.string().max(64).nullable().optional(),
+    githubItemId: z.string().max(80).nullable().optional(),
+    githubIssueUrl: z.string().max(300).nullable().optional(),
     senderProvider: z.enum(['codex', 'chatgpt', 'claude', 'custom', 'human']).default('human'),
     linkedPageId: z.string().nullable().optional(),
     gitBranch: z.string().max(120).nullable().optional(),
@@ -804,12 +913,19 @@ async function bootstrapServer() {
         status: d.kind === 'blocker' ? 'blocked' : 'open',
         fromAgent: d.fromAgent,
         toAgent: d.toAgent,
+        awaitingActor: d.awaitingActor || d.toAgent,
+        verdict: d.verdict,
+        isProtected: d.isProtected,
+        isStandingChannel: d.isStandingChannel,
+        lastCommitSha: d.lastCommitSha || null,
+        githubItemId: d.githubItemId || null,
+        githubIssueUrl: d.githubIssueUrl || null,
         linkedPageId: d.linkedPageId || null,
         gitBranch: d.gitBranch || null,
         filePathsJson: JSON.stringify(d.filePaths),
         reproSteps: d.reproSteps || null,
         acceptanceCriteria: d.acceptanceCriteria || null,
-        summary: d.bodyMarkdown.slice(0, 220),
+        summary: d.bodyMarkdown.slice(0, 280),
         messages: {
           create: {
             senderAgent: d.fromAgent,
@@ -821,8 +937,18 @@ async function bootstrapServer() {
         },
       },
     });
+    if (d.githubItemId) {
+      await prisma.gitHubTrackedItem
+        .update({ where: { id: d.githubItemId }, data: { linkedThreadId: created.id } })
+        .catch(() => null);
+    }
     const detail = await getAgentThreadDetail(prisma, created.id);
     broadcastAgentBoardEvent({ action: 'thread:created', threadId: created.id });
+    void emitFolioEvent(prisma, {
+      eventType: 'thread.created',
+      payload: { thread: detail },
+      onBoardEvent: broadcastAgentBoardEvent,
+    }).catch(() => null);
     res.status(201).json({ thread: detail });
   });
 
@@ -886,6 +1012,11 @@ async function bootstrapServer() {
 
     broadcastAgentBoardEvent({ action: 'message:created', threadId: existing.id, messageId: msg.id });
     const detail = await getAgentThreadDetail(prisma, existing.id);
+    void emitFolioEvent(prisma, {
+      eventType: nextStatus === 'resolved' ? 'thread.resolved' : 'thread.message_posted',
+      payload: { thread: detail, message: msg },
+      onBoardEvent: broadcastAgentBoardEvent,
+    }).catch(() => null);
     res.status(201).json({ thread: detail });
   });
 
@@ -894,6 +1025,15 @@ async function bootstrapServer() {
       status: z.enum(['open', 'claimed', 'blocked', 'resolved']).optional(),
       claimedBy: z.string().nullable().optional(),
       toAgent: z.string().max(60).optional(),
+      awaitingActor: z.string().max(60).optional(),
+      verdict: z.enum(['PENDING', 'VERIFIED', 'WITHDRAWN', 'SUPERSEDED']).optional(),
+      isProtected: z.boolean().optional(),
+      isStandingChannel: z.boolean().optional(),
+      supersededByThreadId: z.string().nullable().optional(),
+      lastCommitSha: z.string().max(64).nullable().optional(),
+      githubItemId: z.string().nullable().optional(),
+      githubIssueUrl: z.string().max(300).nullable().optional(),
+      archived: z.boolean().optional(),
       priority: z.enum(['critical', 'high', 'medium', 'low']).optional(),
       summary: z.string().max(2000).optional(),
     });
@@ -908,12 +1048,87 @@ async function bootstrapServer() {
         ...(parsed.data.status !== undefined ? { status: parsed.data.status } : {}),
         ...(parsed.data.claimedBy !== undefined ? { claimedBy: parsed.data.claimedBy } : {}),
         ...(parsed.data.toAgent !== undefined ? { toAgent: parsed.data.toAgent } : {}),
+        ...(parsed.data.awaitingActor !== undefined ? { awaitingActor: parsed.data.awaitingActor } : {}),
+        ...(parsed.data.verdict !== undefined ? { verdict: parsed.data.verdict } : {}),
+        ...(parsed.data.isProtected !== undefined ? { isProtected: parsed.data.isProtected } : {}),
+        ...(parsed.data.isStandingChannel !== undefined ? { isStandingChannel: parsed.data.isStandingChannel } : {}),
+        ...(parsed.data.supersededByThreadId !== undefined ? { supersededByThreadId: parsed.data.supersededByThreadId } : {}),
+        ...(parsed.data.lastCommitSha !== undefined ? { lastCommitSha: parsed.data.lastCommitSha } : {}),
+        ...(parsed.data.githubItemId !== undefined ? { githubItemId: parsed.data.githubItemId } : {}),
+        ...(parsed.data.githubIssueUrl !== undefined ? { githubIssueUrl: parsed.data.githubIssueUrl } : {}),
+        ...(parsed.data.archived !== undefined ? { archivedAt: parsed.data.archived ? new Date() : null } : {}),
         ...(parsed.data.priority !== undefined ? { priority: parsed.data.priority } : {}),
         ...(parsed.data.summary !== undefined ? { summary: parsed.data.summary } : {}),
       },
     });
     broadcastAgentBoardEvent({ action: 'thread:updated', threadId: updated.id });
     const detail = await getAgentThreadDetail(prisma, updated.id);
+    if (parsed.data.status === 'resolved' || parsed.data.status === 'blocked') {
+      void emitFolioEvent(prisma, {
+        eventType: parsed.data.status === 'resolved' ? 'thread.resolved' : 'thread.blocked',
+        payload: { thread: detail },
+        onBoardEvent: broadcastAgentBoardEvent,
+      }).catch(() => null);
+    }
+    res.json({ thread: detail });
+  });
+
+  app.post('/api/agents/threads/:id/link-github', async (req, res) => {
+    const schema = z.object({
+      githubItemId: z.string().min(1).nullable(),
+      commitSha: z.string().max(64).nullable().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid GitHub link request' });
+      return;
+    }
+    const thread = await prisma.agentThread.findUnique({ where: { id: req.params.id } });
+    if (!thread) {
+      res.status(404).json({ error: 'Thread not found' });
+      return;
+    }
+    if (!parsed.data.githubItemId) {
+      await prisma.agentThread.update({
+        where: { id: thread.id },
+        data: { githubItemId: null, githubIssueUrl: null },
+      });
+      await prisma.gitHubTrackedItem.updateMany({
+        where: { linkedThreadId: thread.id },
+        data: { linkedThreadId: null },
+      });
+      broadcastAgentBoardEvent({ action: 'thread:updated', threadId: thread.id });
+      res.json({ thread: await getAgentThreadDetail(prisma, thread.id) });
+      return;
+    }
+
+    const item = await prisma.gitHubTrackedItem.findUnique({ where: { id: parsed.data.githubItemId } });
+    if (!item) {
+      res.status(404).json({ error: 'GitHub issue/PR not found' });
+      return;
+    }
+    const ghUrl =
+      item.externalUrl ||
+      `https://github.com/${item.repoFullName}/${item.kind === 'pull_request' ? 'pull' : 'issues'}/${item.number}`;
+    await prisma.agentThread.update({
+      where: { id: thread.id },
+      data: {
+        githubItemId: item.id,
+        githubIssueUrl: ghUrl,
+        ...(parsed.data.commitSha ? { lastCommitSha: parsed.data.commitSha } : {}),
+      },
+    });
+    await prisma.gitHubTrackedItem.update({
+      where: { id: item.id },
+      data: { linkedThreadId: thread.id },
+    });
+    const detail = await getAgentThreadDetail(prisma, thread.id);
+    broadcastAgentBoardEvent({ action: 'thread:updated', threadId: thread.id });
+    void emitFolioEvent(prisma, {
+      eventType: 'github.issue_linked',
+      payload: { thread: detail, github: item },
+      onBoardEvent: broadcastAgentBoardEvent,
+    }).catch(() => null);
     res.json({ thread: detail });
   });
 
@@ -923,7 +1138,19 @@ async function bootstrapServer() {
     res.json({ deleted: true });
   });
 
-  // OAuth-Protected Agent Board REST Endpoints for External SWE Agents
+  // OAuth-Protected Agent Board REST API v1 (100% Agent Awareness & Full Control)
+  app.get('/api/v1/agent-board/channels', async (req, res) => {
+    const startMs = Date.now();
+    const auth = await verifyBearerToken(req);
+    if (!auth) {
+      res.status(401).json({ error: 'Unauthorized: Bearer token required' });
+      return;
+    }
+    const channels = await listAgentChannels(prisma);
+    await recordAudit(auth.providerType, 'GET', '/api/v1/agent-board/channels', 200, startMs, `Listed ${channels.length} channels`);
+    res.json({ channels });
+  });
+
   app.get('/api/v1/agent-board/threads', async (req, res) => {
     const startMs = Date.now();
     const auth = await verifyBearerToken(req);
@@ -936,9 +1163,28 @@ async function bootstrapServer() {
       status: req.query.status ? String(req.query.status) : undefined,
       kind: req.query.kind ? String(req.query.kind) : undefined,
       agent: req.query.agent ? String(req.query.agent) : undefined,
+      awaiting: req.query.awaiting ? String(req.query.awaiting) : undefined,
+      verdict: req.query.verdict ? String(req.query.verdict) : undefined,
+      includeArchived: req.query.includeArchived === 'true',
     });
     await recordAudit(auth.providerType, 'GET', '/api/v1/agent-board/threads', 200, startMs, `Listed ${threads.length} handoff threads`);
     res.json({ threads });
+  });
+
+  app.get('/api/v1/agent-board/threads/:id', async (req, res) => {
+    const startMs = Date.now();
+    const auth = await verifyBearerToken(req);
+    if (!auth) {
+      res.status(401).json({ error: 'Unauthorized: Bearer token required' });
+      return;
+    }
+    const thread = await getAgentThreadDetail(prisma, req.params.id);
+    if (!thread) {
+      res.status(404).json({ error: 'Thread not found' });
+      return;
+    }
+    await recordAudit(auth.providerType, 'GET', `/api/v1/agent-board/threads/${thread.id}`, 200, startMs, `Inspected thread ${thread.title}`);
+    res.json({ thread });
   });
 
   app.post('/api/v1/agent-board/threads', async (req, res) => {
@@ -971,9 +1217,14 @@ async function bootstrapServer() {
         status: kind === 'blocker' ? 'blocked' : 'open',
         fromAgent: String(req.body?.fromAgent || auth.clientName),
         toAgent: String(req.body?.toAgent || 'any'),
+        awaitingActor: String(req.body?.awaitingActor || req.body?.toAgent || 'any'),
+        verdict: String(req.body?.verdict || 'PENDING'),
+        lastCommitSha: req.body?.lastCommitSha ? String(req.body.lastCommitSha).slice(0, 64) : null,
+        githubItemId: req.body?.githubItemId ? String(req.body.githubItemId) : null,
+        githubIssueUrl: req.body?.githubIssueUrl ? String(req.body.githubIssueUrl).slice(0, 300) : null,
         gitBranch: req.body?.gitBranch ? String(req.body.gitBranch) : null,
         filePathsJson: JSON.stringify(Array.isArray(req.body?.filePaths) ? req.body.filePaths : []),
-        summary: bodyMarkdown.slice(0, 220),
+        summary: bodyMarkdown.slice(0, 280),
         messages: {
           create: {
             senderAgent: String(req.body?.fromAgent || auth.clientName),
@@ -988,6 +1239,127 @@ async function bootstrapServer() {
     broadcastAgentBoardEvent({ action: 'thread:created', threadId: created.id });
     await recordAudit(auth.providerType, 'POST', '/api/v1/agent-board/threads', 201, startMs, `Agent created ${kind}: ${title}`);
     res.status(201).json({ thread: await getAgentThreadDetail(prisma, created.id) });
+  });
+
+  app.patch('/api/v1/agent-board/threads/:id', async (req, res) => {
+    const startMs = Date.now();
+    const auth = await verifyBearerToken(req);
+    if (!auth) {
+      res.status(401).json({ error: 'Unauthorized: Bearer token required' });
+      return;
+    }
+    const existing = await prisma.agentThread.findUnique({ where: { id: req.params.id } });
+    if (!existing) {
+      res.status(404).json({ error: 'Thread not found' });
+      return;
+    }
+    if (existing.isProtected && (req.body?.archived === true || req.body?.status === 'resolved')) {
+      res.status(403).json({ error: 'Protected standing row cannot be archived or closed by automated agent call.' });
+      return;
+    }
+    const updated = await prisma.agentThread.update({
+      where: { id: existing.id },
+      data: {
+        ...(req.body?.status ? { status: String(req.body.status) } : {}),
+        ...(req.body?.claimedBy !== undefined ? { claimedBy: req.body.claimedBy ? String(req.body.claimedBy) : null } : {}),
+        ...(req.body?.toAgent ? { toAgent: String(req.body.toAgent) } : {}),
+        ...(req.body?.awaitingActor ? { awaitingActor: String(req.body.awaitingActor) } : {}),
+        ...(req.body?.verdict ? { verdict: String(req.body.verdict) } : {}),
+        ...(req.body?.priority ? { priority: String(req.body.priority) } : {}),
+        ...(req.body?.summary !== undefined ? { summary: String(req.body.summary).slice(0, 2000) } : {}),
+        ...(req.body?.lastCommitSha !== undefined ? { lastCommitSha: req.body.lastCommitSha ? String(req.body.lastCommitSha).slice(0, 64) : null } : {}),
+        ...(req.body?.supersededByThreadId !== undefined ? { supersededByThreadId: req.body.supersededByThreadId ? String(req.body.supersededByThreadId) : null } : {}),
+        ...(req.body?.archived !== undefined ? { archivedAt: req.body.archived ? new Date() : null } : {}),
+      },
+    });
+    broadcastAgentBoardEvent({ action: 'thread:updated', threadId: updated.id });
+    await recordAudit(auth.providerType, 'PATCH', `/api/v1/agent-board/threads/${updated.id}`, 200, startMs, `Updated thread ${updated.id}`);
+    res.json({ thread: await getAgentThreadDetail(prisma, updated.id) });
+  });
+
+  app.post('/api/v1/agent-board/threads/:id/messages', async (req, res) => {
+    const startMs = Date.now();
+    const auth = await verifyBearerToken(req);
+    if (!auth) {
+      res.status(401).json({ error: 'Unauthorized: Bearer token required' });
+      return;
+    }
+    const existing = await prisma.agentThread.findUnique({ where: { id: req.params.id } });
+    if (!existing) {
+      res.status(404).json({ error: 'Thread not found' });
+      return;
+    }
+    const bodyMarkdown = String(req.body?.bodyMarkdown || req.body?.body || '').slice(0, 40000);
+    if (!bodyMarkdown) {
+      res.status(400).json({ error: 'bodyMarkdown is required' });
+      return;
+    }
+    const messageType = String(req.body?.messageType || 'comment');
+    const msg = await prisma.agentMessage.create({
+      data: {
+        threadId: existing.id,
+        senderAgent: String(req.body?.senderAgent || auth.clientName),
+        senderProvider: auth.providerType,
+        messageType,
+        bodyMarkdown,
+        artifactsJson: JSON.stringify(Array.isArray(req.body?.artifacts) ? req.body.artifacts : []),
+      },
+    });
+    await prisma.agentThread.update({
+      where: { id: existing.id },
+      data: {
+        ...(messageType === 'resolution' ? { status: 'resolved' } : {}),
+        ...(messageType === 'blocker' ? { status: 'blocked' } : {}),
+        ...(req.body?.handoffToAgent
+          ? { toAgent: String(req.body.handoffToAgent), awaitingActor: String(req.body.handoffToAgent), claimedBy: null, status: 'open' }
+          : {}),
+        updatedAt: new Date(),
+      },
+    });
+    broadcastAgentBoardEvent({ action: 'message:created', threadId: existing.id, messageId: msg.id });
+    await recordAudit(auth.providerType, 'POST', `/api/v1/agent-board/threads/${existing.id}/messages`, 201, startMs, `Posted ${messageType}`);
+    res.status(201).json({ thread: await getAgentThreadDetail(prisma, existing.id) });
+  });
+
+  app.get('/api/v1/agent-board/metrics', async (req, res) => {
+    const startMs = Date.now();
+    const auth = await verifyBearerToken(req);
+    if (!auth) {
+      res.status(401).json({ error: 'Unauthorized: Bearer token required' });
+      return;
+    }
+    const rawWindow = String(req.query.window || '7d');
+    const window: AgentMetricsWindow =
+      rawWindow === '24h' || rawWindow === '7d' || rawWindow === '30d' || rawWindow === 'all'
+        ? rawWindow
+        : '7d';
+    const metrics = await getAgentOperationsMetrics(prisma, {
+      channelId: req.query.channelId ? String(req.query.channelId) : 'all',
+      window,
+    });
+    await recordAudit(auth.providerType, 'GET', '/api/v1/agent-board/metrics', 200, startMs, `Fetched metrics (${window})`);
+    res.json({ metrics });
+  });
+
+  app.post('/api/v1/agent-board/clerk/run', async (req, res) => {
+    const startMs = Date.now();
+    const auth = await verifyBearerToken(req);
+    if (!auth) {
+      res.status(401).json({ error: 'Unauthorized: Bearer token required' });
+      return;
+    }
+    const mode = req.body?.mode === 'execute' ? 'execute' : 'dry_run';
+    try {
+      const run = await runBoardClerk(prisma, {
+        mode,
+        triggeredBy: `agent:${auth.clientName}`,
+        onBoardEvent: broadcastAgentBoardEvent,
+      });
+      await recordAudit(auth.providerType, 'POST', '/api/v1/agent-board/clerk/run', 200, startMs, run.summaryLine);
+      res.json({ run });
+    } catch (err) {
+      res.status(409).json({ error: err instanceof Error ? err.message : 'Clerk run conflict' });
+    }
   });
 
   // ---------------------------------------------------------------------------
@@ -1332,21 +1704,47 @@ async function bootstrapServer() {
       },
     },
     {
+      name: 'list_channels',
+      description: 'List all Agent Handoff Board channels with open blocker counts and total thread counts.',
+      inputSchema: { type: 'object', properties: {} },
+    },
+    {
+      name: 'create_channel',
+      description: 'Create a new SWE channel on the Agent Handoff Board.',
+      inputSchema: {
+        type: 'object',
+        properties: { name: { type: 'string' }, description: { type: 'string' } },
+        required: ['name'],
+      },
+    },
+    {
       name: 'list_handoff_threads',
-      description: 'List SWE agent handoffs, blockers, frictions, and issues from the Agent Handoff Board.',
+      description: 'List SWE agent handoffs, blockers, frictions, issues, GitHub links, and Clerk flags from the Agent Handoff Board.',
       inputSchema: {
         type: 'object',
         properties: {
           channel: { type: 'string', description: 'Channel slug (e.g. backend-architecture, ci-and-blockers)' },
           status: { type: 'string', description: 'open | claimed | blocked | resolved' },
           kind: { type: 'string', description: 'handoff | blocker | friction | issue | note' },
-          agent: { type: 'string', description: 'Filter by fromAgent, toAgent, or claimedBy' },
+          agent: { type: 'string', description: 'Filter by fromAgent, toAgent, awaitingActor, or claimedBy' },
+          awaiting: { type: 'string', description: 'Filter by exact Awaiting actor (e.g. Nobody, codex-swe)' },
+          verdict: { type: 'string', description: 'PENDING | VERIFIED | WITHDRAWN | SUPERSEDED' },
+          includeArchived: { type: 'boolean', description: 'Include retired/archived threads' },
         },
       },
     },
     {
+      name: 'get_handoff_thread',
+      description: 'Fetch complete thread detail including all messages, artifacts, linked GitHub PR/Issue, governance fields, and Clerk flags.',
+      inputSchema: {
+        type: 'object',
+        properties: { threadId: { type: 'string' } },
+        required: ['threadId'],
+      },
+    },
+    {
       name: 'create_handoff_thread',
-      description: 'Create a structured SWE handoff, blocker, friction, or issue for another agent.',
+      description: 'Create a structured SWE handoff, blocker, friction, or issue with optional GitHub Issue/PR link and governance fields.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1356,11 +1754,33 @@ async function bootstrapServer() {
           priority: { type: 'string', enum: ['critical', 'high', 'medium', 'low'] },
           fromAgent: { type: 'string' },
           toAgent: { type: 'string' },
+          awaitingActor: { type: 'string' },
+          verdict: { type: 'string', enum: ['PENDING', 'VERIFIED', 'WITHDRAWN', 'SUPERSEDED'] },
           gitBranch: { type: 'string' },
+          lastCommitSha: { type: 'string' },
+          githubItemId: { type: 'string' },
           filePaths: { type: 'array', items: { type: 'string' } },
           bodyMarkdown: { type: 'string' },
         },
         required: ['title', 'bodyMarkdown'],
+      },
+    },
+    {
+      name: 'update_handoff_thread',
+      description: 'Update status, priority, awaitingActor, verdict, commit SHA, successor thread, or summary on a thread (protects standing rows).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          threadId: { type: 'string' },
+          status: { type: 'string', enum: ['open', 'claimed', 'blocked', 'resolved'] },
+          priority: { type: 'string', enum: ['critical', 'high', 'medium', 'low'] },
+          awaitingActor: { type: 'string' },
+          verdict: { type: 'string', enum: ['PENDING', 'VERIFIED', 'WITHDRAWN', 'SUPERSEDED'] },
+          lastCommitSha: { type: 'string' },
+          supersededByThreadId: { type: 'string' },
+          summary: { type: 'string' },
+        },
+        required: ['threadId'],
       },
     },
     {
@@ -1370,6 +1790,15 @@ async function bootstrapServer() {
         type: 'object',
         properties: { threadId: { type: 'string' }, agentName: { type: 'string' } },
         required: ['threadId', 'agentName'],
+      },
+    },
+    {
+      name: 'unclaim_handoff_thread',
+      description: 'Release claim on a handoff thread so another agent can pick it up.',
+      inputSchema: {
+        type: 'object',
+        properties: { threadId: { type: 'string' } },
+        required: ['threadId'],
       },
     },
     {
@@ -1385,6 +1814,78 @@ async function bootstrapServer() {
           handoffToAgent: { type: 'string' },
         },
         required: ['threadId', 'bodyMarkdown'],
+      },
+    },
+    {
+      name: 'archive_handoff_thread',
+      description: 'Move a non-protected thread to recoverable archive (never permanently deletes).',
+      inputSchema: {
+        type: 'object',
+        properties: { threadId: { type: 'string' }, restore: { type: 'boolean' } },
+        required: ['threadId'],
+      },
+    },
+    {
+      name: 'get_agent_operations_metrics',
+      description: 'Read live Agent Operations KPIs, handoff success rates, median/P95 latency, and channel health.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          window: { type: 'string', enum: ['24h', '7d', '30d', 'all'] },
+          channelId: { type: 'string' },
+        },
+      },
+    },
+    {
+      name: 'list_github_items',
+      description: 'List tracked GitHub Issues & Pull Requests along with their linked Folio Agent Board threads.',
+      inputSchema: {
+        type: 'object',
+        properties: { kind: { type: 'string' }, state: { type: 'string' } },
+      },
+    },
+    {
+      name: 'link_github_to_thread',
+      description: 'Bidirectionally link a GitHub Issue or Pull Request directly to an Agent Handoff Board thread.',
+      inputSchema: {
+        type: 'object',
+        properties: { threadId: { type: 'string' }, githubItemId: { type: 'string' }, commitSha: { type: 'string' } },
+        required: ['threadId', 'githubItemId'],
+      },
+    },
+    {
+      name: 'run_board_clerk',
+      description: 'Run the deterministic zero-LLM Board Clerk (dry_run or execute) to check caps, 300-char Details, 6h retirement eligibility, and flags.',
+      inputSchema: {
+        type: 'object',
+        properties: { mode: { type: 'string', enum: ['dry_run', 'execute'] } },
+      },
+    },
+    {
+      name: 'get_clerk_status',
+      description: 'Read current Board Clerk policy thresholds, latest run ledger, pending retirement batch, and archive entry count.',
+      inputSchema: { type: 'object', properties: {} },
+    },
+    {
+      name: 'approve_retirement_batch',
+      description: 'Approve a pending Board Clerk retirement batch (revalidates 30-min edit cooldown and archives verbatim copies before retiring).',
+      inputSchema: {
+        type: 'object',
+        properties: { threadIds: { type: 'array', items: { type: 'string' } } },
+        required: ['threadIds'],
+      },
+    },
+    {
+      name: 'list_event_triggers',
+      description: 'List scriptable Folio event triggers and recent automated rule executions.',
+      inputSchema: { type: 'object', properties: {} },
+    },
+    {
+      name: 'dispatch_folio_workflow',
+      description: 'Trigger a Folio Actions YAML workflow manually by workflowId or slug.',
+      inputSchema: {
+        type: 'object',
+        properties: { workflowId: { type: 'string' }, slug: { type: 'string' } },
       },
     },
   ];
@@ -1498,18 +1999,71 @@ async function bootstrapServer() {
         const toolName = String(params.name || '');
         const args = params.arguments || {};
 
+        if (toolName === 'list_channels') {
+          const channels = await listAgentChannels(prisma);
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP list_channels -> ${channels.length}`);
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify({ count: channels.length, channels }, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'create_channel') {
+          const slug = String(args.name || '')
+            .trim()
+            .toLowerCase()
+            .replace(/[^a-z0-9-]+/g, '-')
+            .replace(/^-|-$/g, '');
+          if (!slug) {
+            res.json({ jsonrpc: '2.0', id: rpcId, error: { code: -32602, message: 'Invalid channel name' } });
+            return;
+          }
+          const ch = await prisma.agentChannel.upsert({
+            where: { slug },
+            update: { description: String(args.description || '') },
+            create: { slug, name: slug, description: String(args.description || '') },
+          });
+          broadcastAgentBoardEvent({ action: 'channel:created', channelId: ch.id });
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify({ channel: ch }) }] },
+          });
+          return;
+        }
+
         if (toolName === 'list_handoff_threads') {
           const threads = await listAgentThreads(prisma, {
             channelSlug: args.channel ? String(args.channel) : undefined,
             status: args.status ? String(args.status) : undefined,
             kind: args.kind ? String(args.kind) : undefined,
             agent: args.agent ? String(args.agent) : undefined,
+            awaiting: args.awaiting ? String(args.awaiting) : undefined,
+            verdict: args.verdict ? String(args.verdict) : undefined,
+            includeArchived: Boolean(args.includeArchived),
           });
           await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP list_handoff_threads -> ${threads.length}`);
           res.json({
             jsonrpc: '2.0',
             id: rpcId,
             result: { content: [{ type: 'text', text: JSON.stringify({ count: threads.length, threads }, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'get_handoff_thread') {
+          const thread = await getAgentThreadDetail(prisma, String(args.threadId || ''));
+          if (!thread) {
+            res.json({ jsonrpc: '2.0', id: rpcId, error: { code: -32004, message: 'Thread not found' } });
+            return;
+          }
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP get_handoff_thread (${thread.id})`);
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify({ thread }, null, 2) }] },
           });
           return;
         }
@@ -1533,9 +2087,13 @@ async function bootstrapServer() {
               status: kind === 'blocker' ? 'blocked' : 'open',
               fromAgent: String(args.fromAgent || auth.clientName),
               toAgent: String(args.toAgent || 'any'),
+              awaitingActor: String(args.awaitingActor || args.toAgent || 'any'),
+              verdict: String(args.verdict || 'PENDING'),
+              lastCommitSha: args.lastCommitSha ? String(args.lastCommitSha).slice(0, 64) : null,
+              githubItemId: args.githubItemId ? String(args.githubItemId) : null,
               gitBranch: args.gitBranch ? String(args.gitBranch) : null,
               filePathsJson: JSON.stringify(Array.isArray(args.filePaths) ? args.filePaths : []),
-              summary: String(args.bodyMarkdown || '').slice(0, 220),
+              summary: String(args.bodyMarkdown || '').slice(0, 280),
               messages: {
                 create: {
                   senderAgent: String(args.fromAgent || auth.clientName),
@@ -1557,12 +2115,45 @@ async function bootstrapServer() {
           return;
         }
 
+        if (toolName === 'update_handoff_thread') {
+          const threadId = String(args.threadId || '');
+          const existing = await prisma.agentThread.findUnique({ where: { id: threadId } });
+          if (!existing) {
+            res.json({ jsonrpc: '2.0', id: rpcId, error: { code: -32004, message: 'Thread not found' } });
+            return;
+          }
+          if (existing.isProtected && (args.status === 'resolved' || args.verdict === 'WITHDRAWN')) {
+            res.json({ jsonrpc: '2.0', id: rpcId, error: { code: -32003, message: 'Protected standing row cannot be closed via MCP.' } });
+            return;
+          }
+          await prisma.agentThread.update({
+            where: { id: threadId },
+            data: {
+              ...(args.status ? { status: String(args.status) } : {}),
+              ...(args.priority ? { priority: String(args.priority) } : {}),
+              ...(args.awaitingActor ? { awaitingActor: String(args.awaitingActor) } : {}),
+              ...(args.verdict ? { verdict: String(args.verdict) } : {}),
+              ...(args.lastCommitSha ? { lastCommitSha: String(args.lastCommitSha).slice(0, 64) } : {}),
+              ...(args.supersededByThreadId ? { supersededByThreadId: String(args.supersededByThreadId) } : {}),
+              ...(args.summary ? { summary: String(args.summary).slice(0, 2000) } : {}),
+            },
+          });
+          broadcastAgentBoardEvent({ action: 'thread:updated', threadId });
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP update_handoff_thread (${threadId})`);
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify({ updated: true, thread: await getAgentThreadDetail(prisma, threadId) }) }] },
+          });
+          return;
+        }
+
         if (toolName === 'claim_handoff_thread') {
           const threadId = String(args.threadId || '');
           const agentName = String(args.agentName || auth.clientName);
           const updated = await prisma.agentThread.update({
             where: { id: threadId },
-            data: { claimedBy: agentName, status: 'claimed' },
+            data: { claimedBy: agentName, awaitingActor: agentName, status: 'claimed' },
           });
           broadcastAgentBoardEvent({ action: 'thread:updated', threadId: updated.id });
           await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP claim_handoff_thread (${threadId})`);
@@ -1570,6 +2161,21 @@ async function bootstrapServer() {
             jsonrpc: '2.0',
             id: rpcId,
             result: { content: [{ type: 'text', text: JSON.stringify({ claimed: true, threadId, claimedBy: agentName }) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'unclaim_handoff_thread') {
+          const threadId = String(args.threadId || '');
+          await prisma.agentThread.update({
+            where: { id: threadId },
+            data: { claimedBy: null, status: 'open' },
+          });
+          broadcastAgentBoardEvent({ action: 'thread:updated', threadId });
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify({ unclaimed: true, threadId }) }] },
           });
           return;
         }
@@ -1592,7 +2198,9 @@ async function bootstrapServer() {
             data: {
               ...(messageType === 'resolution' ? { status: 'resolved' } : {}),
               ...(messageType === 'blocker' ? { status: 'blocked' } : {}),
-              ...(args.handoffToAgent ? { toAgent: String(args.handoffToAgent), claimedBy: null, status: 'open' } : {}),
+              ...(args.handoffToAgent
+                ? { toAgent: String(args.handoffToAgent), awaitingActor: String(args.handoffToAgent), claimedBy: null, status: 'open' }
+                : {}),
               updatedAt: new Date(),
             },
           });
@@ -1602,6 +2210,178 @@ async function bootstrapServer() {
             jsonrpc: '2.0',
             id: rpcId,
             result: { content: [{ type: 'text', text: JSON.stringify({ posted: true, messageId: msg.id, threadId }) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'archive_handoff_thread') {
+          const threadId = String(args.threadId || '');
+          const existing = await prisma.agentThread.findUnique({ where: { id: threadId } });
+          if (!existing) {
+            res.json({ jsonrpc: '2.0', id: rpcId, error: { code: -32004, message: 'Thread not found' } });
+            return;
+          }
+          if (existing.isProtected && !args.restore) {
+            res.json({ jsonrpc: '2.0', id: rpcId, error: { code: -32003, message: 'Protected standing row cannot be archived.' } });
+            return;
+          }
+          await prisma.agentThread.update({
+            where: { id: threadId },
+            data: { archivedAt: args.restore ? null : new Date() },
+          });
+          broadcastAgentBoardEvent({ action: 'thread:updated', threadId });
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify({ threadId, archived: !args.restore }) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'get_agent_operations_metrics') {
+          const rawWindow = String(args.window || '7d');
+          const window: AgentMetricsWindow =
+            rawWindow === '24h' || rawWindow === '7d' || rawWindow === '30d' || rawWindow === 'all'
+              ? rawWindow
+              : '7d';
+          const metrics = await getAgentOperationsMetrics(prisma, {
+            channelId: args.channelId ? String(args.channelId) : 'all',
+            window,
+          });
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify({ metrics }, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'list_github_items') {
+          const items = await listTrackedItems(prisma, {
+            kind: args.kind ? String(args.kind) : undefined,
+            state: args.state ? String(args.state) : undefined,
+          });
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify({ count: items.length, items }, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'link_github_to_thread') {
+          const threadId = String(args.threadId || '');
+          const githubItemId = String(args.githubItemId || '');
+          const item = await prisma.gitHubTrackedItem.findUnique({ where: { id: githubItemId } });
+          if (!item) {
+            res.json({ jsonrpc: '2.0', id: rpcId, error: { code: -32004, message: 'GitHub item not found' } });
+            return;
+          }
+          const ghUrl =
+            item.externalUrl ||
+            `https://github.com/${item.repoFullName}/${item.kind === 'pull_request' ? 'pull' : 'issues'}/${item.number}`;
+          await prisma.agentThread.update({
+            where: { id: threadId },
+            data: {
+              githubItemId: item.id,
+              githubIssueUrl: ghUrl,
+              ...(args.commitSha ? { lastCommitSha: String(args.commitSha).slice(0, 64) } : {}),
+            },
+          });
+          await prisma.gitHubTrackedItem.update({
+            where: { id: item.id },
+            data: { linkedThreadId: threadId },
+          });
+          broadcastAgentBoardEvent({ action: 'thread:updated', threadId });
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify({ linked: true, threadId, githubItemId, url: ghUrl }) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'run_board_clerk') {
+          const mode = args.mode === 'execute' ? 'execute' : 'dry_run';
+          const run = await runBoardClerk(prisma, {
+            mode,
+            triggeredBy: `mcp:${auth.clientName}`,
+            onBoardEvent: broadcastAgentBoardEvent,
+          });
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify({ run }, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'get_clerk_status') {
+          const [policy, runs, archiveCount] = await Promise.all([
+            getClerkPolicy(prisma),
+            listClerkRuns(prisma),
+            prisma.clerkArchiveEntry.count(),
+          ]);
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({ policy, latestRun: runs[0] || null, archiveCount }, null, 2),
+                },
+              ],
+            },
+          });
+          return;
+        }
+
+        if (toolName === 'approve_retirement_batch') {
+          const threadIds = Array.isArray(args.threadIds) ? args.threadIds.map(String) : [];
+          const result = await approveRetirementBatch(prisma, {
+            threadIds,
+            approvedBy: `mcp:${auth.clientName}`,
+            onBoardEvent: broadcastAgentBoardEvent,
+          });
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'list_event_triggers') {
+          const [rules, executions] = await Promise.all([
+            listTriggerRules(prisma),
+            listTriggerExecutions(prisma),
+          ]);
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify({ rules, recentExecutions: executions.slice(0, 10) }, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'dispatch_folio_workflow') {
+          const wf = args.workflowId
+            ? await prisma.folioWorkflow.findUnique({ where: { id: String(args.workflowId) } })
+            : await prisma.folioWorkflow.findUnique({ where: { slug: String(args.slug || '') } });
+          if (!wf) {
+            res.json({ jsonrpc: '2.0', id: rpcId, error: { code: -32004, message: 'Workflow not found' } });
+            return;
+          }
+          const run = await executeWorkflowRun(prisma, wf.id, {
+            triggerEvent: 'workflow_dispatch',
+            actor: `mcp:${auth.clientName}`,
+            onBoardEvent: broadcastAgentBoardEvent,
+          });
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify({ run }, null, 2) }] },
           });
           return;
         }
@@ -1997,6 +2777,937 @@ async function bootstrapServer() {
     res.json({
       logs: logs.map((l) => ({ ...l, createdAt: l.createdAt.toISOString() })),
     });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 9B. GITHUB OAUTH 2.0, REPO CONNECTORS, ACTIONS WORKFLOWS, SECRETS & RELEASES
+  // ---------------------------------------------------------------------------
+  function escapeHtml(input: string): string {
+    return input
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  app.get('/api/github/status', async (req, res) => {
+    const status = await getGitHubConnectionStatus(prisma, req);
+    res.json({ status });
+  });
+
+  app.get('/api/github/oauth/url', (req, res) => {
+    try {
+      const payload = createGitHubAuthorizeUrl(req);
+      res.json(payload);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'GitHub OAuth is not configured.',
+      });
+    }
+  });
+
+  const handleGitHubOAuthCallback = async (req: Request, res: Response) => {
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+    const errParam = typeof req.query.error_description === 'string'
+      ? req.query.error_description
+      : typeof req.query.error === 'string'
+        ? req.query.error
+        : '';
+
+    const sendPopupHtml = (ok: boolean, message: string, login?: string) => {
+      const safeMsg = escapeHtml(message);
+      const payloadJson = JSON.stringify(
+        ok
+          ? { type: 'OAUTH_AUTH_SUCCESS', provider: 'github', login: login || '' }
+          : { type: 'OAUTH_AUTH_ERROR', provider: 'github', error: message }
+      ).replace(/</g, '\\u003c');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.send(`<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Folio GitHub OAuth</title></head>
+  <body style="font-family:system-ui,-apple-system,sans-serif;padding:32px;color:#37352F;background:#FFFFFF;">
+    <h2 style="margin:0 0 8px;">${ok ? 'GitHub Connected to Folio' : 'GitHub Connection Failed'}</h2>
+    <p style="margin:0;color:#787774;font-size:14px;">${safeMsg}</p>
+    <script>
+      if (window.opener) {
+        window.opener.postMessage(${payloadJson}, window.location.origin);
+        setTimeout(function() { window.close(); }, 350);
+      }
+    </script>
+  </body>
+</html>`);
+    };
+
+    if (errParam) {
+      sendPopupHtml(false, errParam);
+      return;
+    }
+
+    const stateMeta = state ? consumeGitHubOAuthState(state) : null;
+    if (!code || !stateMeta) {
+      sendPopupHtml(false, 'Invalid or expired OAuth state. Please start the connection again from Folio.');
+      return;
+    }
+
+    try {
+      const account = await completeGitHubOAuthCallback(prisma, code, stateMeta.redirectUri);
+      sendPopupHtml(true, `Connected as @${account.login}. This window will close automatically.`, account.login);
+    } catch (err) {
+      sendPopupHtml(false, err instanceof Error ? err.message : 'Unable to complete GitHub OAuth.');
+    }
+  };
+
+  app.get(['/auth/github/callback', '/auth/github/callback/'], handleGitHubOAuthCallback);
+
+  app.delete('/api/github/connection', async (_req, res) => {
+    await prisma.gitHubConnection.deleteMany({ where: { id: 'default' } });
+    res.json({ disconnected: true });
+  });
+
+  app.get('/api/github/repos', async (_req, res) => {
+    const repos = await fetchGitHubUserRepos(prisma);
+    res.json({ repos });
+  });
+
+  // Repository Connectors
+  app.get('/api/github/connectors', async (_req, res) => {
+    const connectors = await listGitHubConnectors(prisma);
+    res.json({ connectors });
+  });
+
+  const createConnectorSchema = z.object({
+    owner: z.string().min(1).max(80).regex(/^[a-zA-Z0-9_.-]+$/),
+    repo: z.string().min(1).max(120).regex(/^[a-zA-Z0-9_.-]+$/),
+    branch: z.string().min(1).max(100).default('main'),
+    direction: z.enum(['bidirectional', 'github_to_folio', 'folio_to_github']).default('bidirectional'),
+    targetPageId: z.string().nullable().optional(),
+    targetChannelSlug: z.string().min(1).max(60).default('backend-architecture'),
+    syncIssues: z.boolean().default(true),
+    syncPullRequests: z.boolean().default(true),
+    syncMarkdownDocs: z.boolean().default(true),
+    docsPath: z.string().min(1).max(160).default('docs/folio'),
+  });
+
+  app.post('/api/github/connectors', async (req, res) => {
+    const parsed = createConnectorSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid GitHub connector settings', details: parsed.error.flatten() });
+      return;
+    }
+    const d = parsed.data;
+    const rawWebhookSecret = `whsec_${crypto.randomBytes(20).toString('hex')}`;
+    const encWebhook = encryptSecretValue(rawWebhookSecret);
+    const webhookHint = maskSecretHint(rawWebhookSecret);
+
+    try {
+      const created = await prisma.gitHubRepoConnector.create({
+        data: {
+          owner: d.owner.trim(),
+          repo: d.repo.trim(),
+          branch: d.branch.trim(),
+          direction: d.direction,
+          targetPageId: d.targetPageId || null,
+          targetChannelSlug: d.targetChannelSlug,
+          syncIssues: d.syncIssues,
+          syncPullRequests: d.syncPullRequests,
+          syncMarkdownDocs: d.syncMarkdownDocs,
+          docsPath: d.docsPath.replace(/^\/+|\/+$/g, '') || 'docs/folio',
+          webhookSecretEncrypted: encWebhook.encryptedValue,
+          webhookIv: encWebhook.iv,
+          webhookAuthTag: encWebhook.authTag,
+          webhookHint,
+        },
+      });
+      res.status(201).json({
+        connector: {
+          ...created,
+          lastSyncedAt: null,
+          createdAt: created.createdAt.toISOString(),
+          updatedAt: created.updatedAt.toISOString(),
+        },
+        webhookSecretOnce: rawWebhookSecret,
+      });
+    } catch {
+      res.status(409).json({ error: `Connector for ${d.owner}/${d.repo} already exists.` });
+    }
+  });
+
+  app.post('/api/github/connectors/:id/sync', async (req, res) => {
+    const startMs = Date.now();
+    try {
+      const result = await syncGitHubConnector(prisma, req.params.id);
+      await recordAudit('github', 'POST', `/api/github/connectors/${req.params.id}/sync`, 200, startMs, result.summary);
+      res.json({ result });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Sync failed' });
+    }
+  });
+
+  app.delete('/api/github/connectors/:id', async (req, res) => {
+    await prisma.gitHubRepoConnector.delete({ where: { id: req.params.id } }).catch(() => null);
+    res.json({ deleted: true });
+  });
+
+  // Verified GitHub Webhook Receiver -> Triggers Matching Folio Actions
+  app.post('/api/github/webhook', async (req, res) => {
+    const eventName = String(req.headers['x-github-event'] || 'push');
+    const sigHeader = typeof req.headers['x-hub-signature-256'] === 'string'
+      ? req.headers['x-hub-signature-256']
+      : undefined;
+    const repoFull = String(req.body?.repository?.full_name || '');
+    const [owner, repo] = repoFull.split('/');
+
+    if (!owner || !repo) {
+      res.status(400).json({ error: 'Missing repository.full_name in webhook payload' });
+      return;
+    }
+
+    const connector = await prisma.gitHubRepoConnector.findUnique({
+      where: { owner_repo: { owner, repo } },
+    });
+    if (!connector || !connector.webhookSecretEncrypted || !connector.webhookIv || !connector.webhookAuthTag) {
+      res.status(404).json({ error: 'No webhook connector configured for repository' });
+      return;
+    }
+
+    const secret = decryptSecretValue({
+      encryptedValue: connector.webhookSecretEncrypted,
+      iv: connector.webhookIv,
+      authTag: connector.webhookAuthTag,
+    });
+    const rawPayload = (req as Request & { rawBody?: string }).rawBody ?? JSON.stringify(req.body);
+    if (!secret || !verifyGitHubWebhookSignature(rawPayload, sigHeader, secret)) {
+      res.status(401).json({ error: 'Invalid GitHub webhook signature' });
+      return;
+    }
+
+    const allWorkflows = await prisma.folioWorkflow.findMany({ where: { enabled: true } });
+    const triggeredRuns: string[] = [];
+    for (const wf of allWorkflows) {
+      const triggers = safeJsonParse<string[]>(wf.triggerEventsJson, []);
+      if (triggers.includes(eventName)) {
+        const run = await executeWorkflowRun(prisma, wf.id, {
+          triggerEvent: eventName,
+          actor: `github:${String(req.body?.sender?.login || 'webhook')}`,
+          onBoardEvent: broadcastAgentBoardEvent,
+        });
+        triggeredRuns.push(run.id);
+      }
+    }
+
+    res.json({ received: true, event: eventName, triggeredRuns });
+  });
+
+  // Encrypted Workspace & Database Secrets (Write-Only API)
+  app.get('/api/secrets', async (req, res) => {
+    const scope = req.query.scope ? String(req.query.scope) : undefined;
+    const scopeId = req.query.scopeId ? String(req.query.scopeId) : undefined;
+    const secrets = await listWorkspaceSecrets(prisma, scope, scopeId);
+    res.json({ secrets });
+  });
+
+  const upsertSecretSchema = z.object({
+    scope: z.enum(['workspace', 'database', 'environment']).default('workspace'),
+    scopeId: z.string().min(1).max(120).default('default'),
+    name: z.string().min(2).max(64),
+    value: z.string().min(1).max(16_000),
+    description: z.string().max(240).default(''),
+  });
+
+  app.post('/api/secrets', adminLockGuard, async (req, res) => {
+    const parsed = upsertSecretSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid secret payload', details: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const secret = await upsertWorkspaceSecret(prisma, {
+        scope: parsed.data.scope as SecretScope,
+        scopeId: parsed.data.scopeId,
+        name: parsed.data.name,
+        value: parsed.data.value,
+        description: parsed.data.description,
+      });
+      res.status(201).json({ secret });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to save secret' });
+    }
+  });
+
+  app.delete('/api/secrets/:id', adminLockGuard, async (req, res) => {
+    await prisma.workspaceSecret.delete({ where: { id: req.params.id } }).catch(() => null);
+    res.json({ deleted: true });
+  });
+
+  // Folio Actions (GitHub Actions-Style Workflows)
+  app.get('/api/workflows', async (_req, res) => {
+    const workflows = await listFolioWorkflows(prisma);
+    res.json({ workflows });
+  });
+
+  app.get('/api/workflows/runs', async (req, res) => {
+    const workflowId = req.query.workflowId ? String(req.query.workflowId) : undefined;
+    const runs = await listWorkflowRuns(prisma, workflowId);
+    res.json({ runs });
+  });
+
+  const saveWorkflowSchema = z.object({
+    name: z.string().min(2).max(120),
+    description: z.string().max(300).default(''),
+    yamlSource: z.string().min(10).max(20_000),
+    enabled: z.boolean().default(true),
+    connectorId: z.string().nullable().optional(),
+  });
+
+  app.post('/api/workflows', async (req, res) => {
+    const parsed = saveWorkflowSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid workflow definition' });
+      return;
+    }
+    const parsedYaml = parseWorkflowYaml(parsed.data.yamlSource);
+    const slugBase = parsed.data.name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'workflow';
+    const slug = `${slugBase}-${crypto.randomBytes(2).toString('hex')}`;
+
+    const created = await prisma.folioWorkflow.create({
+      data: {
+        slug,
+        name: parsed.data.name.trim(),
+        description: parsed.data.description.trim(),
+        triggerEventsJson: JSON.stringify(parsedYaml.on),
+        yamlSource: parsed.data.yamlSource,
+        enabled: parsed.data.enabled,
+        connectorId: parsed.data.connectorId || null,
+      },
+    });
+    res.status(201).json({ id: created.id });
+  });
+
+  app.put('/api/workflows/:id', async (req, res) => {
+    const parsed = saveWorkflowSchema.partial().safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid workflow update' });
+      return;
+    }
+    const yamlEvents = parsed.data.yamlSource
+      ? parseWorkflowYaml(parsed.data.yamlSource).on
+      : undefined;
+
+    await prisma.folioWorkflow.update({
+      where: { id: req.params.id },
+      data: {
+        ...(parsed.data.name ? { name: parsed.data.name.trim() } : {}),
+        ...(parsed.data.description !== undefined ? { description: parsed.data.description } : {}),
+        ...(parsed.data.yamlSource ? { yamlSource: parsed.data.yamlSource } : {}),
+        ...(yamlEvents ? { triggerEventsJson: JSON.stringify(yamlEvents) } : {}),
+        ...(parsed.data.enabled !== undefined ? { enabled: parsed.data.enabled } : {}),
+        ...(parsed.data.connectorId !== undefined ? { connectorId: parsed.data.connectorId } : {}),
+      },
+    });
+    res.json({ updated: true });
+  });
+
+  app.post('/api/workflows/:id/dispatch', async (req, res) => {
+    const startMs = Date.now();
+    try {
+      const triggerEvent = typeof req.body?.triggerEvent === 'string' ? req.body.triggerEvent : 'workflow_dispatch';
+      const actor = typeof req.body?.actor === 'string' ? req.body.actor : 'workspace-user';
+      const run = await executeWorkflowRun(prisma, req.params.id, {
+        triggerEvent,
+        actor,
+        onBoardEvent: broadcastAgentBoardEvent,
+      });
+      await recordAudit('github-actions', 'POST', `/api/workflows/${req.params.id}/dispatch`, 200, startMs, `Workflow ${run.workflowName}: ${run.conclusion}`);
+      res.status(201).json({ run });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Workflow dispatch failed' });
+    }
+  });
+
+  app.delete('/api/workflows/:id', async (req, res) => {
+    await prisma.folioWorkflow.delete({ where: { id: req.params.id } }).catch(() => null);
+    res.json({ deleted: true });
+  });
+
+  // Tracked GitHub Issues & Pull Requests + Diff Reviews
+  app.get('/api/github/items', async (req, res) => {
+    const items = await listTrackedItems(prisma, {
+      kind: req.query.kind ? String(req.query.kind) : undefined,
+      state: req.query.state ? String(req.query.state) : undefined,
+      q: req.query.q ? String(req.query.q) : undefined,
+    });
+    res.json({ items });
+  });
+
+  const createTrackedItemSchema = z.object({
+    repoFullName: z.string().min(3).max(160).default('folio-hq/folio-workspace'),
+    kind: z.enum(['issue', 'pull_request']).default('issue'),
+    title: z.string().min(3).max(200),
+    bodyMarkdown: z.string().max(40_000).default(''),
+    author: z.string().min(1).max(80).default('human-lead'),
+    labels: z.array(z.string().max(40)).default([]),
+    milestone: z.string().max(80).nullable().optional(),
+    headBranch: z.string().max(120).nullable().optional(),
+    baseBranch: z.string().max(120).nullable().optional(),
+    diffText: z.string().max(80_000).nullable().optional(),
+  });
+
+  app.post('/api/github/items', async (req, res) => {
+    const parsed = createTrackedItemSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid issue/PR payload' });
+      return;
+    }
+    const d = parsed.data;
+    const latest = await prisma.gitHubTrackedItem.findFirst({
+      where: { repoFullName: d.repoFullName },
+      orderBy: { number: 'desc' },
+      select: { number: true },
+    });
+    const nextNum = (latest?.number ?? 42) + 1;
+
+    const created = await prisma.gitHubTrackedItem.create({
+      data: {
+        repoFullName: d.repoFullName,
+        kind: d.kind,
+        number: nextNum,
+        title: d.title.trim(),
+        bodyMarkdown: d.bodyMarkdown,
+        state: 'open',
+        author: d.author,
+        labelsJson: JSON.stringify(d.labels),
+        milestone: d.milestone || null,
+        headBranch: d.headBranch || (d.kind === 'pull_request' ? `feat/pr-${nextNum}` : null),
+        baseBranch: d.baseBranch || (d.kind === 'pull_request' ? 'main' : null),
+        checksStatus: 'passing',
+        reviewState: 'pending',
+        diffText: d.diffText || null,
+      },
+    });
+    res.status(201).json({ id: created.id, number: created.number });
+  });
+
+  app.patch('/api/github/items/:id', async (req, res) => {
+    const schema = z.object({
+      state: z.enum(['open', 'closed', 'merged', 'draft']).optional(),
+      reviewState: z.enum(['pending', 'approved', 'changes_requested']).optional(),
+      checksStatus: z.enum(['passing', 'failing', 'pending']).optional(),
+      linkedThreadId: z.string().nullable().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid item update' });
+      return;
+    }
+    const updatedItem = await prisma.gitHubTrackedItem.update({
+      where: { id: req.params.id },
+      data: parsed.data,
+    });
+    if (parsed.data.state === 'merged' && updatedItem.linkedThreadId) {
+      const linkedThread = await getAgentThreadDetail(prisma, updatedItem.linkedThreadId);
+      void emitFolioEvent(prisma, {
+        eventType: 'github.pr_merged',
+        payload: { github: updatedItem, thread: linkedThread },
+        onBoardEvent: broadcastAgentBoardEvent,
+      }).catch(() => null);
+    }
+    res.json({ updated: true });
+  });
+
+  app.post('/api/github/items/:id/comments', async (req, res) => {
+    const schema = z.object({
+      author: z.string().min(1).max(80).default('human-lead'),
+      body: z.string().min(1).max(4000),
+      filePath: z.string().max(200).optional(),
+      line: z.number().int().positive().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid review comment' });
+      return;
+    }
+    const item = await prisma.gitHubTrackedItem.findUnique({ where: { id: req.params.id } });
+    if (!item) {
+      res.status(404).json({ error: 'Item not found' });
+      return;
+    }
+    const existing = safeJsonParse<Array<Record<string, unknown>>>(item.reviewCommentsJson, []);
+    existing.push({
+      id: `rc_${crypto.randomBytes(4).toString('hex')}`,
+      author: parsed.data.author,
+      body: parsed.data.body.trim(),
+      filePath: parsed.data.filePath,
+      line: parsed.data.line,
+      createdAt: new Date().toISOString(),
+    });
+    await prisma.gitHubTrackedItem.update({
+      where: { id: item.id },
+      data: { reviewCommentsJson: JSON.stringify(existing) },
+    });
+    res.status(201).json({ count: existing.length });
+  });
+
+  app.delete('/api/github/items/:id', async (req, res) => {
+    await prisma.gitHubTrackedItem.delete({ where: { id: req.params.id } }).catch(() => null);
+    res.json({ deleted: true });
+  });
+
+  // Semantic Releases & Tags
+  app.get('/api/github/releases', async (_req, res) => {
+    const releases = await listFolioReleases(prisma);
+    res.json({ releases });
+  });
+
+  const createReleaseSchema = z.object({
+    tagName: z.string().min(2).max(60),
+    title: z.string().min(2).max(160),
+    bodyMarkdown: z.string().max(40_000).default(''),
+    targetBranch: z.string().max(80).default('main'),
+    isPrerelease: z.boolean().default(false),
+    autoGenerateNotes: z.boolean().default(false),
+  });
+
+  app.post('/api/github/releases', async (req, res) => {
+    const parsed = createReleaseSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid release payload' });
+      return;
+    }
+    let body = parsed.data.bodyMarkdown.trim();
+    if (parsed.data.autoGenerateNotes || !body) {
+      const [mergedPrs, resolvedThreads] = await Promise.all([
+        prisma.gitHubTrackedItem.findMany({
+          where: { state: { in: ['merged', 'closed'] } },
+          orderBy: { updatedAt: 'desc' },
+          take: 10,
+        }),
+        prisma.agentThread.findMany({
+          where: { status: 'resolved' },
+          orderBy: { updatedAt: 'desc' },
+          take: 10,
+        }),
+      ]);
+      const sections: string[] = [];
+      if (mergedPrs.length > 0) {
+        sections.push(
+          `### Merged Pull Requests & Closed Issues\n${mergedPrs.map((p) => `- #${p.number} ${p.title} (@${p.author})`).join('\n')}`
+        );
+      }
+      if (resolvedThreads.length > 0) {
+        sections.push(
+          `### Resolved Agent Handoffs\n${resolvedThreads.map((t) => `- ${t.title} (${t.fromAgent} → ${t.toAgent})`).join('\n')}`
+        );
+      }
+      body = sections.join('\n\n') || `Release ${parsed.data.tagName} published from Folio.`;
+    }
+    try {
+      const created = await prisma.folioRelease.create({
+        data: {
+          tagName: parsed.data.tagName.trim(),
+          title: parsed.data.title.trim(),
+          bodyMarkdown: body,
+          targetBranch: parsed.data.targetBranch,
+          commitSha: crypto.randomBytes(4).toString('hex').slice(0, 7),
+          isPrerelease: parsed.data.isPrerelease,
+        },
+      });
+      res.status(201).json({
+        release: { ...created, publishedAt: created.publishedAt.toISOString() },
+      });
+    } catch {
+      res.status(409).json({ error: `Release tag '${parsed.data.tagName}' already exists.` });
+    }
+  });
+
+  app.delete('/api/github/releases/:id', async (req, res) => {
+    await prisma.folioRelease.delete({ where: { id: req.params.id } }).catch(() => null);
+    res.json({ deleted: true });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 9C. EXTERNAL DATABASE ROUTING (GOOGLE DRIVE, VPS, S3/R2, LOCAL SQLITE)
+  // ---------------------------------------------------------------------------
+  app.get('/api/storage/config', async (_req, res) => {
+    const config = await getStorageBackendConfig(prisma);
+    res.json({ config });
+  });
+
+  const updateStorageSchema = z.object({
+    mode: z.enum(['local_sqlite', 'google_drive', 'remote_server', 's3_compatible']),
+    displayName: z.string().max(120).optional(),
+    remoteUrl: z.string().max(400).nullable().optional(),
+    driveFileId: z.string().max(160).nullable().optional(),
+    driveFileName: z.string().max(160).optional(),
+    driveFolderName: z.string().max(160).optional(),
+    bucketName: z.string().max(120).nullable().optional(),
+    region: z.string().max(60).nullable().optional(),
+    credentialsJson: z.string().max(8000).nullable().optional(),
+    autoSyncMinutes: z.number().int().min(1).max(1440).optional(),
+    encryptSnapshots: z.boolean().optional(),
+  });
+
+  app.put('/api/storage/config', adminLockGuard, async (req, res) => {
+    const parsed = updateStorageSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid storage configuration', details: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const config = await updateStorageBackendConfig(prisma, {
+        ...parsed.data,
+        mode: parsed.data.mode as StorageBackendMode,
+      });
+      res.json({ config });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to save storage routing' });
+    }
+  });
+
+  app.get('/api/storage/export', adminLockGuard, async (_req, res) => {
+    const bundle = await exportEncryptedDatabaseBundle(prisma);
+    res.json({ bundle });
+  });
+
+  app.post('/api/storage/import', adminLockGuard, async (req, res) => {
+    try {
+      const bundle = req.body?.bundle as EncryptedDatabaseBundle;
+      const result = await importEncryptedDatabaseBundle(prisma, bundle);
+      res.json({ result });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Encrypted restore failed' });
+    }
+  });
+
+  app.post('/api/storage/sync-remote', adminLockGuard, async (_req, res) => {
+    const startMs = Date.now();
+    try {
+      const result = await pushBundleToRemoteServer(prisma);
+      await recordAudit('storage', 'POST', '/api/storage/sync-remote', 200, startMs, result.summary);
+      res.json({ result });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Remote sync failed' });
+    }
+  });
+
+  app.post('/api/storage/record-drive-sync', async (req, res) => {
+    const schema = z.object({
+      driveFileId: z.string().min(1).max(200),
+      driveFileName: z.string().min(1).max(160).optional(),
+      checksum: z.string().max(64).optional(),
+      summary: z.string().max(300),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid Drive sync metadata' });
+      return;
+    }
+    await getStorageBackendConfig(prisma);
+    await prisma.storageBackendConfig.update({
+      where: { id: 'default' },
+      data: {
+        mode: 'google_drive',
+        displayName: 'Google Drive Encrypted Vault',
+        driveFileId: parsed.data.driveFileId,
+        ...(parsed.data.driveFileName ? { driveFileName: parsed.data.driveFileName } : {}),
+        lastSyncAt: new Date(),
+        lastSyncStatus: 'synced',
+        lastChecksum: parsed.data.checksum ? parsed.data.checksum.slice(0, 16) : null,
+        lastSyncSummary: parsed.data.summary,
+      },
+    });
+    res.json({ config: await getStorageBackendConfig(prisma) });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 9D. DETERMINISTIC ZERO-LLM BOARD CLERK
+  // ---------------------------------------------------------------------------
+  app.get('/api/clerk/policy', async (_req, res) => {
+    const [policy, runs, archives] = await Promise.all([
+      getClerkPolicy(prisma),
+      listClerkRuns(prisma),
+      listClerkArchives(prisma),
+    ]);
+    res.json({ policy, runs, archives });
+  });
+
+  app.put('/api/clerk/policy', adminLockGuard, async (req, res) => {
+    const schema = z.object({
+      enabled: z.boolean().optional(),
+      activeCap: z.number().int().min(1).max(200).optional(),
+      maxDetailsChars: z.number().int().min(100).max(2000).optional(),
+      retirementWaitHours: z.number().int().min(1).max(168).optional(),
+      editCooldownMinutes: z.number().int().min(5).max(240).optional(),
+      maxCommentsBeforeRotation: z.number().int().min(5).max(200).optional(),
+      maxArchivesPerRun: z.number().int().min(1).max(25).optional(),
+      ownerPageStateMaxChars: z.number().int().min(300).max(10000).optional(),
+      ownerPageBodyMaxChars: z.number().int().min(5000).max(200000).optional(),
+      queueMaxChars: z.number().int().min(1000).max(50000).optional(),
+      requireApprovalForRetirement: z.boolean().optional(),
+      protectedPatterns: z.array(z.string().max(80)).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid Board Clerk policy settings' });
+      return;
+    }
+    const policy = await updateClerkPolicy(prisma, parsed.data);
+    res.json({ policy });
+  });
+
+  app.post('/api/clerk/run', async (req, res) => {
+    const startMs = Date.now();
+    const mode = req.body?.mode === 'execute' ? 'execute' : 'dry_run';
+    const triggeredBy = typeof req.body?.triggeredBy === 'string' ? req.body.triggeredBy : 'workspace-user';
+    try {
+      const run = await runBoardClerk(prisma, {
+        mode,
+        triggeredBy,
+        onBoardEvent: broadcastAgentBoardEvent,
+      });
+      await recordAudit('board-clerk', 'POST', '/api/clerk/run', 200, startMs, run.summaryLine);
+      res.status(201).json({ run });
+    } catch (err) {
+      res.status(409).json({ error: err instanceof Error ? err.message : 'Board Clerk run failed' });
+    }
+  });
+
+  app.post('/api/clerk/approve-batch', adminLockGuard, async (req, res) => {
+    const schema = z.object({
+      threadIds: z.array(z.string().min(1)).min(1).max(25),
+      approvedBy: z.string().max(80).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Select at least one eligible thread to retire.' });
+      return;
+    }
+    const result = await approveRetirementBatch(prisma, {
+      threadIds: parsed.data.threadIds,
+      approvedBy: parsed.data.approvedBy || 'workspace-user',
+      onBoardEvent: broadcastAgentBoardEvent,
+    });
+    res.json({ result });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 9E. SCRIPTABLE EVENTS & TRIGGERS ENGINE
+  // ---------------------------------------------------------------------------
+  app.get('/api/triggers', async (_req, res) => {
+    const [rules, executions] = await Promise.all([
+      listTriggerRules(prisma),
+      listTriggerExecutions(prisma),
+    ]);
+    res.json({ rules, executions });
+  });
+
+  const createTriggerSchema = z.object({
+    name: z.string().min(2).max(120),
+    description: z.string().max(300).default(''),
+    eventType: z.enum([
+      'thread.created',
+      'thread.updated',
+      'thread.blocked',
+      'thread.resolved',
+      'thread.message_posted',
+      'github.pr_merged',
+      'github.issue_linked',
+      'github.push',
+      'page.updated',
+      'clerk.run_completed',
+    ]),
+    conditions: z
+      .array(
+        z.object({
+          field: z.string().min(1).max(80),
+          operator: z.enum(['eq', 'neq', 'contains', 'gt', 'lt', 'in']),
+          value: z.union([z.string(), z.number(), z.array(z.string())]),
+        })
+      )
+      .default([]),
+    actions: z
+      .array(
+        z.object({
+          type: z.enum([
+            'update_thread_fields',
+            'post_system_comment',
+            'add_clerk_flag',
+            'run_board_clerk',
+            'dispatch_workflow',
+            'notify_webhook',
+          ]),
+          params: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])),
+        })
+      )
+      .min(1),
+    enabled: z.boolean().default(true),
+  });
+
+  app.post('/api/triggers', adminLockGuard, async (req, res) => {
+    const parsed = createTriggerSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid event trigger rule', details: parsed.error.flatten() });
+      return;
+    }
+    const slugBase = parsed.data.name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'trigger';
+    const slug = `${slugBase}-${crypto.randomBytes(2).toString('hex')}`;
+    const created = await prisma.automationTriggerRule.create({
+      data: {
+        slug,
+        name: parsed.data.name.trim(),
+        description: parsed.data.description.trim(),
+        eventType: parsed.data.eventType,
+        conditionsJson: JSON.stringify(parsed.data.conditions),
+        actionsJson: JSON.stringify(parsed.data.actions),
+        enabled: parsed.data.enabled,
+      },
+    });
+    res.status(201).json({ id: created.id });
+  });
+
+  app.patch('/api/triggers/:id', adminLockGuard, async (req, res) => {
+    const schema = z.object({ enabled: z.boolean() });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid trigger toggle' });
+      return;
+    }
+    await prisma.automationTriggerRule.update({
+      where: { id: req.params.id },
+      data: { enabled: parsed.data.enabled },
+    });
+    res.json({ updated: true });
+  });
+
+  app.post('/api/triggers/:id/test', async (req, res) => {
+    const rule = await prisma.automationTriggerRule.findUnique({ where: { id: req.params.id } });
+    if (!rule) {
+      res.status(404).json({ error: 'Trigger rule not found' });
+      return;
+    }
+    const sampleThread = await prisma.agentThread.findFirst({
+      where: { archivedAt: null, isProtected: false },
+      orderBy: { updatedAt: 'desc' },
+    });
+    const executions = await emitFolioEvent(prisma, {
+      eventType: rule.eventType as TriggerEventType,
+      ruleIdOverride: rule.id,
+      payload: {
+        event: { type: rule.eventType },
+        thread: sampleThread
+          ? {
+              id: sampleThread.id,
+              title: sampleThread.title,
+              kind: sampleThread.kind,
+              priority: sampleThread.priority,
+              status: sampleThread.status,
+              toAgent: sampleThread.toAgent,
+              gitBranch: sampleThread.gitBranch || 'main',
+            }
+          : undefined,
+        github: { number: 42, title: 'Simulated PR Event', state: 'merged' },
+      },
+      onBoardEvent: broadcastAgentBoardEvent,
+    });
+    res.json({ execution: executions[0] || null });
+  });
+
+  app.delete('/api/triggers/:id', adminLockGuard, async (req, res) => {
+    await prisma.automationTriggerRule.delete({ where: { id: req.params.id } }).catch(() => null);
+    res.json({ deleted: true });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 9F. ENTERPRISE SECURITY POSTURE & OPTIONAL ADMIN PASSCODE LOCK
+  // ---------------------------------------------------------------------------
+  app.get('/api/security/status', async (req, res) => {
+    const status = await getEnterpriseSecurityStatus(prisma, req);
+    res.json({ status });
+  });
+
+  app.post('/api/security/claim-admin', async (req, res) => {
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+    if (passcode.length < 8 || passcode.length > 128) {
+      res.status(400).json({ error: 'Admin passcode must be between 8 and 128 characters.' });
+      return;
+    }
+    const envPass = (process.env.FOLIO_ADMIN_PASSCODE || '').trim();
+    if (envPass) {
+      res.status(409).json({
+        error: 'FOLIO_ADMIN_PASSCODE is already configured via server environment secrets.',
+      });
+      return;
+    }
+    const config = await getWorkspaceSecurityConfig(prisma);
+    if (config.adminPasscodeHash) {
+      res.status(409).json({ error: 'Workspace Admin Passcode has already been claimed.' });
+      return;
+    }
+    const hash = hashPasscodeScrypt(passcode);
+    await prisma.workspaceSecurityConfig.update({
+      where: { id: 'default' },
+      data: { adminPasscodeHash: hash, requireAdminLock: true },
+    });
+    const session = issueAdminSessionToken();
+    res.status(201).json({
+      claimed: true,
+      adminToken: session.token,
+      expiresAt: session.expiresAt,
+      status: await getEnterpriseSecurityStatus(prisma, req),
+    });
+  });
+
+  app.post('/api/security/unlock', async (req, res) => {
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+    if (!passcode) {
+      res.status(400).json({ error: 'Passcode is required.' });
+      return;
+    }
+    const envPass = (process.env.FOLIO_ADMIN_PASSCODE || '').trim();
+    const config = await getWorkspaceSecurityConfig(prisma);
+    let ok = false;
+    if (envPass) {
+      ok = verifyEnvPasscode(passcode, envPass);
+    } else if (config.adminPasscodeHash) {
+      ok = verifyPasscodeScrypt(passcode, config.adminPasscodeHash);
+    }
+    if (!ok) {
+      res.status(401).json({ error: 'Invalid Admin Passcode.' });
+      return;
+    }
+    const session = issueAdminSessionToken();
+    res.json({ unlocked: true, adminToken: session.token, expiresAt: session.expiresAt });
+  });
+
+  app.post('/api/security/logout', (req, res) => {
+    revokeAdminSessionHeader(req);
+    res.json({ loggedOut: true });
+  });
+
+  app.put('/api/security/policy', adminLockGuard, async (req, res) => {
+    const schema = z.object({
+      requireAdminLock: z.boolean().optional(),
+      enforceOriginCheck: z.boolean().optional(),
+      rateLimitPerMinute: z.number().int().min(20).max(1000).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid security policy' });
+      return;
+    }
+    await getWorkspaceSecurityConfig(prisma);
+    await prisma.workspaceSecurityConfig.update({
+      where: { id: 'default' },
+      data: parsed.data,
+    });
+    res.json({ status: await getEnterpriseSecurityStatus(prisma, req) });
   });
 
   // ---------------------------------------------------------------------------

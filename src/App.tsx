@@ -10,9 +10,11 @@ import { TemplatesModal } from './components/TemplatesModal';
 import { VaultLockScreen } from './components/VaultLockScreen';
 import { AiAssistPanel } from './components/AiAssistPanel';
 import { AgentBoardView } from './components/AgentBoardView';
+import { GitHubHubView } from './components/GitHubHubView';
+import { EnterpriseHubView } from './components/EnterpriseHubView';
 import { getOrderedBlocks } from './lib/crdt';
 import { markdownToBlocks, pageToMarkdown } from './lib/markdown';
-import type { AgentThreadRecord, AiTaskType } from './types/notion';
+import type { AgentThreadRecord, AiTaskType, GitHubTrackedItemRecord } from './types/notion';
 
 export default function App() {
   const engine = useWorkspaceEngine();
@@ -20,7 +22,7 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
-  const [activeView, setActiveView] = useState<'page' | 'agent-board'>('page');
+  const [activeView, setActiveView] = useState<'page' | 'agent-board' | 'github-hub' | 'enterprise-hub'>('page');
   const [openAgentBlockers, setOpenAgentBlockers] = useState<number>(0);
   const [editorMode, setEditorMode] = useState<'blocks' | 'markdown'>('blocks');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -188,6 +190,47 @@ export default function App() {
     setActiveView('page');
   };
 
+  const handleHandOffGitHubItemToAgents = async (item: GitHubTrackedItemRecord) => {
+    try {
+      const chRes = await fetch('/api/agents/channels');
+      if (!chRes.ok) return;
+      const { channels } = await chRes.json();
+      const targetChannel = channels?.[0];
+      if (!targetChannel) return;
+
+      const isPr = item.kind === 'pull_request';
+      const bodyParts = [
+        `### GitHub ${isPr ? 'Pull Request' : 'Issue'} #${item.number} (${item.repoFullName})`,
+        item.headBranch && item.baseBranch
+          ? `- **Branches:** \`${item.headBranch}\` → \`${item.baseBranch}\``
+          : '',
+        `- **Status:** ${item.state} · **Review:** ${item.reviewState}`,
+        item.labels.length > 0 ? `- **Labels:** ${item.labels.join(', ')}` : '',
+        item.bodyMarkdown ? `\n${item.bodyMarkdown}` : '',
+      ].filter(Boolean);
+
+      await fetch('/api/agents/threads', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          channelId: targetChannel.id,
+          title: `[GH #${item.number}] ${item.title}`.slice(0, 160),
+          kind: isPr ? 'handoff' : 'issue',
+          priority: item.labels.includes('blocker') || item.labels.includes('security') ? 'high' : 'medium',
+          fromAgent: engine.displayName || 'github-sync',
+          toAgent: 'codex-swe',
+          senderProvider: 'human',
+          gitBranch: item.headBranch || undefined,
+          filePaths: [],
+          bodyMarkdown: bodyParts.join('\n'),
+        }),
+      });
+      setActiveView('agent-board');
+    } catch {
+      // Offline safe
+    }
+  };
+
   return (
     <div className="flex h-screen w-full overflow-hidden bg-white text-[#37352F] dark:bg-[#191919] dark:text-[#E6E5E1]">
       <Sidebar
@@ -208,6 +251,8 @@ export default function App() {
           setActiveView('page');
         }}
         onSelectAgentBoard={() => setActiveView('agent-board')}
+        onSelectGitHubHub={() => setActiveView('github-hub')}
+        onSelectEnterpriseHub={() => setActiveView('enterprise-hub')}
         onCreatePage={(parentId, pageType) => {
           engine.createPage({ parentId: parentId ?? null, pageType: pageType ?? 'page' });
           setActiveView('page');
@@ -285,6 +330,32 @@ export default function App() {
               }}
               onPromoteThreadToPage={handlePromoteThreadToPage}
               onCountsChange={setOpenAgentBlockers}
+              onOpenGitHubHub={() => setActiveView('github-hub')}
+            />
+          ) : activeView === 'github-hub' ? (
+            <GitHubHubView
+              pages={engine.workspace.pages}
+              displayName={engine.displayName}
+              onHandOffItemToAgents={handleHandOffGitHubItemToAgents}
+              onOpenAgentBoard={() => setActiveView('agent-board')}
+            />
+          ) : activeView === 'enterprise-hub' ? (
+            <EnterpriseHubView
+              displayName={engine.displayName}
+              onBoardChanged={() => {
+                fetch('/api/agents/channels')
+                  .then((r) => (r.ok ? r.json() : null))
+                  .then((data) => {
+                    if (Array.isArray(data?.channels)) {
+                      const total = data.channels.reduce(
+                        (acc: number, c: { openBlockers?: number }) => acc + (c.openBlockers || 0),
+                        0
+                      );
+                      setOpenAgentBlockers(total);
+                    }
+                  })
+                  .catch(() => null);
+              }}
             />
           ) : activePage ? (
             <BlockEditor

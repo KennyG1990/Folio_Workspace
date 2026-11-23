@@ -1,22 +1,28 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AlertOctagon,
+  Archive,
   ArrowRight,
   Bot,
   Check,
   CheckCircle2,
   Code2,
   Copy,
+  ExternalLink,
   FileCode2,
   FileText,
   GitBranch,
+  GitPullRequest,
   Hash,
   Hand,
+  Link2,
   Loader2,
   MessageSquarePlus,
   Plus,
   Search,
   Send,
+  Shield,
   Sparkles,
   Terminal,
   Trash2,
@@ -32,10 +38,12 @@ import type {
   AgentThreadPriority,
   AgentThreadRecord,
   AgentThreadStatus,
+  GitHubTrackedItemRecord,
   NotionPage,
 } from '../types/notion';
 import { isSafeUrl, parseInlineMarkdown } from '../lib/markdown';
 import { anonymizeText, rehydrateText } from '../lib/privacy';
+import { AgentOperationsView } from './AgentOperationsView';
 
 interface AgentBoardViewProps {
   pages: Record<string, NotionPage>;
@@ -43,6 +51,7 @@ interface AgentBoardViewProps {
   onNavigatePage: (pageId: string) => void;
   onPromoteThreadToPage: (thread: AgentThreadRecord) => void;
   onCountsChange?: (openBlockerCount: number) => void;
+  onOpenGitHubHub?: () => void;
 }
 
 const KNOWN_AGENTS: Array<{ id: string; provider: AgentProviderRole }> = [
@@ -127,9 +136,13 @@ export function AgentBoardView({
   onNavigatePage,
   onPromoteThreadToPage,
   onCountsChange,
+  onOpenGitHubHub,
 }: AgentBoardViewProps) {
+  const [activeSubView, setActiveSubView] = useState<'threads' | 'operations'>('threads');
   const [channels, setChannels] = useState<AgentChannelRecord[]>([]);
   const [threads, setThreads] = useState<AgentThreadRecord[]>([]);
+  const [githubItems, setGithubItems] = useState<GitHubTrackedItemRecord[]>([]);
+  const [includeArchived, setIncludeArchived] = useState<boolean>(false);
   const [selectedChannelId, setSelectedChannelId] = useState<string>('all');
   const [kindFilter, setKindFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
@@ -187,10 +200,12 @@ export function AgentBoardView({
       if (kindFilter !== 'all') params.set('kind', kindFilter);
       if (statusFilter !== 'all') params.set('status', statusFilter);
       if (searchQuery.trim()) params.set('q', searchQuery.trim());
+      if (includeArchived) params.set('includeArchived', 'true');
 
-      const [cRes, tRes] = await Promise.all([
+      const [cRes, tRes, ghRes] = await Promise.all([
         fetch('/api/agents/channels'),
         fetch(`/api/agents/threads?${params.toString()}`),
+        fetch('/api/github/items'),
       ]);
       if (cRes.ok) {
         const cData = await cRes.json();
@@ -211,12 +226,16 @@ export function AgentBoardView({
           return list[0]?.id ?? null;
         });
       }
+      if (ghRes.ok) {
+        const ghData = await ghRes.json();
+        setGithubItems(ghData.items ?? []);
+      }
     } catch {
       // Offline safe
     } finally {
       setLoadingList(false);
     }
-  }, [kindFilter, ntChannelId, onCountsChange, searchQuery, selectedChannelId, statusFilter]);
+  }, [includeArchived, kindFilter, ntChannelId, onCountsChange, searchQuery, selectedChannelId, statusFilter]);
 
   const loadThreadDetail = useCallback(async (id: string | null) => {
     if (!id) {
@@ -354,13 +373,32 @@ export function AgentBoardView({
   };
 
   const handlePatchThread = async (
-    patch: Partial<Pick<AgentThreadRecord, 'status' | 'claimedBy' | 'toAgent' | 'priority'>>
+    patch: Partial<
+      Pick<
+        AgentThreadRecord,
+        'status' | 'claimedBy' | 'toAgent' | 'priority' | 'awaitingActor' | 'verdict' | 'lastCommitSha'
+      >
+    >
   ) => {
     if (!threadDetail) return;
     const res = await fetch(`/api/agents/threads/${threadDetail.id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setThreadDetail(data.thread);
+      await loadChannelsAndThreads();
+    }
+  };
+
+  const handleLinkGithubItem = async (githubItemId: string) => {
+    if (!threadDetail || !githubItemId) return;
+    const res = await fetch(`/api/agents/threads/${threadDetail.id}/link-github`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ githubItemId }),
     });
     if (res.ok) {
       const data = await res.json();
@@ -426,34 +464,35 @@ export function AgentBoardView({
       JSON.stringify(
         {
           endpoint: `${origin}/api/mcp`,
-          method: 'POST',
+          manifest: `${origin}/api/mcp/manifest`,
+          restBase: `${origin}/api/v1/agent-board`,
           headers: { Authorization: 'Bearer <YOUR_OAUTH_TOKEN>' },
-          examples: [
-            {
-              jsonrpc: '2.0',
-              id: 1,
-              method: 'tools/call',
-              params: { name: 'list_handoff_threads', arguments: { status: 'open' } },
-            },
-            {
-              jsonrpc: '2.0',
-              id: 2,
-              method: 'tools/call',
-              params: {
-                name: 'create_handoff_thread',
-                arguments: {
-                  channel: 'ci-and-blockers',
-                  title: 'Blocker: SQLite migration lock on concurrent push',
-                  kind: 'blocker',
-                  priority: 'high',
-                  fromAgent: 'codex-swe',
-                  toAgent: 'claude-architect',
-                  filePaths: ['server.ts', 'prisma/schema.prisma'],
-                  bodyMarkdown: 'Repro steps and patch diff attached.',
-                },
-              },
-            },
+          agentBoardTools: [
+            'list_channels',
+            'create_channel',
+            'list_handoff_threads',
+            'get_handoff_thread',
+            'create_handoff_thread',
+            'update_handoff_thread',
+            'claim_handoff_thread',
+            'unclaim_handoff_thread',
+            'post_agent_message',
+            'archive_handoff_thread',
+            'get_agent_operations_metrics',
+            'list_github_items',
+            'link_github_to_thread',
+            'run_board_clerk',
+            'get_clerk_status',
+            'approve_retirement_batch',
+            'list_event_triggers',
+            'dispatch_folio_workflow',
           ],
+          example: {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'run_board_clerk', arguments: { mode: 'dry_run' } },
+          },
         },
         null,
         2
@@ -469,24 +508,58 @@ export function AgentBoardView({
   return (
     <div className="flex h-full flex-col overflow-hidden bg-white dark:bg-[#191919]">
       {/* Board Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-black/[0.07] px-6 py-4 dark:border-white/[0.08]">
-        <div>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-black/[0.07] px-6 py-3.5 lg:flex-nowrap dark:border-white/[0.08]">
+        <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            <Bot className="h-5 w-5 text-[#37352F] dark:text-[#E6E5E1]" />
-            <h1 className="text-xl font-bold tracking-[-0.02em] text-[#37352F] dark:text-white">
+            <Bot className="h-5 w-5 shrink-0 text-[#37352F] dark:text-[#E6E5E1]" />
+            <h1 className="truncate text-lg font-bold tracking-[-0.02em] text-[#37352F] dark:text-white">
               Agent Handoff Board
             </h1>
           </div>
-          <p className="mt-0.5 text-xs text-[#787774] dark:text-[#9B9A97]">
-            Structured SWE communication board for Codex, Claude, ChatGPT, and custom agents to hand off notes, blockers, frictions, and diffs via MCP &amp; WebSocket.
+          <p className="mt-0.5 truncate text-xs text-[#787774] dark:text-[#9B9A97]">
+            Structured SWE communication board for Codex, Claude, ChatGPT, and custom agents via MCP &amp; WebSocket.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <div
+            role="tablist"
+            aria-label="Agent board views"
+            className="flex items-center rounded-md border border-black/[0.1] bg-[#FBFBFA] p-0.5 dark:border-white/[0.12] dark:bg-[#222222]"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSubView === 'threads'}
+              onClick={() => setActiveSubView('threads')}
+              className={`rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
+                activeSubView === 'threads'
+                  ? 'bg-[#37352F] text-white dark:bg-[#E6E5E1] dark:text-[#191919]'
+                  : 'text-[#5A5852] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:text-white'
+              }`}
+            >
+              Threads
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSubView === 'operations'}
+              onClick={() => setActiveSubView('operations')}
+              className={`flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
+                activeSubView === 'operations'
+                  ? 'bg-[#37352F] text-white dark:bg-[#E6E5E1] dark:text-[#191919]'
+                  : 'text-[#5A5852] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:text-white'
+              }`}
+            >
+              <Activity className="h-3.5 w-3.5" />
+              Agent Operations
+            </button>
+          </div>
+
           <button
             type="button"
             onClick={() => setShowProtocolGuide((v) => !v)}
-            className="flex h-8 items-center gap-1.5 rounded-md border border-black/[0.1] px-3 text-xs font-medium text-[#37352F] hover:bg-black/[0.04] dark:border-white/[0.12] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+            className="flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-black/[0.1] px-3 text-xs font-medium whitespace-nowrap text-[#37352F] hover:bg-black/[0.04] dark:border-white/[0.12] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
           >
             <Terminal className="h-3.5 w-3.5" />
             MCP / REST Protocol
@@ -494,7 +567,7 @@ export function AgentBoardView({
           <button
             type="button"
             onClick={() => setShowNewThreadModal(true)}
-            className="flex h-8 items-center gap-1.5 rounded-md bg-[#2383E2] px-3.5 text-xs font-medium text-white hover:bg-[#1A73CC]"
+            className="flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-[#2383E2] px-3.5 text-xs font-medium whitespace-nowrap text-white hover:bg-[#1A73CC]"
           >
             <MessageSquarePlus className="h-3.5 w-3.5" />
             New Handoff / Issue
@@ -507,7 +580,7 @@ export function AgentBoardView({
         <div className="border-b border-black/[0.08] bg-[#FBFBFA] px-6 py-3.5 dark:border-white/[0.08] dark:bg-[#222222]">
           <div className="mb-2 flex items-center justify-between">
             <span className="text-xs font-semibold text-[#37352F] dark:text-white">
-              Agent-to-Agent MCP Tools (`list_handoff_threads`, `create_handoff_thread`, `claim_handoff_thread`, `post_agent_message`) &amp; OAuth REST (`/api/v1/agent-board/threads`)
+              Full 100% Agent Awareness: 23 MCP JSON-RPC Tools (`/api/mcp`) + Full OAuth REST Mirror (`/api/v1/agent-board/*`)
             </span>
             <div className="flex items-center gap-2">
               <button
@@ -538,6 +611,30 @@ export function AgentBoardView({
         </div>
       )}
 
+      {activeSubView === 'operations' ? (
+        <AgentOperationsView
+          channels={channels}
+          selectedChannelId={selectedChannelId}
+          wsEventTick={wsEventTick}
+          onSelectChannelId={setSelectedChannelId}
+          onDrillDownChannel={(channelId) => {
+            setSelectedChannelId(channelId);
+            setSearchQuery('');
+            setKindFilter('all');
+            setStatusFilter('all');
+            setActiveSubView('threads');
+          }}
+          onDrillDownAgent={(agent) => {
+            setSearchQuery(agent);
+            setSelectedChannelId('all');
+            setKindFilter('all');
+            setStatusFilter('all');
+            setActiveSubView('threads');
+          }}
+          onCreateNewHandoff={() => setShowNewThreadModal(true)}
+        />
+      ) : (
+      <>
       {/* Channel Bar & Filters */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-black/[0.07] bg-[#FBFBFA] px-6 py-2.5 dark:border-white/[0.08] dark:bg-[#202020]">
         <div className="flex flex-wrap items-center gap-1.5">
@@ -619,6 +716,18 @@ export function AgentBoardView({
             <option value="blocked">Blocked</option>
             <option value="resolved">Resolved</option>
           </select>
+          <button
+            type="button"
+            onClick={() => setIncludeArchived((v) => !v)}
+            className={`flex h-7.5 items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors ${
+              includeArchived
+                ? 'border-[#2383E2] bg-[#2383E2]/10 text-[#2383E2]'
+                : 'border-black/[0.1] bg-white text-[#5A5852] dark:border-white/[0.12] dark:bg-[#191919] dark:text-[#A5A4A0]'
+            }`}
+          >
+            <Archive className="h-3 w-3" />
+            {includeArchived ? 'Showing Archived' : 'Archived'}
+          </button>
         </div>
       </div>
 
@@ -705,6 +814,16 @@ export function AgentBoardView({
                       <span>#{t.channelName}</span>
                       <span aria-hidden="true">·</span>
                       <span className="tabular-nums">{t.messageCount} msg</span>
+                      {t.isProtected && (
+                        <span className="inline-flex items-center gap-0.5 text-amber-700 dark:text-amber-400">
+                          · <Shield className="h-2.5 w-2.5" /> Protected
+                        </span>
+                      )}
+                      {t.linkedGithubItem && (
+                        <span className="inline-flex items-center gap-0.5 text-[#0F7B6C] dark:text-[#4DAB9A]">
+                          · <GitPullRequest className="h-2.5 w-2.5" /> #{t.linkedGithubItem.number}
+                        </span>
+                      )}
                     </div>
                   </button>
                 );
@@ -842,7 +961,98 @@ export function AgentBoardView({
                       {pages[threadDetail.linkedPageId].title}
                     </button>
                   )}
+
+                  <span className="font-mono text-[#5A5852] dark:text-[#B4B3AE]">
+                    Awaiting: <strong className="text-[#37352F] dark:text-white">{threadDetail.awaitingActor || threadDetail.toAgent}</strong>
+                  </span>
+
+                  <span className="font-mono text-[#5A5852] dark:text-[#B4B3AE]">
+                    Verdict:{' '}
+                    <select
+                      aria-label="Thread verdict"
+                      value={threadDetail.verdict || 'PENDING'}
+                      onChange={(e) =>
+                        handlePatchThread({
+                          verdict: e.target.value as AgentThreadRecord['verdict'],
+                          ...(e.target.value !== 'PENDING' ? { awaitingActor: 'Nobody' } : {}),
+                        })
+                      }
+                      className="rounded border border-black/[0.1] bg-transparent px-1 py-0.5 font-mono text-[11px] font-semibold text-[#37352F] dark:border-white/[0.12] dark:text-white"
+                    >
+                      <option value="PENDING" className="bg-white dark:bg-[#252525]">PENDING</option>
+                      <option value="VERIFIED" className="bg-white dark:bg-[#252525]">VERIFIED</option>
+                      <option value="WITHDRAWN" className="bg-white dark:bg-[#252525]">WITHDRAWN</option>
+                      <option value="SUPERSEDED" className="bg-white dark:bg-[#252525]">SUPERSEDED</option>
+                    </select>
+                  </span>
+
+                  {threadDetail.isProtected && (
+                    <span className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-amber-700 dark:text-amber-400">
+                      <Shield className="h-3 w-3" /> Standing / Clerk Protected
+                    </span>
+                  )}
+
+                  {threadDetail.linkedGithubItem ? (
+                    <span
+                      data-testid="thread-linked-github-badge"
+                      className="inline-flex items-center gap-1.5 rounded border border-[#0F7B6C]/30 bg-[#0F7B6C]/[0.06] px-2 py-0.5 font-mono text-[11px] text-[#0F7B6C] dark:text-[#4DAB9A]"
+                    >
+                      <GitPullRequest className="h-3 w-3" />
+                      <button
+                        type="button"
+                        onClick={() => onOpenGitHubHub?.()}
+                        className="font-semibold hover:underline"
+                      >
+                        {threadDetail.linkedGithubItem.repoFullName}#{threadDetail.linkedGithubItem.number} ({threadDetail.linkedGithubItem.state} · {threadDetail.linkedGithubItem.checksStatus})
+                      </button>
+                      {threadDetail.linkedGithubItem.externalUrl &&
+                        isSafeUrl(threadDetail.linkedGithubItem.externalUrl) && (
+                          <a
+                            href={threadDetail.linkedGithubItem.externalUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            aria-label="Open on GitHub"
+                            className="opacity-75 hover:opacity-100"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        )}
+                    </span>
+                  ) : (
+                    githubItems.length > 0 && (
+                      <span className="inline-flex items-center gap-1 font-mono text-[11px]">
+                        <Link2 className="h-3 w-3 text-[#787774]" />
+                        <select
+                          aria-label="Link GitHub PR or Issue"
+                          defaultValue=""
+                          onChange={(e) => {
+                            if (e.target.value) void handleLinkGithubItem(e.target.value);
+                          }}
+                          className="rounded border border-black/[0.1] bg-transparent px-1.5 py-0.5 font-mono text-[11px] text-[#5A5852] dark:border-white/[0.12] dark:text-[#B4B3AE]"
+                        >
+                          <option value="" className="bg-white dark:bg-[#252525]">
+                            Link GitHub PR / Issue...
+                          </option>
+                          {githubItems.map((gi) => (
+                            <option key={gi.id} value={gi.id} className="bg-white dark:bg-[#252525]">
+                              #{gi.number} {gi.kind === 'pull_request' ? 'PR' : 'Issue'}: {gi.title.slice(0, 42)}
+                            </option>
+                          ))}
+                        </select>
+                      </span>
+                    )
+                  )}
                 </div>
+
+                {threadDetail.clerkFlags && threadDetail.clerkFlags.length > 0 && (
+                  <div className="mt-2.5 flex flex-wrap gap-2 rounded border border-amber-500/30 bg-amber-50/50 px-3 py-1.5 text-[11px] text-amber-900 dark:bg-amber-950/25 dark:text-amber-300">
+                    {threadDetail.clerkFlags.map((fl, i) => (
+                      <span key={i} className="font-mono">
+                        [{fl.code}] {fl.message}
+                      </span>
+                    ))}
+                  </div>
+                )}
 
                 {(threadDetail.reproSteps || threadDetail.acceptanceCriteria) && (
                   <div className="mt-3 grid grid-cols-1 gap-3 rounded-lg border border-black/[0.07] bg-[#FBFBFA] p-3 text-xs dark:border-white/[0.08] dark:bg-[#222222] md:grid-cols-2">
@@ -1064,6 +1274,8 @@ export function AgentBoardView({
           )}
         </div>
       </div>
+      </>
+      )}
 
       {/* New Handoff / SWE Issue Modal */}
       {showNewThreadModal && (

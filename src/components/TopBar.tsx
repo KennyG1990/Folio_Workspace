@@ -4,10 +4,12 @@ import {
   Copy,
   Download,
   FileCode2,
+  GitBranch,
   Moon,
   MoreHorizontal,
   PanelLeft,
   Shield,
+  Sliders,
   Sparkles,
   Star,
   Sun,
@@ -21,7 +23,7 @@ import { pageToMarkdown } from '../lib/markdown';
 interface TopBarProps {
   page: NotionPage | null;
   pages: Record<string, NotionPage>;
-  activeView: 'page' | 'agent-board';
+  activeView: 'page' | 'agent-board' | 'github-hub' | 'enterprise-hub';
   sidebarOpen: boolean;
   editorMode: 'blocks' | 'markdown';
   darkMode: boolean;
@@ -124,6 +126,16 @@ export function TopBar({
           <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
             <Bot className="h-4 w-4 text-[#2383E2]" />
             <span>Agent Handoff Board</span>
+          </div>
+        ) : activeView === 'github-hub' ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <GitBranch className="h-4 w-4 text-[#0F7B6C] dark:text-[#4DAB9A]" />
+            <span>GitHub &amp; Actions</span>
+          </div>
+        ) : activeView === 'enterprise-hub' ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <Sliders className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+            <span>Automations &amp; Storage</span>
           </div>
         ) : (
           <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1 text-[13.5px]">

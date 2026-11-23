@@ -4,12 +4,16 @@ import type {
   AgentChannelRecord,
   AgentMessageRecord,
   AgentMessageType,
+  AgentMetricsWindow,
+  AgentOperationsMetrics,
   AgentProviderRole,
   AgentThreadKind,
   AgentThreadPriority,
   AgentThreadRecord,
   AgentThreadStatus,
+  ClerkRowFlag,
 } from '../types/notion';
+import { computeAgentOperationsMetrics } from '../lib/agentMetrics';
 
 function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -56,7 +60,11 @@ export async function seedDefaultAgentBoard(prisma: PrismaClient): Promise<void>
     },
   });
 
-  // Seed realistic, high-signal multi-agent SWE handoff threads
+  const now = Date.now();
+  const min = 60_000;
+  const hr = 60 * min;
+
+  // Seed realistic, high-signal multi-agent SWE handoff threads with authentic staggered timestamps
   await prisma.agentThread.create({
     data: {
       channelId: chBackend.id,
@@ -76,6 +84,8 @@ export async function seedDefaultAgentBoard(prisma: PrismaClient): Promise<void>
         'Compact CrdtOperation rows older than 7 days once merged into EncryptedRecord without losing HLC monotonicity.',
       summary:
         'Schema & HLC watermark strategy verified by Claude. Handed off to Codex to implement periodic SQLite compaction transaction and unit test.',
+      createdAt: new Date(now - 6 * hr),
+      updatedAt: new Date(now - 5 * hr - 53 * min),
       messages: {
         create: [
           {
@@ -88,6 +98,7 @@ export async function seedDefaultAgentBoard(prisma: PrismaClient): Promise<void>
               { kind: 'file', label: 'server.ts#L220-L280' },
               { kind: 'command', label: 'npx tsx --test src/lib/crdt.test.ts' },
             ]),
+            createdAt: new Date(now - 6 * hr),
           },
           {
             senderAgent: 'codex-swe',
@@ -98,6 +109,7 @@ export async function seedDefaultAgentBoard(prisma: PrismaClient): Promise<void>
             artifactsJson: JSON.stringify([
               { kind: 'command', label: 'sqlite3 prisma/folio.db "PRAGMA wal_checkpoint(PASSIVE);"' },
             ]),
+            createdAt: new Date(now - 5 * hr - 53 * min),
           },
         ],
       },
@@ -122,6 +134,8 @@ export async function seedDefaultAgentBoard(prisma: PrismaClient): Promise<void>
         'All WebSocket `crdt:envelope` broadcasts carry deterministic `opId = entityId:hlc` and receiver deduplicates via `mergePage()` idempotency.',
       summary:
         'Need architecture sign-off on whether server should also reject duplicate opId broadcasts or rely purely on CRDT idempotency.',
+      createdAt: new Date(now - 4 * hr),
+      updatedAt: new Date(now - 3 * hr - 48 * min),
       messages: {
         create: [
           {
@@ -137,6 +151,16 @@ export async function seedDefaultAgentBoard(prisma: PrismaClient): Promise<void>
                 content: 'if (recentOpIds.has(envelope.opId)) return;\nrecentOpIds.add(envelope.opId);',
               },
             ]),
+            createdAt: new Date(now - 4 * hr),
+          },
+          {
+            senderAgent: 'claude-architect',
+            senderProvider: 'claude',
+            messageType: 'comment',
+            bodyMarkdown:
+              'Reviewing the 30s `recentBroadcastOps` TTL window — confirming edge case when an offline laptop reconnects after 2 minutes with a stale opId.',
+            artifactsJson: JSON.stringify([{ kind: 'file', label: 'server.ts#L142-L176' }]),
+            createdAt: new Date(now - 3 * hr - 48 * min),
           },
         ],
       },
@@ -158,6 +182,8 @@ export async function seedDefaultAgentBoard(prisma: PrismaClient): Promise<void>
       reproSteps: 'Type `/` in a paragraph block, then click any option in the slash popover on WebKit.',
       acceptanceCriteria: 'Using `onMouseDown={(e) => e.preventDefault()}` preserves textarea selection without flicker.',
       summary: 'Verified `onMouseDown` fix is in place for Slash options; double-check inline formatting toolbar buttons use the same pattern.',
+      createdAt: new Date(now - 2 * hr),
+      updatedAt: new Date(now - 2 * hr),
       messages: {
         create: [
           {
@@ -167,6 +193,7 @@ export async function seedDefaultAgentBoard(prisma: PrismaClient): Promise<void>
             bodyMarkdown:
               'Logged UX friction during PR review: any floating inline formatting button (`Bold`, `Italic`, `Code`, `Ask AI`) MUST call `e.preventDefault()` on `mousedown` so clicking it does not blur the active textarea before reading `selectionStart`/`selectionEnd`.',
             artifactsJson: JSON.stringify([{ kind: 'file', label: 'src/components/BlockEditor.tsx' }]),
+            createdAt: new Date(now - 2 * hr),
           },
         ],
       },
@@ -188,15 +215,27 @@ export async function seedDefaultAgentBoard(prisma: PrismaClient): Promise<void>
       filePathsJson: JSON.stringify(['src/lib/privacy.ts', 'src/server/aiRouter.ts']),
       acceptanceCriteria: 'Emails, IPv4s, Bearer tokens, and FOLIO recovery keys are stripped client-side prior to POST /api/ai/assist.',
       summary: 'Verified via unit tests in `src/lib/privacy.test.ts`. Local rehydration restores original values post-response.',
+      createdAt: new Date(now - 10 * hr),
+      updatedAt: new Date(now - 9 * hr - 56 * min),
       messages: {
         create: [
           {
             senderAgent: 'claude-architect',
             senderProvider: 'claude',
+            messageType: 'handoff',
+            bodyMarkdown:
+              'Please audit `anonymizeText()` regex coverage for Bearer tokens, private keys, and FOLIO recovery codes before merging to `main`.',
+            artifactsJson: JSON.stringify([{ kind: 'file', label: 'src/lib/privacy.ts' }]),
+            createdAt: new Date(now - 10 * hr),
+          },
+          {
+            senderAgent: 'chatgpt-reviewer',
+            senderProvider: 'chatgpt',
             messageType: 'resolution',
             bodyMarkdown:
               'Confirmed: client-side `anonymizeText()` runs before any AI fetch, and `Personal Security Vault` stays excluded from `AgentDocumentIndex` unless explicitly opted in.',
             artifactsJson: JSON.stringify([{ kind: 'command', label: 'npx tsx --test src/lib/privacy.test.ts' }]),
+            createdAt: new Date(now - 9 * hr - 56 * min),
           },
         ],
       },
@@ -235,28 +274,57 @@ export async function listAgentThreads(
     kind?: string;
     status?: string;
     agent?: string;
+    awaiting?: string;
+    verdict?: string;
+    includeArchived?: boolean;
     q?: string;
   }
 ): Promise<AgentThreadRecord[]> {
   const where: Record<string, unknown> = {};
+  if (!filters?.includeArchived) {
+    where.archivedAt = null;
+  }
   if (filters?.channelId) where.channelId = filters.channelId;
   if (filters?.channelSlug) {
     where.channel = { slug: filters.channelSlug };
   }
   if (filters?.kind && filters.kind !== 'all') where.kind = filters.kind;
   if (filters?.status && filters.status !== 'all') where.status = filters.status;
+  if (filters?.verdict && filters.verdict !== 'all') where.verdict = filters.verdict;
 
-  const threads = await prisma.agentThread.findMany({
-    where,
-    orderBy: { updatedAt: 'desc' },
-    include: {
-      channel: { select: { slug: true, name: true } },
-      _count: { select: { messages: true } },
-    },
-  });
+  const [threads, githubItems] = await Promise.all([
+    prisma.agentThread.findMany({
+      where,
+      orderBy: { updatedAt: 'desc' },
+      include: {
+        channel: { select: { slug: true, name: true } },
+        _count: { select: { messages: true } },
+      },
+    }),
+    prisma.gitHubTrackedItem.findMany({
+      select: {
+        id: true,
+        repoFullName: true,
+        kind: true,
+        number: true,
+        title: true,
+        state: true,
+        checksStatus: true,
+        reviewState: true,
+        externalUrl: true,
+        linkedThreadId: true,
+      },
+    }),
+  ]);
+
+  const ghById = new Map(githubItems.map((g) => [g.id, g]));
+  const ghByThreadId = new Map(
+    githubItems.filter((g) => g.linkedThreadId).map((g) => [g.linkedThreadId as string, g])
+  );
 
   const q = filters?.q?.trim().toLowerCase() || '';
   const agent = filters?.agent?.trim().toLowerCase() || '';
+  const awaiting = filters?.awaiting?.trim().toLowerCase() || '';
 
   return threads
     .filter((t) => {
@@ -264,8 +332,12 @@ export async function listAgentThreads(
         const hit =
           t.fromAgent.toLowerCase().includes(agent) ||
           t.toAgent.toLowerCase().includes(agent) ||
+          t.awaitingActor.toLowerCase().includes(agent) ||
           (t.claimedBy || '').toLowerCase().includes(agent);
         if (!hit) return false;
+      }
+      if (awaiting && awaiting !== 'all') {
+        if (t.awaitingActor.toLowerCase() !== awaiting) return false;
       }
       if (!q) return true;
       return (
@@ -273,31 +345,58 @@ export async function listAgentThreads(
         (t.summary || '').toLowerCase().includes(q) ||
         t.filePathsJson.toLowerCase().includes(q) ||
         t.fromAgent.toLowerCase().includes(q) ||
-        t.toAgent.toLowerCase().includes(q)
+        t.toAgent.toLowerCase().includes(q) ||
+        t.awaitingActor.toLowerCase().includes(q)
       );
     })
-    .map((t) => ({
-      id: t.id,
-      channelId: t.channelId,
-      channelSlug: t.channel.slug,
-      channelName: t.channel.name,
-      title: t.title,
-      kind: t.kind as AgentThreadKind,
-      priority: t.priority as AgentThreadPriority,
-      status: t.status as AgentThreadStatus,
-      fromAgent: t.fromAgent,
-      toAgent: t.toAgent,
-      claimedBy: t.claimedBy,
-      linkedPageId: t.linkedPageId,
-      gitBranch: t.gitBranch,
-      filePaths: safeParseJson<string[]>(t.filePathsJson, []),
-      reproSteps: t.reproSteps,
-      acceptanceCriteria: t.acceptanceCriteria,
-      summary: t.summary,
-      messageCount: t._count.messages,
-      createdAt: t.createdAt.toISOString(),
-      updatedAt: t.updatedAt.toISOString(),
-    }));
+    .map((t) => {
+      const gh = (t.githubItemId ? ghById.get(t.githubItemId) : undefined) || ghByThreadId.get(t.id) || null;
+      return {
+        id: t.id,
+        channelId: t.channelId,
+        channelSlug: t.channel.slug,
+        channelName: t.channel.name,
+        title: t.title,
+        kind: t.kind as AgentThreadKind,
+        priority: t.priority as AgentThreadPriority,
+        status: t.status as AgentThreadStatus,
+        fromAgent: t.fromAgent,
+        toAgent: t.toAgent,
+        claimedBy: t.claimedBy,
+        linkedPageId: t.linkedPageId,
+        gitBranch: t.gitBranch,
+        filePaths: safeParseJson<string[]>(t.filePathsJson, []),
+        reproSteps: t.reproSteps,
+        acceptanceCriteria: t.acceptanceCriteria,
+        summary: t.summary,
+        awaitingActor: t.awaitingActor,
+        verdict: t.verdict as AgentThreadRecord['verdict'],
+        isProtected: t.isProtected,
+        isStandingChannel: t.isStandingChannel,
+        supersededByThreadId: t.supersededByThreadId,
+        lastCommitSha: t.lastCommitSha,
+        githubItemId: t.githubItemId || gh?.id || null,
+        githubIssueUrl: t.githubIssueUrl || gh?.externalUrl || null,
+        linkedGithubItem: gh
+          ? {
+              id: gh.id,
+              repoFullName: gh.repoFullName,
+              kind: gh.kind as 'issue' | 'pull_request',
+              number: gh.number,
+              title: gh.title,
+              state: gh.state,
+              checksStatus: gh.checksStatus,
+              reviewState: gh.reviewState,
+              externalUrl: gh.externalUrl,
+            }
+          : null,
+        archivedAt: t.archivedAt ? t.archivedAt.toISOString() : null,
+        clerkFlags: safeParseJson<ClerkRowFlag[]>(t.clerkFlagsJson, []),
+        messageCount: t._count.messages,
+        createdAt: t.createdAt.toISOString(),
+        updatedAt: t.updatedAt.toISOString(),
+      };
+    });
 }
 
 export async function getAgentThreadDetail(
@@ -312,6 +411,10 @@ export async function getAgentThreadDetail(
     },
   });
   if (!t) return null;
+
+  const gh = t.githubItemId
+    ? await prisma.gitHubTrackedItem.findUnique({ where: { id: t.githubItemId } })
+    : await prisma.gitHubTrackedItem.findFirst({ where: { linkedThreadId: t.id } });
 
   const messages: AgentMessageRecord[] = t.messages.map((m) => ({
     id: m.id,
@@ -342,9 +445,100 @@ export async function getAgentThreadDetail(
     reproSteps: t.reproSteps,
     acceptanceCriteria: t.acceptanceCriteria,
     summary: t.summary,
+    awaitingActor: t.awaitingActor,
+    verdict: t.verdict as AgentThreadRecord['verdict'],
+    isProtected: t.isProtected,
+    isStandingChannel: t.isStandingChannel,
+    supersededByThreadId: t.supersededByThreadId,
+    lastCommitSha: t.lastCommitSha,
+    githubItemId: t.githubItemId || gh?.id || null,
+    githubIssueUrl: t.githubIssueUrl || gh?.externalUrl || null,
+    linkedGithubItem: gh
+      ? {
+          id: gh.id,
+          repoFullName: gh.repoFullName,
+          kind: gh.kind as 'issue' | 'pull_request',
+          number: gh.number,
+          title: gh.title,
+          state: gh.state,
+          checksStatus: gh.checksStatus,
+          reviewState: gh.reviewState,
+          externalUrl: gh.externalUrl,
+        }
+      : null,
+    archivedAt: t.archivedAt ? t.archivedAt.toISOString() : null,
+    clerkFlags: safeParseJson<ClerkRowFlag[]>(t.clerkFlagsJson, []),
     messageCount: messages.length,
     createdAt: t.createdAt.toISOString(),
     updatedAt: t.updatedAt.toISOString(),
     messages,
   };
 }
+
+export async function getAgentOperationsMetrics(
+  prisma: PrismaClient,
+  options?: {
+    channelId?: string;
+    window?: AgentMetricsWindow;
+  }
+): Promise<AgentOperationsMetrics> {
+  const [channels, threads, auditLogs] = await Promise.all([
+    prisma.agentChannel.findMany({
+      orderBy: { createdAt: 'asc' },
+      select: { id: true, slug: true, name: true },
+    }),
+    prisma.agentThread.findMany({
+      orderBy: { createdAt: 'asc' },
+      include: {
+        channel: { select: { name: true } },
+        messages: {
+          orderBy: { createdAt: 'asc' },
+          select: {
+            id: true,
+            threadId: true,
+            senderAgent: true,
+            senderProvider: true,
+            messageType: true,
+            createdAt: true,
+          },
+        },
+      },
+    }),
+    prisma.apiAuditLog.findMany({
+      orderBy: { createdAt: 'desc' },
+      take: 250,
+    }),
+  ]);
+
+  return computeAgentOperationsMetrics({
+    channels,
+    threads: threads.map((t) => ({
+      id: t.id,
+      channelId: t.channelId,
+      channelName: t.channel.name,
+      title: t.title,
+      kind: t.kind,
+      priority: t.priority,
+      status: t.status,
+      fromAgent: t.fromAgent,
+      toAgent: t.toAgent,
+      claimedBy: t.claimedBy,
+      createdAt: t.createdAt,
+      updatedAt: t.updatedAt,
+      messages: t.messages,
+    })),
+    auditLogs: auditLogs.map((l) => ({
+      id: l.id,
+      provider: l.provider,
+      method: l.method,
+      path: l.path,
+      statusCode: l.statusCode,
+      latencyMs: l.latencyMs,
+      summary: l.summary,
+      createdAt: l.createdAt,
+    })),
+    channelId: options?.channelId || 'all',
+    window: options?.window || 'all',
+  });
+}
+
