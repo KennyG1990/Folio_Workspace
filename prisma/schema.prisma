@@ -165,15 +165,26 @@ model AgentThread {
   linkedPageId       String?
   gitBranch          String?
   filePathsJson      String         @default("[]")
-  reproSteps         String?
-  acceptanceCriteria String?
-  summary            String?
-  createdAt          DateTime       @default(now())
-  updatedAt          DateTime       @updatedAt
-  messages           AgentMessage[]
+  reproSteps           String?
+  acceptanceCriteria   String?
+  summary              String?
+  awaitingActor        String         @default("any")
+  verdict              String         @default("PENDING") // PENDING | VERIFIED | WITHDRAWN | SUPERSEDED
+  isProtected          Boolean        @default(false)
+  isStandingChannel    Boolean        @default(false)
+  supersededByThreadId String?
+  lastCommitSha        String?
+  githubItemId         String?
+  githubIssueUrl       String?
+  archivedAt           DateTime?
+  clerkFlagsJson       String         @default("[]")
+  createdAt            DateTime       @default(now())
+  updatedAt            DateTime       @updatedAt
+  messages             AgentMessage[]
 
   @@index([channelId, status])
   @@index([updatedAt])
+  @@index([archivedAt])
 }
 
 model AgentMessage {
@@ -199,3 +210,271 @@ model AiRouteRule {
   anonymizeByDefault Boolean  @default(true)
   updatedAt          DateTime @updatedAt
 }
+
+// ---------------------------------------------------------------------------
+// GitHub OAuth, Sync Connectors, Actions Workflows, PRs/Issues & Encrypted Secrets
+// ---------------------------------------------------------------------------
+
+model GitHubConnection {
+  id                   String   @id @default("default")
+  githubUserId         String
+  login                String
+  name                 String   @default("")
+  avatarUrl            String   @default("")
+  scopes               String   @default("")
+  encryptedAccessToken String
+  iv                   String
+  authTag              String
+  connectedAt          DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+}
+
+model GitHubRepoConnector {
+  id                     String   @id @default(cuid())
+  owner                  String
+  repo                   String
+  branch                 String   @default("main")
+  direction              String   @default("bidirectional") // bidirectional | github_to_folio | folio_to_github
+  targetPageId           String?
+  targetChannelSlug      String   @default("backend-architecture")
+  syncIssues             Boolean  @default(true)
+  syncPullRequests       Boolean  @default(true)
+  syncMarkdownDocs       Boolean  @default(true)
+  docsPath               String   @default("docs/folio")
+  webhookSecretEncrypted String?
+  webhookIv              String?
+  webhookAuthTag         String?
+  webhookHint            String   @default("")
+  lastSyncedAt           DateTime?
+  lastSyncStatus         String   @default("idle")
+  lastSyncSummary        String   @default("")
+  enabled                Boolean  @default(true)
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+
+  @@unique([owner, repo])
+}
+
+model WorkspaceSecret {
+  id             String    @id @default(cuid())
+  scope          String    @default("workspace") // workspace | database | environment
+  scopeId        String    @default("default")
+  name           String
+  description    String    @default("")
+  encryptedValue String
+  iv             String
+  authTag        String
+  maskedHint     String    @default("••••")
+  lastUsedAt     DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@unique([scope, scopeId, name])
+  @@index([scope, scopeId])
+}
+
+model FolioWorkflow {
+  id                String             @id @default(cuid())
+  slug              String             @unique
+  name              String
+  description       String             @default("")
+  triggerEventsJson String             @default("[\"workflow_dispatch\"]")
+  yamlSource        String
+  enabled           Boolean            @default(true)
+  connectorId       String?
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+  runs              FolioWorkflowRun[]
+}
+
+model FolioWorkflowRun {
+  id           String        @id @default(cuid())
+  workflowId   String
+  workflow     FolioWorkflow @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  triggerEvent String
+  actor        String        @default("workspace-user")
+  status       String        @default("completed") // queued | in_progress | completed
+  conclusion   String        @default("success") // success | failure | skipped
+  durationMs   Int           @default(0)
+  stepsJson    String        @default("[]")
+  summary      String        @default("")
+  startedAt    DateTime      @default(now())
+  completedAt  DateTime?
+
+  @@index([workflowId, startedAt])
+}
+
+model GitHubTrackedItem {
+  id                 String   @id @default(cuid())
+  connectorId        String?
+  repoFullName       String   @default("folio-hq/folio-workspace")
+  kind               String   @default("pull_request") // issue | pull_request
+  number             Int
+  title              String
+  bodyMarkdown       String   @default("")
+  state              String   @default("open") // open | closed | merged | draft
+  author             String   @default("codex-swe")
+  labelsJson         String   @default("[]")
+  milestone          String?
+  headBranch         String?
+  baseBranch         String?
+  checksStatus       String   @default("passing") // passing | failing | pending
+  reviewState        String   @default("pending") // pending | approved | changes_requested
+  diffText           String?
+  reviewCommentsJson String   @default("[]")
+  externalUrl        String?
+  linkedThreadId     String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@unique([repoFullName, kind, number])
+  @@index([kind, state])
+}
+
+model FolioRelease {
+  id           String   @id @default(cuid())
+  tagName      String   @unique
+  title        String
+  bodyMarkdown String
+  targetBranch String   @default("main")
+  commitSha    String   @default("")
+  isPrerelease Boolean  @default(false)
+  connectorId  String?
+  externalUrl  String?
+  publishedAt  DateTime @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Remote Database Routing (Google Drive, VPS, S3/R2, Local SQLite)
+// ---------------------------------------------------------------------------
+
+model StorageBackendConfig {
+  id               String    @id @default("default")
+  mode             String    @default("local_sqlite") // local_sqlite | google_drive | remote_server | s3_compatible
+  displayName      String    @default("Local SQLite Database")
+  remoteUrl        String?
+  driveFileId      String?
+  driveFileName    String    @default("Folio-Encrypted-DB.folio.enc")
+  driveFolderName  String    @default("Folio Database Vault")
+  bucketName       String?
+  region           String?
+  encryptedCreds   String?
+  credsIv          String?
+  credsAuthTag     String?
+  autoSyncMinutes  Int       @default(15)
+  encryptSnapshots Boolean   @default(true)
+  lastSyncAt       DateTime?
+  lastSyncStatus   String    @default("ready")
+  lastSyncSummary  String    @default("Running locally on SQLite + IndexedDB.")
+  lastChecksum     String?
+  updatedAt        DateTime  @updatedAt
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Zero-LLM Board Clerk & Verbatim Archive
+// ---------------------------------------------------------------------------
+
+model ClerkPolicyConfig {
+  id                           String    @id @default("default")
+  enabled                      Boolean   @default(true)
+  activeCap                    Int       @default(20)
+  maxDetailsChars              Int       @default(300)
+  retirementWaitHours          Int       @default(6)
+  editCooldownMinutes          Int       @default(30)
+  maxCommentsBeforeRotation    Int       @default(30)
+  maxArchivesPerRun            Int       @default(5)
+  ownerPageStateMaxChars       Int       @default(1500)
+  ownerPageBodyMaxChars        Int       @default(30000)
+  queueMaxChars                Int       @default(6000)
+  requireApprovalForRetirement Boolean   @default(true)
+  protectedPatternsJson        String    @default("[\"CONTRACT - READ FIRST\",\"DEPLOY LOCK\",\"JOBS\",\"CLERK\",\"START HERE\",\"PAPER-LITE-1\"]")
+  isRunning                    Boolean   @default(false)
+  lockedAt                     DateTime?
+  updatedAt                    DateTime  @updatedAt
+}
+
+model ClerkArchiveEntry {
+  id            String   @id @default(cuid())
+  sourceType    String   // thread_details | thread_retirement | owner_page | queue
+  sourceId      String
+  sourceTitle   String
+  ownerAgent    String   @default("system")
+  contentHash   String
+  verbatimText  String
+  charLength    Int
+  verifiedMatch Boolean  @default(true)
+  metadataJson  String   @default("{}")
+  createdAt     DateTime @default(now())
+
+  @@unique([sourceType, sourceId, contentHash])
+  @@index([sourceType, createdAt])
+}
+
+model ClerkRunLog {
+  id                     String   @id @default(cuid())
+  mode                   String   @default("dry_run") // dry_run | execute | approve_batch
+  triggeredBy            String   @default("workspace-user")
+  status                 String   @default("completed")
+  visibleRowsBefore      Int      @default(0)
+  activeRowsBefore       Int      @default(0)
+  activeRowsAfter        Int      @default(0)
+  detailsTrimmedCount    Int      @default(0)
+  retiredCount           Int      @default(0)
+  pendingRetirementCount Int      @default(0)
+  flaggedCount           Int      @default(0)
+  summaryLine            String
+  reportJson             String   @default("{}")
+  createdAt              DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Scriptable Events & Triggers Engine (GitHub & Notion-Style Automations)
+// ---------------------------------------------------------------------------
+
+model AutomationTriggerRule {
+  id             String                       @id @default(cuid())
+  slug           String                       @unique
+  name           String
+  description    String                       @default("")
+  eventType      String                       // thread.created | thread.updated | thread.blocked | thread.resolved | github.pr_merged | github.issue_linked | page.updated | clerk.run_completed | schedule.manual
+  conditionsJson String                       @default("[]")
+  actionsJson    String                       @default("[]")
+  enabled        Boolean                      @default(true)
+  runCount       Int                          @default(0)
+  lastRunAt      DateTime?
+  createdAt      DateTime                     @default(now())
+  updatedAt      DateTime                     @updatedAt
+  executions     AutomationTriggerExecution[]
+}
+
+model AutomationTriggerExecution {
+  id         String                @id @default(cuid())
+  ruleId     String
+  rule       AutomationTriggerRule @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+  eventType  String
+  matched    Boolean               @default(true)
+  status     String                @default("success") // success | skipped | error
+  summary    String
+  outputJson String                @default("{}")
+  durationMs Int                   @default(0)
+  createdAt  DateTime              @default(now())
+
+  @@index([ruleId, createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Enterprise Security Posture & Optional Admin Lock
+// ---------------------------------------------------------------------------
+
+model WorkspaceSecurityConfig {
+  id                 String   @id @default("default")
+  adminPasscodeHash  String?
+  requireAdminLock   Boolean  @default(false)
+  enforceOriginCheck Boolean  @default(true)
+  rateLimitPerMinute Int      @default(120)
+  updatedAt          DateTime @updatedAt
+}
+
+
