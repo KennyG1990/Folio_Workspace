@@ -897,7 +897,18 @@ export function BlockEditor({
                 Updated {new Date(page.updatedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}
               </span>
               <span aria-hidden="true">·</span>
-              <span>{page.mcpExposed ? 'E2EE + Agent Indexed' : 'Zero-Knowledge Private'}</span>
+              <span
+                data-testid="page-privacy-status"
+                title={
+                  page.mcpExposed
+                    ? 'Agent access is ON: plaintext content is synced to the server agent index for MCP/API tools.'
+                    : 'Agent access is OFF: content stays encrypted in your browser vault and is never transmitted to the server agent index.'
+                }
+              >
+                {page.mcpExposed
+                  ? 'Agent Indexed (plaintext on server)'
+                  : 'Zero-Knowledge Private (client-encrypted only)'}
+              </span>
               {backlinks.length > 0 && (
                 <>
                   <span aria-hidden="true">·</span>

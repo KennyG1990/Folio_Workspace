@@ -740,16 +740,24 @@ export function TopBar({
                   />
                 </label>
 
-                <label className="flex cursor-pointer items-center justify-between rounded px-2 py-1.5 text-xs text-[#37352F] hover:bg-black/[0.04] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]">
-                  <span className="flex items-center gap-1.5">
-                    <Shield className="h-3.5 w-3.5 text-[#787774]" />
-                    Allow MCP / API access
+                <label className="flex cursor-pointer items-start justify-between gap-2 rounded px-2 py-1.5 text-xs text-[#37352F] hover:bg-black/[0.04] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]">
+                  <span className="flex items-start gap-1.5">
+                    <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#787774]" />
+                    <span className="flex flex-col">
+                      <span>Allow MCP / API access</span>
+                      <span className="text-[10.5px] leading-snug text-[#787774] dark:text-[#9B9A97]">
+                        {page.mcpExposed
+                          ? 'Sends plaintext page content to server agent index'
+                          : 'Client-encrypted only · never sent to agent index'}
+                      </span>
+                    </span>
                   </span>
                   <input
                     type="checkbox"
+                    data-testid="menu-mcp-access-toggle"
                     checked={page.mcpExposed}
                     onChange={onToggleMcpExposed}
-                    className="h-3.5 w-3.5 accent-[#2383E2]"
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[#2383E2]"
                   />
                 </label>
               </div>

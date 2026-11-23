@@ -41,7 +41,8 @@ import {
   parseRecoveryKey,
   verifyVaultKey,
 } from '../lib/crypto';
-import { markdownToBlocks, pageToMarkdown } from '../lib/markdown';
+import { markdownToBlocks } from '../lib/markdown';
+import { buildAgentIndexSyncPayload } from '../lib/agentIndex';
 import { autoLinkTermInText, parseCsvToDatabase } from '../lib/notionFeatures';
 import {
   planBatchMoveOrders,
@@ -102,6 +103,8 @@ export function useWorkspaceEngine() {
   const seenWsOpIdsRef = useRef<Set<string>>(new Set());
   const offlineSimRef = useRef<boolean>(false);
   const collabColorRef = useRef<string>(pickCollabColor(tabIdRef.current));
+  const agentSyncInFlightRef = useRef<boolean>(false);
+  const agentSyncPendingPagesRef = useRef<Record<string, NotionPage> | null>(null);
 
   const [workspace, setWorkspace] = useState<WorkspaceState>(() =>
     createInitialWorkspace(deviceIdRef.current)
@@ -171,26 +174,33 @@ export function useWorkspaceEngine() {
     if (offlineSimRef.current || (typeof navigator !== 'undefined' && !navigator.onLine)) {
       return;
     }
+
+    // Coalesce concurrent calls so rapid edits/revocations never race out-of-order
+    agentSyncPendingPagesRef.current = pagesMap;
+    if (agentSyncInFlightRef.current) {
+      return;
+    }
+
+    agentSyncInFlightRef.current = true;
     try {
-      const payload = Object.values(pagesMap).map((p) => ({
-        id: p.id,
-        title: p.title,
-        icon: p.icon,
-        pageType: p.pageType,
-        parentId: p.parentId,
-        markdown: pageToMarkdown(p),
-        dbJson: p.database ? JSON.stringify(p.database) : null,
-        tags: p.tags,
-        mcpExposed: p.mcpExposed,
-        isTrashed: p.isTrashed,
-      }));
-      await fetch('/api/agent-index/sync', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pages: payload }),
-      });
+      while (agentSyncPendingPagesRef.current) {
+        if (offlineSimRef.current || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+          agentSyncPendingPagesRef.current = null;
+          break;
+        }
+        const snapshot = agentSyncPendingPagesRef.current;
+        agentSyncPendingPagesRef.current = null;
+        const payload = buildAgentIndexSyncPayload(snapshot);
+        await fetch('/api/agent-index/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pages: payload }),
+        });
+      }
     } catch {
       // Offline or unreachable — will retry on next sync
+    } finally {
+      agentSyncInFlightRef.current = false;
     }
   }, []);
 
@@ -902,7 +912,7 @@ export function useWorkspaceEngine() {
           pageType,
           isFavorite: false,
           isTrashed: false,
-          mcpExposed: options?.mcpExposed ?? true,
+          mcpExposed: options?.mcpExposed ?? false,
           tags: [],
           style: { font: 'sans', smallText: false, fullWidth: pageType === 'database' },
           blocks: blocksRecord,
@@ -946,7 +956,7 @@ export function useWorkspaceEngine() {
         cover: tpl.cover ?? null,
         blocks: tpl.blocks,
         database: customDb,
-        mcpExposed: tpl.mcpExposed ?? true,
+        mcpExposed: tpl.mcpExposed ?? false,
       });
     },
     [createPage, nextHlc]
@@ -2118,7 +2128,7 @@ export function useWorkspaceEngine() {
             pageType: doc.pageType,
             isFavorite: false,
             isTrashed: false,
-            mcpExposed: true,
+            mcpExposed: false,
             tags: doc.tags,
             style: { font: 'sans', smallText: false, fullWidth: doc.pageType === 'database' },
             blocks: blocksRecord,
