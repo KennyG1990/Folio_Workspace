@@ -5,13 +5,19 @@ import { TopBar } from './components/TopBar';
 import { BlockEditor } from './components/BlockEditor';
 import { DatabaseView } from './components/DatabaseView';
 import { QuickSearchModal } from './components/QuickSearchModal';
-import { SettingsModal } from './components/SettingsModal';
+import { SettingsModal, type SettingsModalTab } from './components/SettingsModal';
 import { TemplatesModal } from './components/TemplatesModal';
 import { VaultLockScreen } from './components/VaultLockScreen';
 import { AiAssistPanel } from './components/AiAssistPanel';
 import { AgentBoardView } from './components/AgentBoardView';
 import { GitHubHubView } from './components/GitHubHubView';
-import { EnterpriseHubView } from './components/EnterpriseHubView';
+import { EnterpriseHubView, type EnterpriseTab } from './components/EnterpriseHubView';
+import { GuideHubView, type GuideTargetDestination } from './components/GuideHubView';
+import { DiscordBotsView } from './components/DiscordBotsView';
+import { ApiRegistryView } from './components/ApiRegistryView';
+import { ExternalDatabasesView } from './components/ExternalDatabasesView';
+import { OnboardingWalkthroughModal } from './components/OnboardingWalkthroughModal';
+import { PageHistoryModal } from './components/PageHistoryModal';
 import { getOrderedBlocks } from './lib/crdt';
 import { markdownToBlocks, pageToMarkdown } from './lib/markdown';
 import type { AgentThreadRecord, AiTaskType, GitHubTrackedItemRecord } from './types/notion';
@@ -22,14 +28,26 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
-  const [activeView, setActiveView] = useState<'page' | 'agent-board' | 'github-hub' | 'enterprise-hub'>('page');
+  const [activeView, setActiveView] = useState<
+    | 'page'
+    | 'agent-board'
+    | 'github-hub'
+    | 'enterprise-hub'
+    | 'external-databases'
+    | 'guide'
+    | 'discord-bots'
+    | 'api-registry'
+  >('page');
   const [openAgentBlockers, setOpenAgentBlockers] = useState<number>(0);
   const [editorMode, setEditorMode] = useState<'blocks' | 'markdown'>('blocks');
   const [searchOpen, setSearchOpen] = useState(false);
   const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [enterpriseInitialTab, setEnterpriseInitialTab] = useState<EnterpriseTab>('storage');
   const [settingsModal, setSettingsModal] = useState<{
     open: boolean;
-    tab: 'mcp' | 'routes' | 'ai' | 'vault';
+    tab: SettingsModalTab;
   }>({ open: false, tab: 'mcp' });
 
   const [aiPanel, setAiPanel] = useState<{
@@ -231,6 +249,33 @@ export default function App() {
     }
   };
 
+  const handleGuideNavigate = (dest: GuideTargetDestination) => {
+    if (dest === 'page') setActiveView('page');
+    else if (dest === 'agent-board') setActiveView('agent-board');
+    else if (dest === 'github-hub') setActiveView('github-hub');
+    else if (dest === 'discord-bots') setActiveView('discord-bots');
+    else if (dest === 'api-registry') setActiveView('api-registry');
+    else if (dest === 'external-databases') setActiveView('external-databases');
+    else if (dest === 'settings-mcp') setSettingsModal({ open: true, tab: 'mcp' });
+    else if (dest === 'settings-vault') setSettingsModal({ open: true, tab: 'vault' });
+    else if (dest === 'enterprise-storage') {
+      setEnterpriseInitialTab('storage');
+      setActiveView('enterprise-hub');
+    } else if (dest === 'enterprise-clerk') {
+      setEnterpriseInitialTab('clerk');
+      setActiveView('enterprise-hub');
+    } else if (dest === 'enterprise-builder') {
+      setEnterpriseInitialTab('builder');
+      setActiveView('enterprise-hub');
+    } else if (dest === 'enterprise-logs') {
+      setEnterpriseInitialTab('logs');
+      setActiveView('enterprise-hub');
+    } else if (dest === 'enterprise-queue') {
+      setEnterpriseInitialTab('queue');
+      setActiveView('enterprise-hub');
+    }
+  };
+
   return (
     <div className="flex h-screen w-full overflow-hidden bg-white text-[#37352F] dark:bg-[#191919] dark:text-[#E6E5E1]">
       <Sidebar
@@ -253,6 +298,10 @@ export default function App() {
         onSelectAgentBoard={() => setActiveView('agent-board')}
         onSelectGitHubHub={() => setActiveView('github-hub')}
         onSelectEnterpriseHub={() => setActiveView('enterprise-hub')}
+        onSelectExternalDatabases={() => setActiveView('external-databases')}
+        onSelectGuide={() => setActiveView('guide')}
+        onSelectDiscordBots={() => setActiveView('discord-bots')}
+        onSelectApiRegistry={() => setActiveView('api-registry')}
         onCreatePage={(parentId, pageType) => {
           engine.createPage({ parentId: parentId ?? null, pageType: pageType ?? 'page' });
           setActiveView('page');
@@ -269,6 +318,7 @@ export default function App() {
         }}
         onOpenSearch={() => setSearchOpen(true)}
         onOpenTemplates={() => setTemplatesOpen(true)}
+        onOpenOnboarding={() => setOnboardingOpen(true)}
         onOpenSettings={(tab = 'mcp') => setSettingsModal({ open: true, tab })}
       />
 
@@ -292,6 +342,7 @@ export default function App() {
           }}
           onSetEditorMode={setEditorMode}
           onOpenAiAssist={handleOpenPageAi}
+          onOpenHistory={() => setHistoryOpen(true)}
           onToggleFavorite={() => {
             if (activePage) {
               engine.updatePageMeta(activePage.id, { isFavorite: !activePage.isFavorite });
@@ -342,6 +393,7 @@ export default function App() {
           ) : activeView === 'enterprise-hub' ? (
             <EnterpriseHubView
               displayName={engine.displayName}
+              initialTab={enterpriseInitialTab}
               onBoardChanged={() => {
                 fetch('/api/agents/channels')
                   .then((r) => (r.ok ? r.json() : null))
@@ -355,6 +407,37 @@ export default function App() {
                     }
                   })
                   .catch(() => null);
+              }}
+            />
+          ) : activeView === 'external-databases' ? (
+            <ExternalDatabasesView
+              onCreateFolioDatabasePage={(payload) => {
+                engine.createPage({
+                  title: payload.title,
+                  icon: payload.icon,
+                  pageType: 'database',
+                  blocks: payload.blocks,
+                  database: payload.database,
+                });
+                setActiveView('page');
+              }}
+            />
+          ) : activeView === 'guide' ? (
+            <GuideHubView
+              onNavigate={handleGuideNavigate}
+              onStartOnboarding={() => setOnboardingOpen(true)}
+            />
+          ) : activeView === 'discord-bots' ? (
+            <DiscordBotsView
+              displayName={engine.displayName}
+              onOpenSecretsVault={() => setActiveView('github-hub')}
+            />
+          ) : activeView === 'api-registry' ? (
+            <ApiRegistryView
+              onOpenOAuthSettings={() => setSettingsModal({ open: true, tab: 'mcp' })}
+              onOpenAuditTrail={() => {
+                setEnterpriseInitialTab('audit');
+                setActiveView('enterprise-hub');
               }}
             />
           ) : activePage ? (
@@ -464,11 +547,33 @@ export default function App() {
         isOfflineSimulated={engine.isOfflineSimulated}
         vaultState={engine.vaultState}
         onClose={() => setSettingsModal((prev) => ({ ...prev, open: false }))}
+        onOpenWorkflowBuilder={() => {
+          setSettingsModal((prev) => ({ ...prev, open: false }));
+          setEnterpriseInitialTab('builder');
+          setActiveView('enterprise-hub');
+        }}
         onForceSync={engine.forceSyncNow}
         onToggleOffline={engine.toggleOfflineSimulation}
         onSetPassphrase={engine.setVaultPassphrase}
         onLockVault={engine.lockVault}
         onImportRecoveryKey={engine.importRecoveryKeyAndSync}
+        onRotateVaultKey={engine.rotateVaultMasterKey}
+      />
+
+      <PageHistoryModal
+        isOpen={historyOpen}
+        page={activePage}
+        authorName={engine.displayName}
+        onClose={() => setHistoryOpen(false)}
+        onRestoreMarkdown={(md) => {
+          if (activePage) engine.replacePageBlocksFromMarkdown(activePage.id, md);
+        }}
+      />
+
+      <OnboardingWalkthroughModal
+        isOpen={onboardingOpen}
+        onClose={() => setOnboardingOpen(false)}
+        onNavigate={handleGuideNavigate}
       />
     </div>
   );

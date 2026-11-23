@@ -69,18 +69,21 @@ model AgentDocumentIndex {
 }
 
 model OAuthClient {
-  id               String       @id @default(cuid())
-  name             String
-  providerType     String
-  clientId         String       @unique
-  clientSecretHash String
-  redirectUris     String       @default("[]")
-  scopes           String       @default("[]")
-  allowedPageIds   String       @default("[\"*\"]")
-  enabled          Boolean      @default(true)
-  createdAt        DateTime     @default(now())
-  lastUsedAt       DateTime?
-  tokens           OAuthToken[]
+  id                            String       @id @default(cuid())
+  name                          String
+  providerType                  String
+  clientId                      String       @unique
+  clientSecretHash              String
+  redirectUris                  String       @default("[]")
+  scopes                        String       @default("[]")
+  allowedPageIds                String       @default("[\"*\"]")
+  maxWritesPerHour              Int          @default(120)
+  allowedChannelsJson           String       @default("[\"*\"]")
+  requireApprovalForDestructive Boolean      @default(true)
+  enabled                       Boolean      @default(true)
+  createdAt                     DateTime     @default(now())
+  lastUsedAt                    DateTime?
+  tokens                        OAuthToken[]
 }
 
 model OAuthAuthCode {
@@ -476,5 +479,269 @@ model WorkspaceSecurityConfig {
   rateLimitPerMinute Int      @default(120)
   updatedAt          DateTime @updatedAt
 }
+
+// ---------------------------------------------------------------------------
+// Discord Bot Runner (GitHub-Actions-Style Self-Hosted Bot Runtime)
+// ---------------------------------------------------------------------------
+
+model DiscordBotConfig {
+  id                String          @id @default(cuid())
+  slug              String          @unique
+  name              String
+  description       String          @default("")
+  mode              String          @default("event_bridge") // event_bridge | slash_command | scheduled_dispatch
+  applicationId     String          @default("")
+  guildId           String          @default("")
+  defaultChannelId  String          @default("")
+  tokenSecretName   String          @default("DISCORD_BOT_TOKEN")
+  publicKeySecret   String          @default("DISCORD_PUBLIC_KEY")
+  commandsJson      String          @default("[]")
+  triggerEventsJson String          @default("[]")
+  scheduleMinutes   Int             @default(0)
+  enabled           Boolean         @default(true)
+  status            String          @default("running") // running | paused | error
+  runCount          Int             @default(0)
+  lastRunAt         DateTime?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+  runs              DiscordBotRun[]
+}
+
+model DiscordBotRun {
+  id          String           @id @default(cuid())
+  botId       String
+  bot         DiscordBotConfig @relation(fields: [botId], references: [id], onDelete: Cascade)
+  triggerType String           // manual_test | slash_command | event_bridge | schedule
+  commandName String           @default("")
+  status      String           @default("dry_run") // success | dry_run | error
+  durationMs  Int              @default(0)
+  summary     String
+  logsJson    String           @default("[]")
+  createdAt   DateTime         @default(now())
+
+  @@index([botId, createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Hold Queue & Background Workflow Scheduler
+// ---------------------------------------------------------------------------
+
+model ScheduledWorkflowJob {
+  id            String    @id @default(cuid())
+  ruleId        String
+  ruleName      String
+  jobType       String    @default("wait_hold") // wait_hold | interval_schedule
+  payloadJson   String    @default("{}")
+  runAt         DateTime
+  status        String    @default("queued") // queued | completed | cancelled | failed
+  resultSummary String    @default("")
+  createdAt     DateTime  @default(now())
+  executedAt    DateTime?
+
+  @@index([status, runAt])
+}
+
+// ---------------------------------------------------------------------------
+// Page Version History & Point-in-Time Restore
+// ---------------------------------------------------------------------------
+
+model PageVersionSnapshot {
+  id          String   @id @default(cuid())
+  pageId      String
+  title       String
+  icon        String   @default("📄")
+  markdown    String
+  authorName  String   @default("Workspace Author")
+  reason      String   @default("Manual checkpoint")
+  contentHash String
+  createdAt   DateTime @default(now())
+
+  @@index([pageId, createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Per-Agent MCP Guardrails & Human-in-the-Loop Approval Queue
+// ---------------------------------------------------------------------------
+
+model PendingAgentApproval {
+  id            String    @id @default(cuid())
+  clientId      String
+  clientName    String
+  providerType  String
+  actionType    String
+  targetSummary String
+  payloadJson   String    @default("{}")
+  status        String    @default("pending") // pending | approved | rejected
+  decidedBy     String?
+  decidedAt     DateTime?
+  createdAt     DateTime  @default(now())
+
+  @@index([status, createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted Backup Rotation & Integrity Verification Log
+// ---------------------------------------------------------------------------
+
+model BackupSnapshotLog {
+  id            String    @id @default(cuid())
+  destination   String    @default("local_download") // local_download | google_drive | remote_server | s3_compatible
+  fileName      String
+  sha256        String
+  byteSize      Int       @default(0)
+  retentionTier String    @default("daily") // daily | weekly | manual
+  verifiedOk    Boolean   @default(true)
+  verifiedAt    DateTime?
+  createdAt     DateTime  @default(now())
+
+  @@index([createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Google Gemini Antigravity OAuth 2.0 PKCE Account Connection
+// ---------------------------------------------------------------------------
+
+model AntigravityConnection {
+  id                    String    @id @default("default")
+  googleSub             String
+  email                 String
+  name                  String    @default("")
+  avatarUrl             String    @default("")
+  scopes                String    @default("")
+  tokenType             String    @default("Bearer")
+  expiresAt             DateTime?
+  encryptedAccessToken  String
+  accessIv              String
+  accessAuthTag         String
+  encryptedRefreshToken String?
+  refreshIv             String?
+  refreshAuthTag        String?
+  connectedAt           DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+}
+
+// ---------------------------------------------------------------------------
+// Hosted External Application Databases (AI Game LLM Memory, Graph & Board)
+// ---------------------------------------------------------------------------
+
+model ExternalAppDatabase {
+  id                        String                @id @default(cuid())
+  slug                      String                @unique
+  name                      String
+  appType                   String                @default("ai_game_memory") // ai_game_memory | agent_state | telemetry | custom
+  description               String                @default("")
+  encryptionMode            String                @default("aes_256_gcm_at_rest")
+  securityMode              String                @default("ed25519_ssh_sig") // ed25519_ssh_sig | ssh_tunnel_only | hmac_sha256_timestamp
+  allowedPublicKeysJson     String                @default("[]")
+  ipAllowlistJson           String                @default("[\"127.0.0.1\", \"::1\"]")
+  requireTimestampWindowSec Int                   @default(300)
+  rateLimitPerMinute        Int                   @default(120)
+  defaultView               String                @default("graph") // graph | board | table
+  boardGroupField           String                @default("status")
+  lastWriteAt               DateTime?
+  createdAt                 DateTime              @default(now())
+  updatedAt                 DateTime              @updatedAt
+  records                   ExternalDbRecord[]
+  edges                     ExternalDbEdge[]
+  accessLogs                ExternalDbAccessLog[]
+}
+
+model ExternalDbRecord {
+  id               String              @id @default(cuid())
+  databaseId       String
+  database         ExternalAppDatabase @relation(fields: [databaseId], references: [id], onDelete: Cascade)
+  saveSlot         String              @default("main")
+  gameTurn         Int                 @default(1)
+  externalKey      String
+  title            String
+  nodeType         String              @default("memory") // character | location | memory | quest | faction | item | fact
+  category         String              @default("episodic") // episodic | semantic | relationship | quest_state | secret
+  status           String              @default("active") // active | pinned | consolidated | forgotten
+  importance       Float               @default(0.7)
+  tagsJson         String              @default("[]")
+  payloadEncrypted String
+  payloadIv        String
+  payloadAuthTag   String
+  payloadPreview   String              @default("")
+  sourceApp        String              @default("game-client")
+  createdAt        DateTime            @default(now())
+  updatedAt        DateTime            @updatedAt
+  outgoingEdges    ExternalDbEdge[]    @relation("EdgeSource")
+  incomingEdges    ExternalDbEdge[]    @relation("EdgeTarget")
+
+  @@unique([databaseId, saveSlot, externalKey])
+  @@index([databaseId, saveSlot, gameTurn])
+  @@index([databaseId, nodeType])
+  @@index([databaseId, status])
+}
+
+model ExternalDbEdge {
+  id             String              @id @default(cuid())
+  databaseId     String
+  database       ExternalAppDatabase @relation(fields: [databaseId], references: [id], onDelete: Cascade)
+  saveSlot       String              @default("main")
+  gameTurn       Int                 @default(1)
+  sourceRecordId String
+  sourceRecord   ExternalDbRecord    @relation("EdgeSource", fields: [sourceRecordId], references: [id], onDelete: Cascade)
+  targetRecordId String
+  targetRecord   ExternalDbRecord    @relation("EdgeTarget", fields: [targetRecordId], references: [id], onDelete: Cascade)
+  relation       String              @default("related_to")
+  weight         Float               @default(0.75)
+  metadataJson   String              @default("{}")
+  createdAt      DateTime            @default(now())
+
+  @@index([databaseId, saveSlot, gameTurn])
+  @@index([sourceRecordId])
+  @@index([targetRecordId])
+}
+
+model ExternalDbAccessLog {
+  id         String              @id @default(cuid())
+  databaseId String
+  database   ExternalAppDatabase @relation(fields: [databaseId], references: [id], onDelete: Cascade)
+  keyLabel   String              @default("anonymous")
+  authMethod String              @default("ed25519_ssh_sig")
+  clientIp   String              @default("127.0.0.1")
+  method     String
+  path       String
+  statusCode Int
+  detail     String              @default("")
+  createdAt  DateTime            @default(now())
+
+  @@index([databaseId, createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Append-Only Agent MCP / API Forensics Audit Trail (Hash-Chained)
+// ---------------------------------------------------------------------------
+
+model AgentAuditTrail {
+  id                  String   @id @default(cuid())
+  seq                 Int
+  environment         String   @default("production") // production | sandbox
+  protocol            String   @default("MCP")        // MCP | REST | EXTERNAL_DB
+  actor               String   @default("anonymous")
+  clientId            String?
+  method              String
+  path                String
+  toolName            String?
+  targetResource      String   @default("")
+  statusCode          Int
+  durationMs          Int      @default(0)
+  requestPayloadJson  String   @default("{}")
+  responsePayloadJson String   @default("{}")
+  prevHash            String
+  entryHash           String
+  flaggedReason       String?
+  createdAt           DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([environment, createdAt])
+  @@index([protocol, createdAt])
+  @@index([seq])
+}
+
+
+
 
 

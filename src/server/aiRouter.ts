@@ -1,6 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 import type { PrismaClient } from '@prisma/client';
 import type { AiProviderId, AiProviderStatus, AiTaskType } from '../types/notion';
+import { getDecryptedAntigravityAccessToken } from './antigravityOAuth';
 
 export function isSafeAiEndpointUrl(rawUrl: string): boolean {
   try {
@@ -36,8 +37,19 @@ export function getAiProviderStatuses(): AiProviderStatus[] {
       process.env.GEMINI_API_KEY.trim().length > 8 &&
       process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
   );
+  const hasAntigravity = Boolean(
+    (process.env.GEMINI_ANTIGRAVITY_API_KEY && process.env.GEMINI_ANTIGRAVITY_API_KEY.trim().length > 8) ||
+      hasGemini
+  );
 
   return [
+    {
+      id: 'antigravity',
+      label: 'Google Gemini Antigravity',
+      configured: hasAntigravity,
+      envVar: 'GEMINI_ANTIGRAVITY_API_KEY',
+      defaultModel: 'gemini-4-hydrogen',
+    },
     {
       id: 'claude',
       label: 'Claude (Anthropic)',
@@ -291,13 +303,63 @@ export async function runAiAssist(
     };
   }
 
-  // 4. SERVER-SIDE GEMINI (AUTO FALLBACK / WORKSPACE AI)
-  const geminiKey = process.env.GEMINI_API_KEY;
+  // 4. GOOGLE GEMINI ANTIGRAVITY & SERVER-SIDE GEMINI (AUTO FALLBACK / WORKSPACE AI)
+  if (targetProvider === 'antigravity') {
+    const oauthConn = await getDecryptedAntigravityAccessToken(prisma);
+    if (oauthConn?.accessToken) {
+      const model = resolvedModelOverride || 'gemini-2.5-flash';
+      try {
+        const resp = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${oauthConn.accessToken}`,
+            },
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: systemInstruction }] },
+              contents: [{ role: 'user', parts: [{ text: userMessage }] }],
+            }),
+          }
+        );
+        if (resp.ok) {
+          const data = (await resp.json()) as {
+            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+          };
+          const textOut =
+            data.candidates?.[0]?.content?.parts
+              ?.map((p) => p.text || '')
+              .join('')
+              .trim() || '';
+          return {
+            ok: true,
+            data: {
+              output: textOut,
+              providerUsed: 'antigravity',
+              modelUsed: `${model} (OAuth: ${oauthConn.email})`,
+              latencyMs: Date.now() - startMs,
+            },
+          };
+        }
+      } catch {
+        // Fall through cleanly to configured GEMINI_ANTIGRAVITY_API_KEY / GEMINI_API_KEY
+      }
+    }
+  }
+
+  const geminiKey =
+    targetProvider === 'antigravity'
+      ? process.env.GEMINI_ANTIGRAVITY_API_KEY?.trim() || process.env.GEMINI_API_KEY
+      : process.env.GEMINI_API_KEY;
   if (!geminiKey || geminiKey === 'MY_GEMINI_API_KEY') {
     return {
       ok: false,
       status: 503,
-      error: 'GEMINI_API_KEY is not set in the server environment. Configure a key in Settings > Secrets.',
+      error:
+        targetProvider === 'antigravity'
+          ? 'Connect your Google Gemini Antigravity account in Settings → MCP & API OAuth, or set GEMINI_ANTIGRAVITY_API_KEY in server secrets.'
+          : 'GEMINI_API_KEY is not set in the server environment. Configure a key in Settings > Secrets.',
     };
   }
 
@@ -322,7 +384,12 @@ export async function runAiAssist(
     const textOut = (response.text ?? '').trim();
     return {
       ok: true,
-      data: { output: textOut, providerUsed: 'gemini', modelUsed: model, latencyMs: Date.now() - startMs },
+      data: {
+        output: textOut,
+        providerUsed: targetProvider === 'antigravity' ? 'antigravity' : 'gemini',
+        modelUsed: model,
+        latencyMs: Date.now() - startMs,
+      },
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Upstream AI request failed';

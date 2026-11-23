@@ -136,7 +136,7 @@ export interface VaultMetadata {
 
 export type SyncStatus = 'synced' | 'syncing' | 'offline' | 'pending' | 'error';
 
-export type OAuthProviderType = 'codex' | 'chatgpt' | 'claude' | 'custom';
+export type OAuthProviderType = 'gemini_antigravity' | 'codex' | 'chatgpt' | 'claude' | 'custom';
 
 export interface OAuthClientRecord {
   id: string;
@@ -146,6 +146,9 @@ export interface OAuthClientRecord {
   redirectUris: string[];
   scopes: string[];
   allowedPageIds: string[];
+  maxWritesPerHour: number;
+  allowedChannels: string[];
+  requireApprovalForDestructive: boolean;
   enabled: boolean;
   createdAt: string;
   lastUsedAt: string | null;
@@ -195,7 +198,7 @@ export interface CollaboratorPresence {
 // Privacy-First AI & Custom Routing
 // ---------------------------------------------------------------------------
 export type AiTaskType = 'generate' | 'summarize' | 'rephrase' | 'grammar' | 'handoff_triage';
-export type AiProviderId = 'auto' | 'codex' | 'chatgpt' | 'claude' | 'custom' | 'gemini';
+export type AiProviderId = 'auto' | 'antigravity' | 'codex' | 'chatgpt' | 'claude' | 'custom' | 'gemini';
 
 export interface AiProviderStatus {
   id: Exclude<AiProviderId, 'auto'>;
@@ -657,6 +660,9 @@ export interface ClerkArchiveEntryRecord {
 }
 
 export type TriggerEventType =
+  | 'status.changed'
+  | 'block.tagged'
+  | 'schedule.interval'
   | 'thread.created'
   | 'thread.updated'
   | 'thread.blocked'
@@ -676,12 +682,28 @@ export interface TriggerCondition {
 
 export interface TriggerActionSpec {
   type:
+    | 'wait_duration'
+    | 'move_to_board'
+    | 'archive_row'
+    | 'cleanup_inactive_rows'
+    | 'update_page'
     | 'update_thread_fields'
     | 'post_system_comment'
     | 'add_clerk_flag'
     | 'run_board_clerk'
     | 'dispatch_workflow'
     | 'notify_webhook';
+  params: Record<string, string | number | boolean>;
+}
+
+export type WorkflowNodeCategory = 'trigger' | 'condition' | 'wait' | 'action';
+
+export interface WorkflowChainNode {
+  id: string;
+  category: WorkflowNodeCategory;
+  kind: string;
+  label: string;
+  summary: string;
   params: Record<string, string | number | boolean>;
 }
 
@@ -708,6 +730,8 @@ export interface AutomationTriggerExecutionRecord {
   matched: boolean;
   status: 'success' | 'skipped' | 'error';
   summary: string;
+  logs?: string[];
+  payloadSnapshot?: Record<string, unknown>;
   durationMs: number;
   createdAt: string;
 }
@@ -724,6 +748,368 @@ export interface EnterpriseSecurityStatus {
   encryptedSecretsCount: number;
   recentBlockedRequests: number;
 }
+
+// ---------------------------------------------------------------------------
+// Discord Bot Runner, Scheduler, Page History, Approvals, Backups & API Registry
+// ---------------------------------------------------------------------------
+
+export type DiscordBotMode = 'event_bridge' | 'slash_command' | 'scheduled_dispatch';
+
+export interface DiscordBotCommandSpec {
+  name: string;
+  description: string;
+  responseTemplate: string;
+  triggerWorkflowSlug?: string;
+}
+
+export interface DiscordBotRunRecord {
+  id: string;
+  botId: string;
+  triggerType: string;
+  commandName: string;
+  status: 'success' | 'dry_run' | 'error';
+  durationMs: number;
+  summary: string;
+  logs: string[];
+  createdAt: string;
+}
+
+export interface DiscordBotConfigRecord {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  mode: DiscordBotMode;
+  applicationId: string;
+  guildId: string;
+  defaultChannelId: string;
+  tokenSecretName: string;
+  publicKeySecret: string;
+  hasTokenSecret?: boolean;
+  commands: DiscordBotCommandSpec[];
+  triggerEvents: string[];
+  scheduleMinutes: number;
+  enabled: boolean;
+  status: 'running' | 'paused' | 'error';
+  runCount: number;
+  lastRunAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  recentRuns?: DiscordBotRunRecord[];
+}
+
+export interface ScheduledWorkflowJobRecord {
+  id: string;
+  ruleId: string;
+  ruleName: string;
+  jobType: 'wait_hold' | 'interval_schedule';
+  payload: Record<string, unknown>;
+  runAt: string;
+  status: 'queued' | 'completed' | 'cancelled' | 'failed';
+  resultSummary: string;
+  createdAt: string;
+  executedAt: string | null;
+}
+
+export interface PageVersionSnapshotRecord {
+  id: string;
+  pageId: string;
+  title: string;
+  icon: string;
+  markdown: string;
+  authorName: string;
+  reason: string;
+  contentHash: string;
+  createdAt: string;
+}
+
+export interface PendingAgentApprovalRecord {
+  id: string;
+  clientId: string;
+  clientName: string;
+  providerType: string;
+  actionType: string;
+  targetSummary: string;
+  payload: Record<string, unknown>;
+  status: 'pending' | 'approved' | 'rejected';
+  decidedBy: string | null;
+  decidedAt: string | null;
+  createdAt: string;
+}
+
+export interface BackupSnapshotLogRecord {
+  id: string;
+  destination: string;
+  fileName: string;
+  sha256: string;
+  byteSize: number;
+  retentionTier: 'daily' | 'weekly' | 'manual';
+  verifiedOk: boolean;
+  verifiedAt: string | null;
+  createdAt: string;
+}
+
+export type ApiRegistryCategory =
+  | 'mcp_tools'
+  | 'agent_board'
+  | 'workflows'
+  | 'discord_bots'
+  | 'webhooks'
+  | 'oauth_vault';
+
+export interface ApiRegistryEntry {
+  id: string;
+  category: ApiRegistryCategory;
+  protocol: 'REST' | 'MCP' | 'WEBHOOK' | 'OAUTH';
+  method: string;
+  path: string;
+  title: string;
+  summary: string;
+  authScope: string;
+  safeToTry?: boolean;
+  sampleRequest?: Record<string, unknown>;
+  sampleCurl: string;
+  sampleMcpJsonRpc?: Record<string, unknown>;
+}
+
+export interface UnifiedApiRegistryManifest {
+  name: string;
+  version: string;
+  generatedAt: string;
+  origin: string;
+  mcpEndpoint: string;
+  oauthDiscoveryUrl: string;
+  llmsTxtUrl: string;
+  supportedProviders: string[];
+  templateVariables: Array<{ token: string; description: string }>;
+  eventTypes: string[];
+  endpoints: ApiRegistryEntry[];
+}
+
+// ---------------------------------------------------------------------------
+// Google Gemini Antigravity Direct OAuth Status
+// ---------------------------------------------------------------------------
+
+export interface AntigravityOAuthStatus {
+  configured: boolean;
+  connected: boolean;
+  callbackUrl: string;
+  email: string | null;
+  name: string | null;
+  avatarUrl: string | null;
+  scopes: string[];
+  expiresAt: string | null;
+  connectedAt: string | null;
+  hasRefreshToken: boolean;
+  routingActive: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Hosted External Application Databases (AI Game LLM Memory, Graph & Board)
+// ---------------------------------------------------------------------------
+
+export type ExternalDbAppType = 'ai_game_memory' | 'agent_state' | 'telemetry' | 'custom';
+export type ExternalDbSecurityMode = 'ed25519_ssh_sig' | 'ssh_tunnel_only' | 'hmac_sha256_timestamp';
+export type ExternalDbNodeType = 'character' | 'location' | 'memory' | 'quest' | 'faction' | 'item' | 'fact';
+export type ExternalDbCategory = 'episodic' | 'semantic' | 'relationship' | 'quest_state' | 'secret';
+export type ExternalDbRecordStatus = 'active' | 'pinned' | 'consolidated' | 'forgotten';
+
+export interface ExternalDbPublicKey {
+  id: string;
+  label: string;
+  algorithm: 'ed25519';
+  publicKeyPem: string;
+  sshPublicKey: string;
+  fingerprint: string;
+  scopes: Array<'read' | 'write' | 'admin'>;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+export interface ExternalAppDatabaseRecord {
+  id: string;
+  slug: string;
+  name: string;
+  appType: ExternalDbAppType;
+  description: string;
+  encryptionMode: string;
+  securityMode: ExternalDbSecurityMode;
+  allowedPublicKeys: ExternalDbPublicKey[];
+  ipAllowlist: string[];
+  requireTimestampWindowSec: number;
+  rateLimitPerMinute: number;
+  defaultView: 'graph' | 'board' | 'table';
+  boardGroupField: 'status' | 'category' | 'nodeType';
+  recordCount: number;
+  edgeCount: number;
+  lastWriteAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ExternalDbRecordItem {
+  id: string;
+  databaseId: string;
+  saveSlot: string;
+  gameTurn: number;
+  externalKey: string;
+  title: string;
+  nodeType: ExternalDbNodeType;
+  category: ExternalDbCategory;
+  status: ExternalDbRecordStatus;
+  importance: number;
+  tags: string[];
+  payload: Record<string, unknown>;
+  payloadPreview: string;
+  sourceApp: string;
+  promptInjectionFlags?: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ExternalDbEdgeItem {
+  id: string;
+  databaseId: string;
+  saveSlot: string;
+  gameTurn: number;
+  sourceRecordId: string;
+  targetRecordId: string;
+  relation: string;
+  weight: number;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface ExternalDbAccessLogItem {
+  id: string;
+  databaseId: string;
+  keyLabel: string;
+  authMethod: string;
+  clientIp: string;
+  method: string;
+  path: string;
+  statusCode: number;
+  detail: string;
+  createdAt: string;
+}
+
+export interface ExternalDbBranchSummary {
+  saveSlot: string;
+  recordCount: number;
+  edgeCount: number;
+  maxTurn: number;
+  latestUpdatedAt: string | null;
+}
+
+export interface ExternalDbRecallHit {
+  record: ExternalDbRecordItem;
+  totalScore: number;
+  semanticScore: number;
+  importanceScore: number;
+  graphBoost: number;
+  matchedTerms: string[];
+  connectedVia: string[];
+}
+
+export interface ExternalDbRecallResult {
+  query: string;
+  saveSlot: string;
+  maxTurn: number | null;
+  totalCandidates: number;
+  hits: ExternalDbRecallHit[];
+  safePromptBlock: string;
+  flaggedInjectionCount: number;
+}
+
+export interface ExternalDbConsolidationResult {
+  consolidated: boolean;
+  saveSlot: string;
+  mergedCount: number;
+  summaryRecord: ExternalDbRecordItem | null;
+  supersededKeys: string[];
+  message: string;
+}
+
+// ---------------------------------------------------------------------------
+// API / MCP Sandbox & Append-Only Agent Audit Trail
+// ---------------------------------------------------------------------------
+
+export type AgentAuditEnvironment = 'production' | 'sandbox';
+export type AgentAuditProtocol = 'MCP' | 'REST' | 'EXTERNAL_DB';
+
+export interface AgentAuditTrailRecord {
+  id: string;
+  seq: number;
+  environment: AgentAuditEnvironment;
+  protocol: AgentAuditProtocol;
+  actor: string;
+  clientId: string | null;
+  method: string;
+  path: string;
+  toolName: string | null;
+  targetResource: string;
+  statusCode: number;
+  durationMs: number;
+  requestPayload: unknown;
+  responsePayload: unknown;
+  prevHash: string;
+  entryHash: string;
+  flaggedReason: string | null;
+  createdAt: string;
+}
+
+export interface AuditChainVerificationResult {
+  valid: boolean;
+  checkedCount: number;
+  brokenAtSeq: number | null;
+  brokenEntryId: string | null;
+  latestHash: string | null;
+  verifiedAt: string;
+}
+
+export interface SandboxStateSummary {
+  active: boolean;
+  sessionId: string;
+  seededAt: string;
+  productionRowsTouched: 0;
+  counts: {
+    pages: number;
+    threads: number;
+    workflows: number;
+    memories: number;
+  };
+  mutations: {
+    created: number;
+    updated: number;
+    deleted: number;
+    totalCalls: number;
+  };
+  recentMutations: Array<{
+    id: string;
+    operation: string;
+    resource: string;
+    timestamp: string;
+  }>;
+}
+
+export interface SandboxExecutionResult {
+  sandbox: true;
+  productionRowsTouched: 0;
+  statusCode: number;
+  durationMs: number;
+  method: string;
+  path: string;
+  toolName: string | null;
+  targetResource: string;
+  requestPayload: unknown;
+  responsePayload: unknown;
+  mutationSummary: string;
+  sandboxState: SandboxStateSummary;
+  auditEntryId: string | null;
+}
+
+
+
 
 
 

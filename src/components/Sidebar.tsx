@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  BookOpen,
   Bot,
   ChevronDown,
   ChevronRight,
@@ -10,7 +11,9 @@ import {
   GitBranch,
   LayoutTemplate,
   MoreHorizontal,
+  Network,
   PanelLeftClose,
+  PlayCircle,
   Plus,
   RotateCcw,
   Search,
@@ -18,6 +21,7 @@ import {
   Shield,
   Sliders,
   Star,
+  Terminal,
   Trash2,
 } from 'lucide-react';
 import type { NotionPage, SyncStatus } from '../types/notion';
@@ -27,7 +31,15 @@ interface SidebarProps {
   workspaceName: string;
   pages: Record<string, NotionPage>;
   activePageId: string;
-  activeView: 'page' | 'agent-board' | 'github-hub' | 'enterprise-hub';
+  activeView:
+    | 'page'
+    | 'agent-board'
+    | 'github-hub'
+    | 'enterprise-hub'
+    | 'external-databases'
+    | 'guide'
+    | 'discord-bots'
+    | 'api-registry';
   openAgentBlockers: number;
   isOpen: boolean;
   syncStatus: SyncStatus;
@@ -38,6 +50,10 @@ interface SidebarProps {
   onSelectAgentBoard: () => void;
   onSelectGitHubHub: () => void;
   onSelectEnterpriseHub: () => void;
+  onSelectExternalDatabases: () => void;
+  onSelectGuide: () => void;
+  onSelectDiscordBots: () => void;
+  onSelectApiRegistry: () => void;
   onCreatePage: (parentId?: string | null, pageType?: 'page' | 'database') => void;
   onDuplicatePage: (id: string) => void;
   onToggleFavorite: (id: string, isFavorite: boolean) => void;
@@ -45,7 +61,8 @@ interface SidebarProps {
   onRestorePage: (id: string) => void;
   onOpenSearch: () => void;
   onOpenTemplates: () => void;
-  onOpenSettings: (tab?: 'mcp' | 'routes' | 'ai' | 'vault') => void;
+  onOpenOnboarding: () => void;
+  onOpenSettings: (tab?: 'mcp' | 'routes' | 'ai' | 'automations' | 'vault') => void;
 }
 
 export function Sidebar({
@@ -63,6 +80,10 @@ export function Sidebar({
   onSelectAgentBoard,
   onSelectGitHubHub,
   onSelectEnterpriseHub,
+  onSelectExternalDatabases,
+  onSelectGuide,
+  onSelectDiscordBots,
+  onSelectApiRegistry,
   onCreatePage,
   onDuplicatePage,
   onToggleFavorite,
@@ -70,6 +91,7 @@ export function Sidebar({
   onRestorePage,
   onOpenSearch,
   onOpenTemplates,
+  onOpenOnboarding,
   onOpenSettings,
 }: SidebarProps) {
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({
@@ -364,6 +386,74 @@ export function Sidebar({
 
           <button
             type="button"
+            data-testid="sidebar-ext-db-btn"
+            onClick={() => {
+              onSelectExternalDatabases();
+              onCloseMobile();
+            }}
+            className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13.5px] transition-colors ${
+              activeView === 'external-databases'
+                ? 'bg-black/[0.08] font-medium text-[#37352F] dark:bg-white/[0.1] dark:text-white'
+                : 'text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white'
+            }`}
+          >
+            <Network className="h-4 w-4 text-[#0F7B6C] dark:text-[#4DAB9A]" />
+            External Databases
+          </button>
+
+          <button
+            type="button"
+            data-testid="sidebar-discord-bots-btn"
+            onClick={() => {
+              onSelectDiscordBots();
+              onCloseMobile();
+            }}
+            className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13.5px] transition-colors ${
+              activeView === 'discord-bots'
+                ? 'bg-black/[0.08] font-medium text-[#37352F] dark:bg-white/[0.1] dark:text-white'
+                : 'text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white'
+            }`}
+          >
+            <Bot className="h-4 w-4 text-[#5865F2]" />
+            Discord Bots
+          </button>
+
+          <button
+            type="button"
+            data-testid="sidebar-api-registry-btn"
+            onClick={() => {
+              onSelectApiRegistry();
+              onCloseMobile();
+            }}
+            className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13.5px] transition-colors ${
+              activeView === 'api-registry'
+                ? 'bg-black/[0.08] font-medium text-[#37352F] dark:bg-white/[0.1] dark:text-white'
+                : 'text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white'
+            }`}
+          >
+            <Terminal className="h-4 w-4 text-[#D9730D]" />
+            API &amp; MCP Registry
+          </button>
+
+          <button
+            type="button"
+            data-testid="sidebar-guide-btn"
+            onClick={() => {
+              onSelectGuide();
+              onCloseMobile();
+            }}
+            className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13.5px] transition-colors ${
+              activeView === 'guide'
+                ? 'bg-black/[0.08] font-medium text-[#37352F] dark:bg-white/[0.1] dark:text-white'
+                : 'text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white'
+            }`}
+          >
+            <BookOpen className="h-4 w-4 text-[#2383E2]" />
+            Guide &amp; Handbook
+          </button>
+
+          <button
+            type="button"
             onClick={onOpenTemplates}
             className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13.5px] text-[#5A5852] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white"
           >
@@ -495,8 +585,20 @@ export function Sidebar({
           )}
         </div>
 
-        {/* Quiet Encryption & Sync Trigger */}
-        <div className="border-t border-black/[0.07] p-2 dark:border-white/[0.07]">
+        {/* Quiet Walkthrough & Encryption Status Footer */}
+        <div className="space-y-0.5 border-t border-black/[0.07] p-2 dark:border-white/[0.07]">
+          <button
+            type="button"
+            data-testid="sidebar-onboarding-btn"
+            onClick={() => {
+              onOpenOnboarding();
+              onCloseMobile();
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-[#5A5852] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-[#E6E5E1]"
+          >
+            <PlayCircle className="h-3.5 w-3.5 shrink-0 text-[#2383E2]" />
+            <span className="truncate">Interactive Walkthrough</span>
+          </button>
           <button
             type="button"
             onClick={() => onOpenSettings('vault')}

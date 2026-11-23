@@ -1,17 +1,40 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { PrismaClient } from '@prisma/client';
 import type { SecretScope, WorkspaceSecretRecord } from '../types/notion';
 import { isValidSecretName, maskSecretHint } from '../lib/folioActions';
 
-// Ephemeral fallback if FOLIO_SECRETS_KEY / FOLIO_ADMIN_SECRET are unset in env (never hardcoded)
-const EPHEMERAL_FALLBACK_KEY = crypto.randomBytes(32);
+let cachedFallbackKey: Buffer | null = null;
+
+function loadOrCreateLocalFallbackKey(): Buffer {
+  if (cachedFallbackKey) return cachedFallbackKey;
+  const keyFile = path.resolve(process.cwd(), 'prisma', '.folio-vault.key');
+  try {
+    if (fs.existsSync(keyFile)) {
+      const hex = fs.readFileSync(keyFile, 'utf8').trim();
+      if (/^[0-9a-f]{64}$/i.test(hex)) {
+        cachedFallbackKey = Buffer.from(hex, 'hex');
+        return cachedFallbackKey;
+      }
+    }
+    const generated = crypto.randomBytes(32);
+    fs.mkdirSync(path.dirname(keyFile), { recursive: true });
+    fs.writeFileSync(keyFile, generated.toString('hex'), { mode: 0o600 });
+    cachedFallbackKey = generated;
+    return generated;
+  } catch {
+    cachedFallbackKey = crypto.randomBytes(32);
+    return cachedFallbackKey;
+  }
+}
 
 function getMasterKey(): Buffer {
   const envSecret = process.env.FOLIO_SECRETS_KEY || process.env.FOLIO_ADMIN_SECRET;
   if (envSecret && envSecret.trim().length > 0) {
     return crypto.scryptSync(envSecret.trim(), 'folio-secrets-vault-v1', 32);
   }
-  return EPHEMERAL_FALLBACK_KEY;
+  return loadOrCreateLocalFallbackKey();
 }
 
 export interface EncryptedBlob {
