@@ -1,0 +1,201 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model WorkspaceVault {
+  id             String   @id @default("default")
+  name           String   @default("Folio Workspace")
+  salt           String
+  keyFingerprint String
+  keyVersion     Int      @default(1)
+  verifierIv     String?
+  verifierCipher String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+model EncryptedRecord {
+  id          String   @id
+  workspaceId String   @default("default")
+  entityType  String
+  entityId    String
+  hlc         String
+  deviceId    String
+  keyVersion  Int      @default(1)
+  iv          String
+  ciphertext  String
+  deleted     Boolean  @default(false)
+  updatedAt   DateTime @updatedAt
+
+  @@unique([workspaceId, entityType, entityId])
+  @@index([workspaceId, hlc])
+}
+
+model CrdtOperation {
+  seq         Int      @id @default(autoincrement())
+  opId        String   @unique
+  workspaceId String   @default("default")
+  entityType  String
+  entityId    String
+  hlc         String
+  deviceId    String
+  keyVersion  Int      @default(1)
+  iv          String
+  ciphertext  String
+  createdAt   DateTime @default(now())
+
+  @@index([workspaceId, seq])
+  @@index([workspaceId, hlc])
+}
+
+model AgentDocumentIndex {
+  id          String   @id
+  workspaceId String   @default("default")
+  title       String
+  icon        String   @default("📄")
+  pageType    String   @default("page")
+  parentId    String?
+  markdown    String
+  dbJson      String?
+  tags        String   @default("[]")
+  updatedAt   DateTime @updatedAt
+
+  @@index([workspaceId, updatedAt])
+}
+
+model OAuthClient {
+  id               String       @id @default(cuid())
+  name             String
+  providerType     String
+  clientId         String       @unique
+  clientSecretHash String
+  redirectUris     String       @default("[]")
+  scopes           String       @default("[]")
+  allowedPageIds   String       @default("[\"*\"]")
+  enabled          Boolean      @default(true)
+  createdAt        DateTime     @default(now())
+  lastUsedAt       DateTime?
+  tokens           OAuthToken[]
+}
+
+model OAuthAuthCode {
+  code                String   @id
+  clientId            String
+  codeChallenge       String?
+  codeChallengeMethod String?
+  redirectUri         String
+  scopes              String
+  expiresAt           DateTime
+  consumed            Boolean  @default(false)
+  createdAt           DateTime @default(now())
+}
+
+model OAuthToken {
+  id          String      @id @default(cuid())
+  clientId    String
+  client      OAuthClient @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
+  tokenHash   String      @unique
+  tokenPrefix String
+  scopes      String
+  expiresAt   DateTime
+  revoked     Boolean     @default(false)
+  createdAt   DateTime    @default(now())
+  lastUsedAt  DateTime?
+
+  @@index([clientId])
+}
+
+model CustomRoute {
+  id           String    @id @default(cuid())
+  name         String
+  slug         String    @unique
+  method       String    @default("GET")
+  actionType   String
+  targetPageId String?
+  webhookUrl   String?
+  requireAuth  Boolean   @default(true)
+  enabled      Boolean   @default(true)
+  hitCount     Int       @default(0)
+  lastHitAt    DateTime?
+  createdAt    DateTime  @default(now())
+}
+
+model ApiAuditLog {
+  id         String   @id @default(cuid())
+  provider   String
+  method     String
+  path       String
+  statusCode Int
+  latencyMs  Int
+  summary    String
+  createdAt  DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// SWE Multi-Agent Communication & Handoff Board
+// ---------------------------------------------------------------------------
+
+model AgentChannel {
+  id          String        @id @default(cuid())
+  slug        String        @unique
+  name        String
+  description String        @default("")
+  createdAt   DateTime      @default(now())
+  threads     AgentThread[]
+}
+
+model AgentThread {
+  id                 String         @id @default(cuid())
+  channelId          String
+  channel            AgentChannel   @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  title              String
+  kind               String         @default("handoff") // handoff | blocker | friction | issue | note
+  priority           String         @default("medium")  // critical | high | medium | low
+  status             String         @default("open")    // open | claimed | blocked | resolved
+  fromAgent          String
+  toAgent            String         @default("any")
+  claimedBy          String?
+  linkedPageId       String?
+  gitBranch          String?
+  filePathsJson      String         @default("[]")
+  reproSteps         String?
+  acceptanceCriteria String?
+  summary            String?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+  messages           AgentMessage[]
+
+  @@index([channelId, status])
+  @@index([updatedAt])
+}
+
+model AgentMessage {
+  id             String      @id @default(cuid())
+  threadId       String
+  thread         AgentThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  senderAgent    String
+  senderProvider String      @default("custom") // codex | chatgpt | claude | custom | human
+  messageType    String      @default("comment") // handoff | blocker | friction | patch_diff | resolution | comment
+  bodyMarkdown   String
+  artifactsJson  String      @default("[]")
+  createdAt      DateTime    @default(now())
+
+  @@index([threadId, createdAt])
+}
+
+model AiRouteRule {
+  id                 String   @id @default(cuid())
+  taskType           String   @unique // generate | summarize | rephrase | grammar | handoff_triage
+  provider           String   @default("auto") // auto | codex | chatgpt | claude | custom | gemini
+  model              String   @default("")
+  customBaseUrl      String?
+  anonymizeByDefault Boolean  @default(true)
+  updatedAt          DateTime @updatedAt
+}

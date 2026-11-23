@@ -1,0 +1,461 @@
+import React, { useRef, useState } from 'react';
+import {
+  Bot,
+  Copy,
+  Download,
+  FileCode2,
+  Moon,
+  MoreHorizontal,
+  PanelLeft,
+  Shield,
+  Sparkles,
+  Star,
+  Sun,
+  Trash2,
+  Upload,
+  Users,
+} from 'lucide-react';
+import type { CollaboratorPresence, NotionPage, PageStyle } from '../types/notion';
+import { pageToMarkdown } from '../lib/markdown';
+
+interface TopBarProps {
+  page: NotionPage | null;
+  pages: Record<string, NotionPage>;
+  activeView: 'page' | 'agent-board';
+  sidebarOpen: boolean;
+  editorMode: 'blocks' | 'markdown';
+  darkMode: boolean;
+  wsConnected: boolean;
+  collaborators: CollaboratorPresence[];
+  selfClientId: string | null;
+  displayName: string;
+  onChangeDisplayName: (name: string) => void;
+  onToggleSidebar: () => void;
+  onSelectPage: (id: string) => void;
+  onSetEditorMode: (mode: 'blocks' | 'markdown') => void;
+  onOpenAiAssist: () => void;
+  onToggleFavorite: () => void;
+  onUpdateStyle: (style: PageStyle) => void;
+  onToggleMcpExposed: () => void;
+  onToggleDarkMode: () => void;
+  onDuplicatePage: () => void;
+  onTrashPage: () => void;
+  onImportMarkdown: (md: string) => void;
+}
+
+export function TopBar({
+  page,
+  pages,
+  activeView,
+  sidebarOpen,
+  editorMode,
+  darkMode,
+  wsConnected,
+  collaborators,
+  selfClientId,
+  displayName,
+  onChangeDisplayName,
+  onToggleSidebar,
+  onSelectPage,
+  onSetEditorMode,
+  onOpenAiAssist,
+  onToggleFavorite,
+  onUpdateStyle,
+  onToggleMcpExposed,
+  onToggleDarkMode,
+  onDuplicatePage,
+  onTrashPage,
+  onImportMarkdown,
+}: TopBarProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [collabOpen, setCollabOpen] = useState(false);
+  const [nameDraft, setNameDraft] = useState(displayName);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const breadcrumbs: NotionPage[] = [];
+  if (page && activeView === 'page') {
+    let cursor: NotionPage | undefined = page;
+    const seen = new Set<string>();
+    while (cursor && !seen.has(cursor.id)) {
+      breadcrumbs.unshift(cursor);
+      seen.add(cursor.id);
+      cursor = cursor.parentId ? pages[cursor.parentId] : undefined;
+    }
+  }
+
+  const handleExportMd = () => {
+    if (!page) return;
+    const md = `# ${page.title}\n\n${pageToMarkdown(page)}\n`;
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${page.title.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'page'}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setMenuOpen(false);
+  };
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    onImportMarkdown(text);
+    e.target.value = '';
+    setMenuOpen(false);
+  };
+
+  return (
+    <header className="sticky top-0 z-20 flex h-11 shrink-0 items-center justify-between gap-4 border-b border-black/[0.06] bg-white/95 px-3 backdrop-blur-sm dark:border-white/[0.07] dark:bg-[#191919]/95">
+      {/* Left: Sidebar toggle + Breadcrumb Trail */}
+      <div className="flex min-w-0 items-center gap-1.5">
+        {!sidebarOpen && (
+          <button
+            type="button"
+            onClick={onToggleSidebar}
+            aria-label="Open sidebar"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+          >
+            <PanelLeft className="h-4 w-4" />
+          </button>
+        )}
+
+        {activeView === 'agent-board' ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <Bot className="h-4 w-4 text-[#2383E2]" />
+            <span>Agent Handoff Board</span>
+          </div>
+        ) : (
+          <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1 text-[13.5px]">
+            {breadcrumbs.map((crumb, idx) => {
+              const isLast = idx === breadcrumbs.length - 1;
+              return (
+                <React.Fragment key={crumb.id}>
+                  {idx > 0 && <span className="text-[#B4B3AE] dark:text-[#555552]">/</span>}
+                  <button
+                    type="button"
+                    onClick={() => onSelectPage(crumb.id)}
+                    className={`flex max-w-[180px] items-center gap-1.5 truncate rounded px-1.5 py-0.5 transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.07] ${
+                      isLast
+                        ? 'font-medium text-[#37352F] dark:text-[#E6E5E1]'
+                        : 'text-[#787774] dark:text-[#9B9A97]'
+                    }`}
+                  >
+                    <span className="shrink-0 text-sm leading-none">{crumb.icon}</span>
+                    <span className="truncate">{crumb.title || 'Untitled'}</span>
+                  </button>
+                </React.Fragment>
+              );
+            })}
+          </nav>
+        )}
+      </div>
+
+      {/* Right: Collaborators Presence, Ask AI, Editor/Markdown Switch, Favorite, Theme, Page Menu */}
+      <div className="relative flex shrink-0 items-center gap-1.5">
+        {/* Live WebSocket Collaborators Presence Cluster */}
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() => {
+              setNameDraft(displayName);
+              setCollabOpen((v) => !v);
+            }}
+            aria-label="Live collaborators and WebSocket presence"
+            className="flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-[#5A5852] transition-colors hover:bg-black/[0.05] dark:text-[#B4B3AE] dark:hover:bg-white/[0.07]"
+          >
+            <div className="flex -space-x-1.5">
+              {collaborators.slice(0, 3).map((c) => (
+                <span
+                  key={c.clientId}
+                  title={c.displayName}
+                  className="flex h-5 w-5 items-center justify-center rounded-full border border-white text-[10px] font-semibold text-white dark:border-[#191919]"
+                  style={{ backgroundColor: c.color }}
+                >
+                  {c.displayName.slice(0, 1).toUpperCase()}
+                </span>
+              ))}
+              {collaborators.length === 0 && <Users className="h-3.5 w-3.5 opacity-70" />}
+            </div>
+            <span className="hidden font-mono text-[11px] tabular-nums sm:inline">
+              {wsConnected ? `${Math.max(1, collaborators.length)} live` : 'Local'}
+            </span>
+          </button>
+
+          {collabOpen && (
+            <div
+              role="dialog"
+              aria-label="Collaborators presence"
+              className="absolute right-0 top-9 z-40 w-64 rounded-lg border border-black/[0.1] bg-white p-3 shadow-xl dark:border-white/[0.12] dark:bg-[#252525]"
+            >
+              <div className="flex items-center justify-between text-xs font-semibold text-[#37352F] dark:text-white">
+                <span>Real-Time CRDT Peers</span>
+                <span className="font-mono text-[10.5px] font-normal text-[#787774]">
+                  {wsConnected ? 'WS Connected' : 'Offline'}
+                </span>
+              </div>
+              <div className="mt-2 space-y-1.5">
+                {collaborators.length === 0 ? (
+                  <div className="text-xs text-[#787774]">Connecting to /ws/collab...</div>
+                ) : (
+                  collaborators.map((c) => (
+                    <div
+                      key={c.clientId}
+                      className="flex items-center justify-between gap-2 text-xs"
+                    >
+                      <span className="flex items-center gap-2 truncate text-[#37352F] dark:text-[#E6E5E1]">
+                        <span
+                          className="h-2.5 w-2.5 shrink-0 rounded-full"
+                          style={{ backgroundColor: c.color }}
+                        />
+                        <span className="truncate">
+                          {c.displayName}
+                          {c.clientId === selfClientId ? ' (You)' : ''}
+                        </span>
+                      </span>
+                      <span className="shrink-0 truncate font-mono text-[10px] text-[#787774]">
+                        {pages[c.pageId]?.title?.slice(0, 14) || 'Workspace'}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  onChangeDisplayName(nameDraft);
+                  setCollabOpen(false);
+                }}
+                className="mt-3 border-t border-black/[0.07] pt-2.5 dark:border-white/[0.08]"
+              >
+                <label className="mb-1 block text-[11px] text-[#787774]">Your display name</label>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={nameDraft}
+                    onChange={(e) => setNameDraft(e.target.value)}
+                    className="h-7 flex-1 rounded border border-black/[0.12] bg-transparent px-2 text-xs outline-none focus:border-[#2383E2] dark:border-white/[0.14]"
+                  />
+                  <button
+                    type="submit"
+                    className="h-7 rounded bg-[#37352F] px-2.5 text-[11px] font-medium text-white dark:bg-[#E6E5E1] dark:text-[#191919]"
+                  >
+                    Save
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+        </div>
+
+        {activeView === 'page' && page && (
+          <>
+            <button
+              type="button"
+              onClick={onOpenAiAssist}
+              className="flex h-7 items-center gap-1 rounded-md border border-black/[0.09] px-2.5 text-xs font-medium text-[#37352F] transition-colors hover:bg-black/[0.05] dark:border-white/[0.12] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-[#2383E2]" />
+              <span className="hidden sm:inline">Ask AI</span>
+            </button>
+
+            <div
+              role="tablist"
+              aria-label="Editor view mode"
+              className="flex items-center rounded-md bg-black/[0.045] p-0.5 dark:bg-white/[0.06]"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={editorMode === 'blocks'}
+                onClick={() => onSetEditorMode('blocks')}
+                className={`rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
+                  editorMode === 'blocks'
+                    ? 'bg-white text-[#37352F] shadow-xs dark:bg-[#2E2E2E] dark:text-white'
+                    : 'text-[#787774] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white'
+                }`}
+              >
+                Blocks
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={editorMode === 'markdown'}
+                onClick={() => onSetEditorMode('markdown')}
+                className={`flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
+                  editorMode === 'markdown'
+                    ? 'bg-white text-[#37352F] shadow-xs dark:bg-[#2E2E2E] dark:text-white'
+                    : 'text-[#787774] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white'
+                }`}
+              >
+                <FileCode2 className="h-3.5 w-3.5" />
+                Markdown
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={onToggleFavorite}
+              aria-label={page.isFavorite ? 'Remove page from favorites' : 'Add page to favorites'}
+              className="flex h-7 w-7 items-center justify-center rounded-md text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+            >
+              <Star
+                className={`h-4 w-4 ${page.isFavorite ? 'fill-amber-400 text-amber-500' : ''}`}
+              />
+            </button>
+          </>
+        )}
+
+        <button
+          type="button"
+          onClick={onToggleDarkMode}
+          aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
+          className="flex h-7 w-7 items-center justify-center rounded-md text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+        >
+          {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+        </button>
+
+        {activeView === 'page' && page && (
+          <>
+            <button
+              type="button"
+              onClick={() => setMenuOpen((o) => !o)}
+              aria-label="Page options and typography"
+              aria-expanded={menuOpen}
+              className="flex h-7 w-7 items-center justify-center rounded-md text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+            >
+              <MoreHorizontal className="h-4 w-4" />
+            </button>
+
+            {menuOpen && (
+              <div
+                role="menu"
+                className="absolute right-0 top-9 z-40 w-64 rounded-lg border border-black/[0.1] bg-white p-2 shadow-xl dark:border-white/[0.12] dark:bg-[#252525]"
+              >
+              {/* Notion Signature Font Switcher */}
+              <div className="mb-2 px-1">
+                <div className="mb-1.5 text-[11px] font-medium text-[#787774] dark:text-[#9B9A97]">
+                  Style
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  {(
+                    [
+                      { key: 'sans', label: 'Default', sample: 'Ag', cls: 'font-notion-sans' },
+                      { key: 'serif', label: 'Serif', sample: 'Ag', cls: 'font-notion-serif' },
+                      { key: 'mono', label: 'Mono', sample: 'Ag', cls: 'font-notion-mono' },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => onUpdateStyle({ ...page.style, font: item.key })}
+                      className={`flex flex-col items-center rounded-md border px-2 py-1.5 text-center transition-colors ${
+                        page.style.font === item.key
+                          ? 'border-[#2383E2] bg-[#2383E2]/8 text-[#2383E2]'
+                          : 'border-transparent hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
+                      }`}
+                    >
+                      <span className={`text-lg leading-tight font-medium ${item.cls}`}>
+                        {item.sample}
+                      </span>
+                      <span className="mt-0.5 text-[11px]">{item.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-0.5 border-t border-black/[0.07] py-1.5 dark:border-white/[0.08]">
+                <label className="flex cursor-pointer items-center justify-between rounded px-2 py-1.5 text-xs text-[#37352F] hover:bg-black/[0.04] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]">
+                  <span>Small text</span>
+                  <input
+                    type="checkbox"
+                    checked={page.style.smallText}
+                    onChange={(e) =>
+                      onUpdateStyle({ ...page.style, smallText: e.target.checked })
+                    }
+                    className="h-3.5 w-3.5 accent-[#2383E2]"
+                  />
+                </label>
+
+                <label className="flex cursor-pointer items-center justify-between rounded px-2 py-1.5 text-xs text-[#37352F] hover:bg-black/[0.04] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]">
+                  <span>Full width</span>
+                  <input
+                    type="checkbox"
+                    checked={page.style.fullWidth}
+                    onChange={(e) =>
+                      onUpdateStyle({ ...page.style, fullWidth: e.target.checked })
+                    }
+                    className="h-3.5 w-3.5 accent-[#2383E2]"
+                  />
+                </label>
+
+                <label className="flex cursor-pointer items-center justify-between rounded px-2 py-1.5 text-xs text-[#37352F] hover:bg-black/[0.04] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]">
+                  <span className="flex items-center gap-1.5">
+                    <Shield className="h-3.5 w-3.5 text-[#787774]" />
+                    Allow MCP / API access
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={page.mcpExposed}
+                    onChange={onToggleMcpExposed}
+                    className="h-3.5 w-3.5 accent-[#2383E2]"
+                  />
+                </label>
+              </div>
+
+              <div className="space-y-0.5 border-t border-black/[0.07] pt-1.5 dark:border-white/[0.08]">
+                <button
+                  type="button"
+                  onClick={handleExportMd}
+                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Export as Markdown (.md)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  Import Markdown file
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDuplicatePage();
+                    setMenuOpen(false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  Duplicate page
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onTrashPage();
+                    setMenuOpen(false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Move to Trash
+                </button>
+              </div>
+
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".md,.markdown,.txt"
+                onChange={handleImportFile}
+                className="hidden"
+              />
+            </div>
+          )}
+          </>
+        )}
+      </div>
+    </header>
+  );
+}

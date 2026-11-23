@@ -1,0 +1,6 @@
+{
+  "name": "Folio — Self-Hosted Notion Workspace",
+  "description": "Offline-first Notion workspace with SQLite & Prisma, CRDT multi-device sync, end-to-end AES-256-GCM encryption, full Markdown, and MCP/API OAuth for Codex, ChatGPT, Claude, and custom routing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

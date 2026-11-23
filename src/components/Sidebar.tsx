@@ -1,0 +1,472 @@
+import React, { useMemo, useState } from 'react';
+import {
+  Bot,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Database,
+  Download,
+  FilePlus2,
+  LayoutTemplate,
+  MoreHorizontal,
+  PanelLeftClose,
+  Plus,
+  RotateCcw,
+  Search,
+  Settings,
+  Shield,
+  Star,
+  Trash2,
+} from 'lucide-react';
+import type { NotionPage, SyncStatus } from '../types/notion';
+import { pageToMarkdown } from '../lib/markdown';
+
+interface SidebarProps {
+  workspaceName: string;
+  pages: Record<string, NotionPage>;
+  activePageId: string;
+  activeView: 'page' | 'agent-board';
+  openAgentBlockers: number;
+  isOpen: boolean;
+  syncStatus: SyncStatus;
+  pendingCount: number;
+  onCloseMobile: () => void;
+  onToggleCollapse: () => void;
+  onSelectPage: (id: string) => void;
+  onSelectAgentBoard: () => void;
+  onCreatePage: (parentId?: string | null, pageType?: 'page' | 'database') => void;
+  onDuplicatePage: (id: string) => void;
+  onToggleFavorite: (id: string, isFavorite: boolean) => void;
+  onTrashPage: (id: string) => void;
+  onRestorePage: (id: string) => void;
+  onOpenSearch: () => void;
+  onOpenTemplates: () => void;
+  onOpenSettings: (tab?: 'mcp' | 'routes' | 'ai' | 'vault') => void;
+}
+
+export function Sidebar({
+  workspaceName,
+  pages,
+  activePageId,
+  activeView,
+  openAgentBlockers,
+  isOpen,
+  syncStatus,
+  pendingCount,
+  onCloseMobile,
+  onToggleCollapse,
+  onSelectPage,
+  onSelectAgentBoard,
+  onCreatePage,
+  onDuplicatePage,
+  onToggleFavorite,
+  onTrashPage,
+  onRestorePage,
+  onOpenSearch,
+  onOpenTemplates,
+  onOpenSettings,
+}: SidebarProps) {
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({
+    page_welcome: true,
+  });
+  const [menuPageId, setMenuPageId] = useState<string | null>(null);
+  const [showTrash, setShowTrash] = useState(false);
+
+  const visiblePages = useMemo(
+    () =>
+      Object.values(pages)
+        .filter((p) => !p.isTrashed)
+        .sort((a, b) => (a.order < b.order ? -1 : a.order > b.order ? 1 : a.createdAt - b.createdAt)),
+    [pages]
+  );
+
+  const favoritePages = useMemo(
+    () => visiblePages.filter((p) => p.isFavorite),
+    [visiblePages]
+  );
+
+  const trashedPages = useMemo(
+    () => Object.values(pages).filter((p) => p.isTrashed),
+    [pages]
+  );
+
+  const childrenMap = useMemo(() => {
+    const map: Record<string, NotionPage[]> = {};
+    for (const p of visiblePages) {
+      const key = p.parentId && pages[p.parentId] && !pages[p.parentId].isTrashed ? p.parentId : '__root__';
+      if (!map[key]) map[key] = [];
+      map[key].push(p);
+    }
+    return map;
+  }, [pages, visiblePages]);
+
+  const toggleExpand = (id: string) => {
+    setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const handleExportMarkdown = (page: NotionPage) => {
+    const md = `# ${page.title}\n\n${pageToMarkdown(page)}\n`;
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${page.title.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'page'}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setMenuPageId(null);
+  };
+
+  const renderPageNode = (page: NotionPage, depth: number) => {
+    const children = childrenMap[page.id] ?? [];
+    const hasChildren = children.length > 0;
+    const isExpanded = Boolean(expandedIds[page.id]);
+    const isActive = activeView === 'page' && activePageId === page.id;
+
+    return (
+      <div key={page.id} className="relative">
+        <div
+          className={`group flex items-center gap-1 rounded-md px-2 py-1 text-[13.5px] transition-colors ${
+            isActive
+              ? 'bg-black/[0.07] dark:bg-white/[0.09] font-medium text-[#37352F] dark:text-white'
+              : 'text-[#5A5852] dark:text-[#A5A4A0] hover:bg-black/[0.045] dark:hover:bg-white/[0.05] hover:text-[#37352F] dark:hover:text-[#E6E5E1]'
+          }`}
+          style={{ paddingLeft: `${8 + depth * 14}px` }}
+        >
+          <button
+            type="button"
+            onClick={() => toggleExpand(page.id)}
+            aria-label={isExpanded ? `Collapse ${page.title}` : `Expand ${page.title}`}
+            className={`flex h-5 w-5 shrink-0 items-center justify-center rounded hover:bg-black/[0.06] dark:hover:bg-white/[0.08] ${
+              hasChildren ? 'opacity-70' : 'opacity-0 group-hover:opacity-40'
+            }`}
+          >
+            {isExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onSelectPage(page.id);
+              onCloseMobile();
+            }}
+            className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left"
+          >
+            <span className="shrink-0 text-[15px] leading-none">{page.icon}</span>
+            <span className="truncate">{page.title || 'Untitled'}</span>
+          </button>
+
+          <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex focus-within:flex">
+            <button
+              type="button"
+              onClick={() => setMenuPageId(menuPageId === page.id ? null : page.id)}
+              aria-label={`Page actions for ${page.title}`}
+              className="flex h-6 w-6 items-center justify-center rounded hover:bg-black/[0.08] dark:hover:bg-white/[0.1]"
+            >
+              <MoreHorizontal className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setExpandedIds((prev) => ({ ...prev, [page.id]: true }));
+                onCreatePage(page.id, 'page');
+              }}
+              aria-label={`Add sub-page inside ${page.title}`}
+              className="flex h-6 w-6 items-center justify-center rounded hover:bg-black/[0.08] dark:hover:bg-white/[0.1]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {menuPageId === page.id && (
+          <div
+            role="menu"
+            className="absolute right-2 top-8 z-40 w-48 rounded-lg border border-black/[0.09] bg-white p-1 shadow-lg dark:border-white/[0.12] dark:bg-[#252525]"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                onToggleFavorite(page.id, !page.isFavorite);
+                setMenuPageId(null);
+              }}
+              className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+            >
+              <Star className="h-3.5 w-3.5" />
+              {page.isFavorite ? 'Remove from Favorites' : 'Add to Favorites'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onDuplicatePage(page.id);
+                setMenuPageId(null);
+              }}
+              className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+            >
+              <Copy className="h-3.5 w-3.5" />
+              Duplicate
+            </button>
+            <button
+              type="button"
+              onClick={() => handleExportMarkdown(page)}
+              className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export Markdown (.md)
+            </button>
+            <div className="my-1 border-t border-black/[0.07] dark:border-white/[0.08]" />
+            <button
+              type="button"
+              onClick={() => {
+                onTrashPage(page.id);
+                setMenuPageId(null);
+              }}
+              className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Move to Trash
+            </button>
+          </div>
+        )}
+
+        {isExpanded && hasChildren && (
+          <div className="mt-0.5 space-y-0.5">
+            {children.map((child) => renderPageNode(child, depth + 1))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const syncSummary =
+    syncStatus === 'offline'
+      ? `Offline · ${pendingCount} queued`
+      : syncStatus === 'syncing'
+        ? 'Syncing encrypted CRDT'
+        : 'E2EE Vault Synced';
+
+  return (
+    <>
+      {isOpen && (
+        <div
+          onClick={onCloseMobile}
+          aria-hidden="true"
+          className="fixed inset-0 z-30 bg-black/25 lg:hidden"
+        />
+      )}
+
+      <aside
+        aria-label="Workspace navigation"
+        className={`fixed inset-y-0 left-0 z-40 flex w-[252px] shrink-0 flex-col border-r border-black/[0.07] bg-[#F7F7F5] transition-transform duration-150 dark:border-white/[0.07] dark:bg-[#202020] lg:static ${
+          isOpen ? 'translate-x-0' : '-translate-x-full lg:hidden'
+        }`}
+      >
+        {/* Workspace Header */}
+        <div className="flex h-11 items-center justify-between px-3">
+          <button
+            type="button"
+            onClick={() => onOpenSettings('vault')}
+            className="flex min-w-0 items-center gap-2 rounded-md px-1.5 py-1 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.06]"
+          >
+            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-[#37352F] text-[11px] font-semibold text-white dark:bg-[#E6E5E1] dark:text-[#191919]">
+              F
+            </span>
+            <span className="truncate text-[13.5px] font-semibold text-[#37352F] dark:text-[#E6E5E1]">
+              {workspaceName}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            aria-label="Collapse sidebar"
+            className="flex h-7 w-7 items-center justify-center rounded-md text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+          >
+            <PanelLeftClose className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Core Workspace Actions */}
+        <nav className="space-y-0.5 px-2 py-1">
+          <button
+            type="button"
+            onClick={onOpenSearch}
+            className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-[13.5px] text-[#5A5852] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white"
+          >
+            <span className="flex items-center gap-2.5">
+              <Search className="h-4 w-4 opacity-75" />
+              Search
+            </span>
+            <kbd className="font-mono text-[11px] text-[#787774] dark:text-[#8E8D89]">⌘K</kbd>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onSelectAgentBoard();
+              onCloseMobile();
+            }}
+            className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-[13.5px] transition-colors ${
+              activeView === 'agent-board'
+                ? 'bg-black/[0.08] font-medium text-[#37352F] dark:bg-white/[0.1] dark:text-white'
+                : 'text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white'
+            }`}
+          >
+            <span className="flex items-center gap-2.5">
+              <Bot className="h-4 w-4 text-[#2383E2]" />
+              Agent Handoff Board
+            </span>
+            {openAgentBlockers > 0 && (
+              <span className="font-mono text-[11px] font-semibold tabular-nums text-red-600 dark:text-red-400">
+                !{openAgentBlockers}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenTemplates}
+            className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13.5px] text-[#5A5852] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white"
+          >
+            <LayoutTemplate className="h-4 w-4 opacity-75" />
+            Templates
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenSettings('mcp')}
+            className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13.5px] text-[#5A5852] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white"
+          >
+            <Settings className="h-4 w-4 opacity-75" />
+            Settings, AI &amp; MCP
+          </button>
+        </nav>
+
+        {/* Scrollable Tree */}
+        <div className="mt-2 flex-1 overflow-y-auto px-2 pb-4">
+          {favoritePages.length > 0 && (
+            <div className="mb-4">
+              <div className="px-2.5 pb-1 text-[11px] font-semibold text-[#787774] dark:text-[#8E8D89]">
+                Favorites
+              </div>
+              <div className="space-y-0.5">
+                {favoritePages.map((page) => (
+                  <button
+                    key={`fav_${page.id}`}
+                    type="button"
+                    onClick={() => {
+                      onSelectPage(page.id);
+                      onCloseMobile();
+                    }}
+                    className={`flex w-full items-center gap-2 rounded-md px-2.5 py-1 text-left text-[13.5px] transition-colors ${
+                      activePageId === page.id
+                        ? 'bg-black/[0.07] font-medium text-[#37352F] dark:bg-white/[0.09] dark:text-white'
+                        : 'text-[#5A5852] hover:bg-black/[0.045] dark:text-[#A5A4A0] dark:hover:bg-white/[0.05]'
+                    }`}
+                  >
+                    <span className="shrink-0 text-[15px] leading-none">{page.icon}</span>
+                    <span className="truncate">{page.title || 'Untitled'}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div>
+            <div className="flex items-center justify-between px-2.5 pb-1">
+              <span className="text-[11px] font-semibold text-[#787774] dark:text-[#8E8D89]">
+                Private Workspace
+              </span>
+              <button
+                type="button"
+                onClick={() => onCreatePage(null, 'page')}
+                aria-label="New root page"
+                className="flex h-5 w-5 items-center justify-center rounded text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:hover:bg-white/[0.08] dark:hover:text-white"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="space-y-0.5">
+              {(childrenMap.__root__ ?? []).map((page) => renderPageNode(page, 0))}
+            </div>
+          </div>
+
+          <div className="mt-4 space-y-0.5 border-t border-black/[0.06] pt-3 dark:border-white/[0.07]">
+            <button
+              type="button"
+              onClick={() => onCreatePage(null, 'page')}
+              className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13px] text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white"
+            >
+              <FilePlus2 className="h-4 w-4 opacity-75" />
+              New page
+            </button>
+            <button
+              type="button"
+              onClick={() => onCreatePage(null, 'database')}
+              className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13px] text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white"
+            >
+              <Database className="h-4 w-4 opacity-75" />
+              New database
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowTrash((v) => !v)}
+              className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-[13px] text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white"
+            >
+              <span className="flex items-center gap-2.5">
+                <Trash2 className="h-4 w-4 opacity-75" />
+                Trash
+              </span>
+              {trashedPages.length > 0 && (
+                <span className="tabular-nums text-[11px] text-[#787774]">{trashedPages.length}</span>
+              )}
+            </button>
+          </div>
+
+          {showTrash && (
+            <div className="mt-2 rounded-md border border-black/[0.08] bg-white p-2 dark:border-white/[0.1] dark:bg-[#262626]">
+              <div className="mb-1.5 text-[11px] font-medium text-[#787774]">
+                Trash ({trashedPages.length})
+              </div>
+              {trashedPages.length === 0 ? (
+                <p className="py-1 text-xs text-[#787774]">No trashed pages.</p>
+              ) : (
+                <div className="space-y-1">
+                  {trashedPages.map((p) => (
+                    <div
+                      key={p.id}
+                      className="flex items-center justify-between gap-2 rounded px-1.5 py-1 text-xs hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                    >
+                      <span className="truncate text-[#37352F] dark:text-[#E6E5E1]">
+                        {p.icon} {p.title}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onRestorePage(p.id)}
+                        aria-label={`Restore ${p.title}`}
+                        className="shrink-0 rounded p-1 text-[#787774] hover:bg-black/[0.07] hover:text-[#37352F] dark:hover:text-white"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Quiet Encryption & Sync Trigger */}
+        <div className="border-t border-black/[0.07] p-2 dark:border-white/[0.07]">
+          <button
+            type="button"
+            onClick={() => onOpenSettings('vault')}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-[#787774] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-[#E6E5E1]"
+          >
+            <Shield className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">{syncSummary}</span>
+          </button>
+        </div>
+      </aside>
+    </>
+  );
+}
