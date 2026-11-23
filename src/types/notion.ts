@@ -43,17 +43,19 @@ export type DatabasePropertyType =
   | 'checkbox'
   | 'number'
   | 'url'
-  | 'person';
+  | 'person'
+  | 'formula';
 
 export interface DatabaseProperty {
   id: string;
   name: string;
   type: DatabasePropertyType;
   options?: string[];
+  formula?: string;
   width?: number;
 }
 
-export type DatabaseViewType = 'table' | 'board' | 'list' | 'gallery';
+export type DatabaseViewType = 'table' | 'board' | 'list' | 'gallery' | 'timeline';
 
 export type PropertyValue = string | number | boolean | string[];
 
@@ -257,6 +259,13 @@ export interface AgentMessageRecord {
   createdAt: string;
 }
 
+export interface AutoTagSuggestion {
+  tag: string;
+  confidence: number; // 0..1
+  matchedTerms: string[];
+  reason: string;
+}
+
 export interface AgentThreadRecord {
   id: string;
   channelId: string;
@@ -272,6 +281,8 @@ export interface AgentThreadRecord {
   linkedPageId: string | null;
   gitBranch: string | null;
   filePaths: string[];
+  tags: string[];
+  suggestedTags?: AutoTagSuggestion[];
   reproSteps: string | null;
   acceptanceCriteria: string | null;
   summary: string | null;
@@ -358,6 +369,38 @@ export interface HandoffRouteStat {
   medianResponseMs: number | null;
 }
 
+export interface ActivityHeatmapCell {
+  dayIndex: number; // 0 = Mon .. 6 = Sun
+  dayLabel: string; // Mon..Sun
+  hour: number; // 0..23
+  totalCount: number;
+  handoffCount: number;
+  messageCount: number;
+  apiCount: number;
+  topAgent: string | null;
+}
+
+export interface DowntimeWindow {
+  startHour: number; // 0..23
+  endHour: number; // 0..23 (inclusive hour bucket)
+  durationHours: number;
+  label: string;
+}
+
+export interface AgentActivityHeatmap {
+  cells: ActivityHeatmapCell[]; // 7 * 24 = 168 cells
+  maxTotalCount: number;
+  maxHandoffCount: number;
+  maxApiCount: number;
+  totalEvents: number;
+  peakCell: ActivityHeatmapCell | null;
+  busiestHourOfDay: { hour: number; count: number; label: string } | null;
+  downtimeWindows: DowntimeWindow[];
+  longestDowntime: DowntimeWindow | null;
+  activeHourBuckets: number; // out of 24 hours across the day with >= 1 event
+  idleHourBuckets: number; // out of 24 hours with 0 events
+}
+
 export interface AgentOperationsSummary {
   totalThreads: number;
   resolvedThreads: number;
@@ -382,6 +425,76 @@ export interface AgentOperationsMetrics {
   latencySeries: LatencyDataPoint[];
   channels: ChannelHealthStat[];
   routes: HandoffRouteStat[];
+  activityHeatmap: AgentActivityHeatmap;
+}
+
+// ---------------------------------------------------------------------------
+// Enterprise Hub — Encrypted Storage & Attachment File Management
+// ---------------------------------------------------------------------------
+export type StorageManagedItemType =
+  | 'attachment'
+  | 'encrypted_tombstone'
+  | 'encrypted_live'
+  | 'crdt_delta'
+  | 'local_cache';
+
+export type StorageManagedStatus =
+  | 'orphaned'
+  | 'large'
+  | 'duplicate'
+  | 'stale_tombstone'
+  | 'active';
+
+export interface StorageManagedFileRecord {
+  id: string;
+  itemType: StorageManagedItemType;
+  label: string;
+  mimeType: string;
+  category: string;
+  targetType: string;
+  targetId: string;
+  sizeBytes: number;
+  sha256: string | null;
+  status: StorageManagedStatus;
+  flags: Array<'orphaned' | 'large' | 'duplicate' | 'stale_tombstone'>;
+  reason: string;
+  prunable: boolean;
+  protectedReason: string | null;
+  uploadedBy: string | null;
+  createdAt: string;
+}
+
+export interface StorageFileAuditSummary {
+  totalItems: number;
+  totalBytes: number;
+  orphanedCount: number;
+  orphanedBytes: number;
+  largeCount: number;
+  largeBytes: number;
+  duplicateCount: number;
+  duplicateBytes: number;
+  tombstoneCount: number;
+  tombstoneBytes: number;
+  reclaimableCount: number;
+  reclaimableBytes: number;
+  largeThresholdBytes: number;
+}
+
+export interface StorageFileAuditResponse {
+  scannedAt: string;
+  largeThresholdBytes: number;
+  summary: StorageFileAuditSummary;
+  items: StorageManagedFileRecord[];
+}
+
+export interface StoragePruneResult {
+  prunedCount: number;
+  skippedCount: number;
+  bytesReclaimed: number;
+  auditHash: string;
+  prunedIds: string[];
+  rejectedIds: Array<{ id: string; reason: string }>;
+  summary: StorageFileAuditSummary;
 }
 
 // ---------------------------------------------------------------------------
@@ -1109,6 +1222,33 @@ export interface SandboxExecutionResult {
   mutationSummary: string;
   sandboxState: SandboxStateSummary;
   auditEntryId: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Post & Agent Board File Attachments (Online + Offline Queue)
+// ---------------------------------------------------------------------------
+
+export type AttachmentTargetType = 'thread' | 'message' | 'page';
+export type AttachmentCategory = 'error_report' | 'log' | 'diff' | 'screenshot' | 'data' | 'file';
+export type AttachmentSyncState = 'synced' | 'pending_upload' | 'local_only' | 'sync_error';
+
+export interface PostAttachmentRecord {
+  id: string;
+  clientTempId?: string | null;
+  targetType: AttachmentTargetType;
+  targetId: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  category: AttachmentCategory;
+  description: string;
+  uploadedBy: string;
+  uploaderType: 'user' | 'agent';
+  createdAt: string;
+  syncState: AttachmentSyncState;
+  cachedOffline?: boolean;
+  syncError?: string | null;
 }
 
 

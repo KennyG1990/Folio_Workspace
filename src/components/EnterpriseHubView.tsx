@@ -57,9 +57,11 @@ import { WorkflowBuilderCanvas } from './WorkflowBuilderCanvas';
 import { WorkflowExecutionLogs } from './WorkflowExecutionLogs';
 import { EnterpriseQueuePanel } from './EnterpriseQueuePanel';
 import { AgentAuditTrailPanel } from './AgentAuditTrailPanel';
+import { StorageFileManagerPanel } from './StorageFileManagerPanel';
 
 export type EnterpriseTab =
   | 'storage'
+  | 'files'
   | 'clerk'
   | 'builder'
   | 'logs'
@@ -778,6 +780,7 @@ export function EnterpriseHubView({
 
   const tabs: Array<{ id: EnterpriseTab; label: string; icon: React.ReactNode; count?: number }> = [
     { id: 'storage', label: 'Cloud Storage', icon: <Cloud className="h-3.5 w-3.5" /> },
+    { id: 'files', label: 'File Management', icon: <HardDrive className="h-3.5 w-3.5" /> },
     {
       id: 'clerk',
       label: 'Board Clerk',
@@ -786,7 +789,7 @@ export function EnterpriseHubView({
     },
     {
       id: 'builder',
-      label: 'Workflow Builder',
+      label: 'Workflows',
       icon: <Workflow className="h-3.5 w-3.5" />,
     },
     {
@@ -797,7 +800,7 @@ export function EnterpriseHubView({
     },
     {
       id: 'queue',
-      label: 'Queue & Approvals',
+      label: 'Queue',
       icon: <Clock className="h-3.5 w-3.5" />,
     },
     {
@@ -808,7 +811,7 @@ export function EnterpriseHubView({
     },
     {
       id: 'audit',
-      label: 'Agent Audit Trail',
+      label: 'Audit Trail',
       icon: <Shield className="h-3.5 w-3.5" />,
     },
     {
@@ -892,7 +895,7 @@ export function EnterpriseHubView({
       <div
         role="tablist"
         aria-label="Enterprise automation and storage sections"
-        className="flex items-center gap-1 overflow-x-auto border-b border-black/[0.07] bg-[#FBFBFA] px-6 py-2 dark:border-white/[0.08] dark:bg-[#202020]"
+        className="flex items-center gap-0.5 overflow-x-auto border-b border-black/[0.07] bg-[#FBFBFA] px-5 py-2 dark:border-white/[0.08] dark:bg-[#202020]"
       >
         {tabs.map((tab) => (
           <button
@@ -902,7 +905,7 @@ export function EnterpriseHubView({
             data-testid={`enterprise-tab-${tab.id}`}
             aria-selected={activeTab === tab.id}
             onClick={() => setActiveTab(tab.id)}
-            className={`flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+            className={`flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
               activeTab === tab.id
                 ? 'bg-[#37352F] text-white dark:bg-[#E6E5E1] dark:text-[#191919]'
                 : 'text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white'
@@ -2233,6 +2236,13 @@ export function EnterpriseHubView({
                   )}
                 </section>
               </div>
+            )}
+
+            {activeTab === 'files' && (
+              <StorageFileManagerPanel
+                authHeaders={authHeaders}
+                onNotice={flash}
+              />
             )}
           </>
         )}

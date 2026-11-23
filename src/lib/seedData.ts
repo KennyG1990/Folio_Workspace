@@ -383,7 +383,8 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
           },
           {
             type: 'paragraph',
-            content: 'Focus areas: SQLite WAL throughput, MCP OAuth token scoping, and offline mobile cache latency.',
+            content:
+              'Focus areas: SQLite WAL throughput, CRDT Sync latency benchmarks, Product Roadmap Q4 milestones, and Security Vault offline recovery verification.',
           },
           {
             type: 'heading3',

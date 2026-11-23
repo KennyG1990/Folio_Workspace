@@ -11,6 +11,8 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import type {
+  ActivityHeatmapCell,
+  AgentActivityHeatmap,
   AgentChannelRecord,
   AgentMetricsWindow,
   AgentOperationsMetrics,
@@ -1188,6 +1190,15 @@ export function AgentOperationsView({
             </div>
           </div>
 
+          {/* D3 Activity Spikes & Downtime Heatmap */}
+          {metrics.activityHeatmap && (
+            <ActivityHeatmapSection
+              heatmap={metrics.activityHeatmap}
+              theme={theme}
+              onSelectAgent={onDrillDownAgent}
+            />
+          )}
+
           {/* Primary D3 Charts Grid */}
           <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
             {/* D3 Chart 1: Handoff Success by Agent */}
@@ -1354,3 +1365,327 @@ export function AgentOperationsView({
     </div>
   );
 }
+
+// ---------------------------------------------------------------------------
+// D3 7×24 Agent Activity Spikes & Downtime Heatmap
+// ---------------------------------------------------------------------------
+type HeatmapMetricMode = 'all' | 'handoffs' | 'api';
+
+function ActivityHeatmapSection({
+  heatmap,
+  theme,
+  onSelectAgent,
+}: {
+  heatmap: AgentActivityHeatmap;
+  theme: ChartTheme;
+  onSelectAgent: (agent: string) => void;
+}) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const width = useContainerWidth(containerRef, 860);
+  const [metricMode, setMetricMode] = useState<HeatmapMetricMode>('all');
+  const [hoveredCell, setHoveredCell] = useState<{
+    cell: ActivityHeatmapCell;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  const cellValue = useCallback(
+    (c: ActivityHeatmapCell): number => {
+      if (metricMode === 'handoffs') return c.handoffCount + c.messageCount;
+      if (metricMode === 'api') return c.apiCount;
+      return c.totalCount;
+    },
+    [metricMode]
+  );
+
+  const maxMetricValue = useMemo(() => {
+    if (metricMode === 'handoffs') return Math.max(1, heatmap.maxHandoffCount);
+    if (metricMode === 'api') return Math.max(1, heatmap.maxApiCount);
+    return Math.max(1, heatmap.maxTotalCount);
+  }, [heatmap, metricMode]);
+
+  const colorRamp = useMemo(() => {
+    return theme.dark
+      ? ['#242424', '#1E3A5F', '#1D4ED8', '#2563EB', '#38BDF8']
+      : ['#F3F2EE', '#DBEAFE', '#93C5FD', '#3B82F6', '#1D4ED8'];
+  }, [theme.dark]);
+
+  const getCellFill = useCallback(
+    (val: number): string => {
+      if (val <= 0) return colorRamp[0];
+      const ratio = val / maxMetricValue;
+      if (ratio <= 0.25) return colorRamp[1];
+      if (ratio <= 0.5) return colorRamp[2];
+      if (ratio <= 0.78) return colorRamp[3];
+      return colorRamp[4];
+    },
+    [colorRamp, maxMetricValue]
+  );
+
+  const chartHeight = 204;
+
+  useEffect(() => {
+    const svgEl = svgRef.current;
+    if (!svgEl || width < 180) return;
+
+    const svg = d3.select(svgEl);
+    svg.selectAll('*').remove();
+
+    const margin = { top: 8, right: 12, bottom: 26, left: 38 };
+    const innerW = Math.max(120, width - margin.left - margin.right);
+    const innerH = chartHeight - margin.top - margin.bottom;
+
+    const g = svg
+      .append('g')
+      .attr('transform', `translate(${margin.left},${margin.top})`);
+
+    const hours = d3.range(24).map(String);
+    const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+    const xScale = d3.scaleBand<string>().domain(hours).range([0, innerW]).padding(0.11);
+    const yScale = d3.scaleBand<string>().domain(days).range([0, innerH]).padding(0.14);
+
+    // Highlight zero-activity downtime hour columns subtly along the bottom axis
+    const activeHourSet = new Set<number>();
+    for (const c of heatmap.cells) {
+      if (cellValue(c) > 0) activeHourSet.add(c.hour);
+    }
+
+    // Hour axis ticks every 2 hours (or every 3h on narrow screens)
+    const tickStep = innerW < 460 ? 3 : 2;
+    const xAxis = d3
+      .axisBottom(xScale)
+      .tickValues(hours.filter((h) => Number(h) % tickStep === 0))
+      .tickFormat((h) => `${String(h).padStart(2, '0')}h`)
+      .tickSize(0);
+
+    g.append('g')
+      .attr('transform', `translate(0,${innerH + 6})`)
+      .call(xAxis)
+      .call((sel) => sel.select('.domain').remove())
+      .selectAll('text')
+      .attr('fill', theme.textMuted)
+      .style('font-family', 'ui-monospace, SFMono-Regular, Menlo, monospace')
+      .style('font-size', '10px');
+
+    // Day-of-week Y axis
+    const yAxis = d3.axisLeft(yScale).tickSize(0);
+    g.append('g')
+      .attr('transform', 'translate(-6,0)')
+      .call(yAxis)
+      .call((sel) => sel.select('.domain').remove())
+      .selectAll('text')
+      .attr('fill', theme.textMuted)
+      .style('font-family', 'ui-monospace, SFMono-Regular, Menlo, monospace')
+      .style('font-size', '10.5px');
+
+    // Render 7×24 heatmap rectangles
+    const rects = g
+      .selectAll<SVGRectElement, ActivityHeatmapCell>('rect.heatmap-cell')
+      .data(heatmap.cells, (d) => `${d.dayIndex}-${d.hour}`)
+      .enter()
+      .append('rect')
+      .attr('class', 'heatmap-cell')
+      .attr('x', (d) => xScale(String(d.hour)) ?? 0)
+      .attr('y', (d) => yScale(d.dayLabel) ?? 0)
+      .attr('width', Math.max(4, xScale.bandwidth()))
+      .attr('height', Math.max(6, yScale.bandwidth()))
+      .attr('rx', 2.5)
+      .attr('ry', 2.5)
+      .attr('fill', (d) => getCellFill(cellValue(d)))
+      .attr('stroke', (d) =>
+        !activeHourSet.has(d.hour)
+          ? theme.dark
+            ? 'rgba(255,255,255,0.04)'
+            : 'rgba(55,53,47,0.05)'
+          : 'transparent'
+      )
+      .attr('stroke-width', 1)
+      .style('cursor', (d) => (cellValue(d) > 0 && d.topAgent ? 'pointer' : 'default'));
+
+    rects
+      .on('mouseenter', function (_event, d) {
+        d3.select(this)
+          .attr('stroke', theme.dark ? '#E6E5E1' : '#37352F')
+          .attr('stroke-width', 1.5);
+        const cx = (xScale(String(d.hour)) ?? 0) + margin.left + xScale.bandwidth() / 2;
+        const cy = (yScale(d.dayLabel) ?? 0) + margin.top;
+        setHoveredCell({ cell: d, x: cx, y: cy });
+      })
+      .on('mouseleave', function (_event, d) {
+        d3.select(this)
+          .attr(
+            'stroke',
+            !activeHourSet.has(d.hour)
+              ? theme.dark
+                ? 'rgba(255,255,255,0.04)'
+                : 'rgba(55,53,47,0.05)'
+              : 'transparent'
+          )
+          .attr('stroke-width', 1);
+        setHoveredCell(null);
+      })
+      .on('click', (_event, d) => {
+        if (cellValue(d) > 0 && d.topAgent) {
+          onSelectAgent(d.topAgent);
+        }
+      });
+  }, [cellValue, getCellFill, heatmap, onSelectAgent, theme, width]);
+
+  return (
+    <section
+      data-testid="agent-activity-heatmap-section"
+      className="rounded-lg border border-black/[0.08] bg-white p-4 dark:border-white/[0.09] dark:bg-[#202020]"
+    >
+      <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 className="text-xs font-semibold text-[#37352F] dark:text-white">
+            Agent Activity Spikes &amp; Downtime Heatmap (7 × 24h UTC)
+          </h3>
+          <p className="mt-0.5 text-[11px] text-[#787774] dark:text-[#9B9A97]">
+            Hourly handoff bursts, agent replies, and MCP/API traffic across the week. Idle columns reveal quiet downtime windows.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="group"
+            aria-label="Heatmap activity metric"
+            className="flex shrink-0 items-center rounded-md border border-black/[0.1] bg-[#FBFBFA] p-0.5 dark:border-white/[0.12] dark:bg-[#191919]"
+          >
+            {(
+              [
+                { id: 'all', label: 'All Activity' },
+                { id: 'handoffs', label: 'Handoffs & Replies' },
+                { id: 'api', label: 'MCP & API' },
+              ] as Array<{ id: HeatmapMetricMode; label: string }>
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                data-testid={`heatmap-mode-${opt.id}`}
+                onClick={() => setMetricMode(opt.id)}
+                className={`rounded px-2 py-1 text-[11px] font-medium whitespace-nowrap transition-colors ${
+                  metricMode === opt.id
+                    ? 'bg-[#37352F] text-white dark:bg-[#E6E5E1] dark:text-[#191919]'
+                    : 'text-[#5A5852] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:text-white'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Inline Peak Workload & Downtime Insights Strip */}
+      <div className="mb-3 grid grid-cols-1 gap-px overflow-hidden rounded-md border border-black/[0.07] bg-black/[0.07] sm:grid-cols-3 dark:border-white/[0.08] dark:bg-white/[0.08]">
+        <div className="bg-[#FBFBFA] px-3 py-2 dark:bg-[#1B1B1B]">
+          <div className="text-[10.5px] font-medium text-[#787774] dark:text-[#9B9A97]">
+            Peak Workload Spike
+          </div>
+          <div
+            data-testid="heatmap-peak-window"
+            className="mt-0.5 font-mono text-xs font-semibold tabular-nums text-[#37352F] dark:text-white"
+          >
+            {heatmap.peakCell
+              ? `${heatmap.peakCell.dayLabel} ${String(heatmap.peakCell.hour).padStart(2, '0')}:00–${String((heatmap.peakCell.hour + 1) % 24).padStart(2, '0')}:00 UTC · ${heatmap.peakCell.totalCount} events`
+              : 'No activity recorded yet'}
+          </div>
+        </div>
+
+        <div className="bg-[#FBFBFA] px-3 py-2 dark:bg-[#1B1B1B]">
+          <div className="text-[10.5px] font-medium text-[#787774] dark:text-[#9B9A97]">
+            Longest Downtime Window
+          </div>
+          <div
+            data-testid="heatmap-downtime-window"
+            className="mt-0.5 font-mono text-xs font-semibold tabular-nums text-[#37352F] dark:text-white"
+          >
+            {heatmap.longestDowntime
+              ? `${heatmap.longestDowntime.label} (${heatmap.longestDowntime.durationHours}h idle)`
+              : heatmap.totalEvents > 0
+                ? 'Continuous 24h coverage (0h idle)'
+                : '24h idle'}
+          </div>
+        </div>
+
+        <div className="bg-[#FBFBFA] px-3 py-2 dark:bg-[#1B1B1B]">
+          <div className="text-[10.5px] font-medium text-[#787774] dark:text-[#9B9A97]">
+            Daily Activity Coverage
+          </div>
+          <div className="mt-0.5 font-mono text-xs font-semibold tabular-nums text-[#37352F] dark:text-white">
+            {heatmap.activeHourBuckets} active hrs · {heatmap.idleHourBuckets} quiet hrs ·{' '}
+            {heatmap.totalEvents} total events
+          </div>
+        </div>
+      </div>
+
+      {/* Responsive D3 Heatmap Canvas */}
+      <div ref={containerRef} className="relative w-full">
+        <svg
+          ref={svgRef}
+          data-testid="agent-activity-heatmap-svg"
+          width={width}
+          height={chartHeight}
+          role="img"
+          aria-label="D3 7 by 24 hour agent activity and downtime heatmap"
+          className="block overflow-visible"
+        />
+
+        {hoveredCell && (
+          <div
+            style={{
+              left: Math.min(Math.max(8, hoveredCell.x - 95), Math.max(8, width - 210)),
+              top: Math.max(4, hoveredCell.y - 78),
+            }}
+            className="pointer-events-none absolute z-20 w-52 rounded-md border border-black/[0.12] bg-white/95 px-2.5 py-2 text-[11px] shadow-lg backdrop-blur dark:border-white/[0.14] dark:bg-[#1F1F1F]/95"
+          >
+            <div className="font-mono font-semibold text-[#37352F] dark:text-white">
+              {hoveredCell.cell.dayLabel}{' '}
+              {String(hoveredCell.cell.hour).padStart(2, '0')}:00–
+              {String((hoveredCell.cell.hour + 1) % 24).padStart(2, '0')} UTC
+            </div>
+            {cellValue(hoveredCell.cell) === 0 ? (
+              <div className="mt-1 text-[#787774] dark:text-[#9B9A97]">
+                Downtime / Idle window (0 events)
+              </div>
+            ) : (
+              <div className="mt-1 space-y-0.5 font-mono text-[10.5px] tabular-nums text-[#5A5852] dark:text-[#C5C4C0]">
+                <div>
+                  Total: <strong className="text-[#37352F] dark:text-white">{hoveredCell.cell.totalCount}</strong>{' '}
+                  ({hoveredCell.cell.handoffCount} threads · {hoveredCell.cell.messageCount} msgs ·{' '}
+                  {hoveredCell.cell.apiCount} API)
+                </div>
+                {hoveredCell.cell.topAgent && (
+                  <div>
+                    Top agent: <strong className="text-[#2383E2] dark:text-[#68A8F0]">{hoveredCell.cell.topAgent}</strong>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Compact Color Intensity Legend */}
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-[#787774] dark:text-[#9B9A97]">
+        <span>Click any active cell to drill into its top agent&apos;s threads.</span>
+        <div className="flex items-center gap-1.5 font-mono">
+          <span>Idle (0)</span>
+          {colorRamp.map((hex, idx) => (
+            <span
+              key={hex}
+              title={idx === 0 ? '0 events (downtime)' : `Activity tier ${idx}`}
+              className="h-2.5 w-3.5 rounded-[2px] border border-black/[0.08] dark:border-white/[0.08]"
+              style={{ backgroundColor: hex }}
+            />
+          ))}
+          <span className="tabular-nums">Peak ({maxMetricValue})</span>
+        </div>
+      </div>
+    </section>
+  );
+}
+

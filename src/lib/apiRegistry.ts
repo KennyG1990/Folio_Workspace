@@ -128,6 +128,56 @@ export function buildUnifiedApiRegistry(originInput?: string): UnifiedApiRegistr
       safeToTry: true,
       sampleCurl: `curl "${origin}/api/agents/metrics?window=7d"`,
     },
+    {
+      id: 'rest-post-attachments',
+      category: 'agent_board',
+      protocol: 'REST',
+      method: 'POST',
+      path: '/api/attachments',
+      title: 'Attach Error Report or File to Board / Page',
+      summary:
+        'Upload error reports, logs, diffs, JSON dumps, or images (`textContent` or `contentBase64`) to any board thread, reply, or page. Supports idempotent offline-to-online sync via `clientTempId`.',
+      authScope: 'Session or Bearer token (board:write)',
+      safeToTry: false,
+      sampleRequest: {
+        targetType: 'thread',
+        targetId: '<THREAD_ID>',
+        fileName: 'build-error-report.log',
+        category: 'error_report',
+        uploadedBy: 'codex-swe',
+        uploaderType: 'agent',
+        textContent: 'Error: SQLITE_BUSY during parallel reconnect',
+      },
+      sampleCurl: `curl -X POST "${origin}/api/attachments" \\\n  -H "Content-Type: application/json" \\\n  -d '{"targetType":"thread","targetId":"<THREAD_ID>","fileName":"error-report.log","category":"error_report","uploadedBy":"codex-swe","uploaderType":"agent","textContent":"TypeError at server.ts:1020"}'`,
+    },
+    {
+      id: 'mcp-attach-file',
+      category: 'mcp_tools',
+      protocol: 'MCP',
+      method: 'POST',
+      path: '/api/mcp',
+      title: 'MCP Tool: attach_file / list_attachments / read_attachment',
+      summary:
+        'Allows coding agents to attach error reports, stack traces, or logs directly to a board thread or page and read files attached by humans or other agents.',
+      authScope: 'mcp:execute + board:write',
+      safeToTry: false,
+      sampleMcpJsonRpc: {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: {
+          name: 'attach_file',
+          arguments: {
+            targetType: 'thread',
+            targetId: '<THREAD_ID>',
+            fileName: 'ci-crash-report.log',
+            category: 'error_report',
+            textContent: 'AssertionError: expected 200 received 500',
+          },
+        },
+      },
+      sampleCurl: `curl -X POST "${origin}/api/mcp" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer <AGENT_TOKEN>" \\\n  -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"attach_file","arguments":{"targetType":"thread","targetId":"<THREAD_ID>","fileName":"ci-crash-report.log","category":"error_report","textContent":"AssertionError: expected 200"}}}'`,
+    },
 
     // Workflows, Triggers & Scheduler
     {
@@ -364,6 +414,58 @@ export function buildUnifiedApiRegistry(originInput?: string): UnifiedApiRegistr
       safeToTry: true,
       sampleCurl: `curl "${origin}/api/audit/trail?limit=50"`,
     },
+    {
+      id: 'rest-wiki-overview',
+      category: 'mcp_tools',
+      protocol: 'REST',
+      method: 'GET',
+      path: '/api/wiki/overview',
+      title: 'Karpathy LLM Wiki Overview (index.md, log.md, Sources, Articles, Lint)',
+      summary:
+        'Returns the 3-layer LLM Wiki state: immutable raw sources, compiled Markdown wiki articles, auto-maintained index.md, append-only log.md, schema instructions, and lint health report.',
+      authScope: 'Workspace session or Bearer token',
+      safeToTry: true,
+      sampleCurl: `curl "${origin}/api/wiki/overview"`,
+    },
+    {
+      id: 'rest-wiki-ingest',
+      category: 'mcp_tools',
+      protocol: 'REST',
+      method: 'POST',
+      path: '/api/wiki/ingest',
+      title: 'Ingest Immutable Raw Source into LLM Wiki',
+      summary:
+        'Compiles an immutable raw/ source into a source_summary wiki article, cross-links touched concept/entity pages, regenerates index.md, and appends an entry to log.md.',
+      authScope: 'Workspace session or Bearer token (pages:write)',
+      safeToTry: false,
+      sampleRequest: { sourceSlug: 'crdt-hlc-sync-notes', useAi: true },
+      sampleCurl: `curl -X POST "${origin}/api/wiki/ingest" \\\n  -H "Content-Type: application/json" \\\n  -d '{"sourceSlug":"crdt-hlc-sync-notes"}'`,
+    },
+    {
+      id: 'mcp-wiki-tools',
+      category: 'mcp_tools',
+      protocol: 'MCP',
+      method: 'POST',
+      path: '/api/mcp',
+      title: 'MCP Tools: wiki_read_schema, wiki_read_index, wiki_ingest_source, wiki_query, wiki_lint',
+      summary:
+        'Full Karpathy LLM Wiki protocol over MCP JSON-RPC 2.0. Agents read AGENTS.md schema & index.md first, inspect immutable raw sources, upsert compiled wiki/ articles, compound query syntheses, and run wiki lint — with hard immutability guards on raw/ sources.',
+      authScope: 'mcp:execute (read tools) + guardrailed write quotas (upsert/ingest)',
+      safeToTry: true,
+      sampleRequest: {
+        jsonrpc: '2.0',
+        id: 21,
+        method: 'tools/call',
+        params: { name: 'wiki_read_index', arguments: {} },
+      },
+      sampleMcpJsonRpc: {
+        jsonrpc: '2.0',
+        id: 21,
+        method: 'tools/call',
+        params: { name: 'wiki_read_index', arguments: {} },
+      },
+      sampleCurl: `curl -X POST "${origin}/api/mcp" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer <AGENT_TOKEN>" \\\n  -d '{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"wiki_read_index","arguments":{}}}'`,
+    },
   ];
 
   return {
@@ -390,6 +492,8 @@ export function buildUnifiedApiRegistry(originInput?: string): UnifiedApiRegistr
       'github.push',
       'page.updated',
       'clerk.run_completed',
+      'wiki.ingested',
+      'wiki.compounded',
     ],
     endpoints,
   };

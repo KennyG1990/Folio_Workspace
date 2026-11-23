@@ -1,16 +1,20 @@
 import React, { useRef, useState } from 'react';
 import {
+  BookMarked,
   BookOpen,
   Bot,
+  Columns2,
   Copy,
   Download,
   FileCode2,
   GitBranch,
+  GlobeLock,
   History,
   Moon,
   MoreHorizontal,
   Network,
   PanelLeft,
+  Redo2,
   Shield,
   Sliders,
   Sparkles,
@@ -18,6 +22,7 @@ import {
   Sun,
   Terminal,
   Trash2,
+  Undo2,
   Upload,
   Users,
 } from 'lucide-react';
@@ -29,6 +34,8 @@ interface TopBarProps {
   pages: Record<string, NotionPage>;
   activeView:
     | 'page'
+    | 'knowledge-graph'
+    | 'llm-wiki'
     | 'agent-board'
     | 'github-hub'
     | 'enterprise-hub'
@@ -43,6 +50,13 @@ interface TopBarProps {
   collaborators: CollaboratorPresence[];
   selfClientId: string | null;
   displayName: string;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  splitActive?: boolean;
+  onUndo?: () => void;
+  onRedo?: () => void;
+  onToggleSplit?: () => void;
+  onOpenPublish?: () => void;
   onChangeDisplayName: (name: string) => void;
   onToggleSidebar: () => void;
   onSelectPage: (id: string) => void;
@@ -69,6 +83,13 @@ export function TopBar({
   collaborators,
   selfClientId,
   displayName,
+  canUndo = false,
+  canRedo = false,
+  splitActive = false,
+  onUndo,
+  onRedo,
+  onToggleSplit,
+  onOpenPublish,
   onChangeDisplayName,
   onToggleSidebar,
   onSelectPage,
@@ -165,6 +186,16 @@ export function TopBar({
           <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
             <Bot className="h-4 w-4 text-[#5865F2]" />
             <span>Discord Bots</span>
+          </div>
+        ) : activeView === 'knowledge-graph' ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <GitBranch className="h-4 w-4 text-[#2383E2]" />
+            <span>Knowledge Graph</span>
+          </div>
+        ) : activeView === 'llm-wiki' ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <BookMarked className="h-4 w-4 text-[#0F7B6C] dark:text-[#4DAB9A]" />
+            <span>LLM Wiki</span>
           </div>
         ) : activeView === 'api-registry' ? (
           <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
@@ -296,10 +327,63 @@ export function TopBar({
 
         {activeView === 'page' && page && (
           <>
+            <div className="hidden items-center gap-0.5 sm:flex">
+              <button
+                type="button"
+                data-testid="topbar-undo-btn"
+                disabled={!canUndo}
+                onClick={onUndo}
+                aria-label="Undo last edit"
+                title="Undo (⌘Z)"
+                className="flex h-7 w-7 items-center justify-center rounded-md text-[#787774] transition-colors hover:bg-black/[0.06] hover:text-[#37352F] disabled:opacity-30 dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+              >
+                <Undo2 className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                data-testid="topbar-redo-btn"
+                disabled={!canRedo}
+                onClick={onRedo}
+                aria-label="Redo edit"
+                title="Redo (⌘⇧Z)"
+                className="flex h-7 w-7 items-center justify-center rounded-md text-[#787774] transition-colors hover:bg-black/[0.06] hover:text-[#37352F] disabled:opacity-30 dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+              >
+                <Redo2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              data-testid="topbar-split-btn"
+              onClick={onToggleSplit}
+              aria-label="Toggle side-by-side split view"
+              title="Side-by-Side Split View (/split)"
+              className={`flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                splitActive
+                  ? 'border-[#2383E2]/40 bg-[#2383E2]/10 text-[#2383E2]'
+                  : 'border-black/[0.09] text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:border-white/[0.12] dark:text-[#B4B3AE] dark:hover:bg-white/[0.07]'
+              }`}
+            >
+              <Columns2 className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">Split</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="topbar-publish-btn"
+              onClick={onOpenPublish}
+              aria-label="Publish zero-knowledge encrypted link"
+              title="Publish Zero-Knowledge Encrypted Link (/publish)"
+              className="flex h-7 items-center gap-1 rounded-md border border-[#0F7B6C]/30 bg-[#0F7B6C]/[0.06] px-2 text-xs font-medium text-[#0F7B6C] whitespace-nowrap shrink-0 transition-colors hover:bg-[#0F7B6C]/[0.12] dark:text-[#4DAA95]"
+            >
+              <GlobeLock className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">Share</span>
+            </button>
+
             <button
               type="button"
               onClick={onOpenAiAssist}
-              className="flex h-7 items-center gap-1 rounded-md border border-black/[0.09] px-2.5 text-xs font-medium text-[#37352F] transition-colors hover:bg-black/[0.05] dark:border-white/[0.12] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex h-7 items-center gap-1 rounded-md border border-black/[0.09] px-2.5 text-xs font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] dark:border-white/[0.12] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <Sparkles className="h-3.5 w-3.5 text-[#2383E2]" />
               <span className="hidden sm:inline">Ask AI</span>
@@ -311,10 +395,10 @@ export function TopBar({
               onClick={onOpenHistory}
               aria-label="Page version history"
               title="Page Version History & Diffs"
-              className="flex h-7 items-center gap-1 rounded-md border border-black/[0.09] px-2 text-xs font-medium text-[#5A5852] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:border-white/[0.12] dark:text-[#B4B3AE] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]"
+              className="flex h-7 items-center gap-1 rounded-md border border-black/[0.09] px-2 text-xs font-medium text-[#5A5852] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:border-white/[0.12] dark:text-[#B4B3AE] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]"
             >
               <History className="h-3.5 w-3.5" />
-              <span className="hidden md:inline">History</span>
+              <span className="hidden xl:inline">History</span>
             </button>
 
             <div

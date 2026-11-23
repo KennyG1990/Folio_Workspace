@@ -18,8 +18,18 @@ import { ApiRegistryView } from './components/ApiRegistryView';
 import { ExternalDatabasesView } from './components/ExternalDatabasesView';
 import { OnboardingWalkthroughModal } from './components/OnboardingWalkthroughModal';
 import { PageHistoryModal } from './components/PageHistoryModal';
+import { WorkspaceGraphView } from './components/WorkspaceGraphView';
+import { LlmWikiView } from './components/LlmWikiView';
+import { NotionObsidianImportModal } from './components/NotionObsidianImportModal';
+import { QuickCaptureModal } from './components/QuickCaptureModal';
+import { PublicPublishModal } from './components/PublicPublishModal';
+import { PublicSnapshotViewer } from './components/PublicSnapshotViewer';
+import { Columns2, X } from 'lucide-react';
 import { getOrderedBlocks } from './lib/crdt';
 import { markdownToBlocks, pageToMarkdown } from './lib/markdown';
+import { parsePublicSnapshotFragment } from './lib/notionFeatures';
+import { syncAllPendingAttachments } from './lib/attachmentStore';
+import type { CommandActionId } from './lib/commandActions';
 import type { AgentThreadRecord, AiTaskType, GitHubTrackedItemRecord } from './types/notion';
 
 export default function App() {
@@ -30,6 +40,8 @@ export default function App() {
   );
   const [activeView, setActiveView] = useState<
     | 'page'
+    | 'knowledge-graph'
+    | 'llm-wiki'
     | 'agent-board'
     | 'github-hub'
     | 'enterprise-hub'
@@ -45,6 +57,17 @@ export default function App() {
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+  const [captureOpen, setCaptureOpen] = useState(false);
+  const [publishOpen, setPublishOpen] = useState(false);
+  const [splitPageId, setSplitPageId] = useState<string | null>(null);
+  const [commandToast, setCommandToast] = useState<string | null>(null);
+  const [publicSnapshotParams, setPublicSnapshotParams] = useState<{
+    slug: string;
+    keyBase64: string;
+  } | null>(() =>
+    typeof window !== 'undefined' ? parsePublicSnapshotFragment(window.location.hash) : null
+  );
   const [enterpriseInitialTab, setEnterpriseInitialTab] = useState<EnterpriseTab>('storage');
   const [settingsModal, setSettingsModal] = useState<{
     open: boolean;
@@ -97,9 +120,42 @@ export default function App() {
       });
   }, [engine.agentBoardEventTick]);
 
-  // Global Cmd+K Quick Search, Cmd+/ Shortcuts Help & Cmd+\ Sidebar Toggle
+  // Detect #folio-pub=<slug>&key=<base64url> zero-knowledge share URLs
+  useEffect(() => {
+    const syncHash = () => {
+      setPublicSnapshotParams(parsePublicSnapshotFragment(window.location.hash));
+    };
+    window.addEventListener('hashchange', syncHash);
+    return () => window.removeEventListener('hashchange', syncHash);
+  }, []);
+
+  // Automatically flush any queued offline file attachments on boot & reconnect
+  useEffect(() => {
+    const flush = () => {
+      void syncAllPendingAttachments();
+    };
+    flush();
+    window.addEventListener('online', flush);
+    return () => window.removeEventListener('online', flush);
+  }, []);
+
+  const showCommandToast = (msg: string) => {
+    setCommandToast(msg);
+    window.setTimeout(() => {
+      setCommandToast((cur) => (cur === msg ? null : cur));
+    }, 2600);
+  };
+
+  // Global Cmd+K Quick Search, Cmd+/ Shortcuts Help, Cmd+\ Sidebar Toggle, Cmd+Shift+N Quick Capture, Cmd+Z Undo/Redo
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTextInput =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable);
+
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setSearchModalMode('search');
@@ -111,11 +167,34 @@ export default function App() {
       } else if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
         e.preventDefault();
         setSidebarOpen((v) => !v);
+      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        setCaptureOpen((v) => !v);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && !isTextInput) {
+        e.preventDefault();
+        if (e.shiftKey) {
+          if (engine.redo()) showCommandToast('Redid workspace edit');
+        } else if (engine.undo()) {
+          showCommandToast('Undid last workspace edit');
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [engine.undo, engine.redo]);
+
+  if (publicSnapshotParams) {
+    return (
+      <PublicSnapshotViewer
+        slug={publicSnapshotParams.slug}
+        keyBase64={publicSnapshotParams.keyBase64}
+        onExitToWorkspace={() => {
+          window.history.replaceState(null, '', window.location.pathname + window.location.search);
+          setPublicSnapshotParams(null);
+        }}
+      />
+    );
+  }
 
   if (engine.vaultState.ready && engine.vaultState.locked) {
     return (
@@ -128,6 +207,129 @@ export default function App() {
   }
 
   const activePage = engine.activePage;
+  const splitPage =
+    splitPageId && engine.workspace.pages[splitPageId] && !engine.workspace.pages[splitPageId].isTrashed
+      ? engine.workspace.pages[splitPageId]
+      : null;
+
+  const handleToggleSplitPane = () => {
+    if (splitPage) {
+      setSplitPageId(null);
+      return;
+    }
+    const candidate = Object.values(engine.workspace.pages).find(
+      (p) => !p.isTrashed && p.id !== activePage?.id
+    );
+    if (candidate) {
+      setSplitPageId(candidate.id);
+      setActiveView('page');
+    } else if (activePage) {
+      setSplitPageId(activePage.id);
+      setActiveView('page');
+    }
+  };
+
+  const handleExecuteCommandAction = (
+    actionId: CommandActionId,
+    payload?: { targetParentId?: string | null }
+  ) => {
+    switch (actionId) {
+      case 'move': {
+        if (!activePage) return;
+        const targetId = payload?.targetParentId ?? null;
+        const ok = engine.movePageToParent(activePage.id, targetId);
+        if (ok) {
+          const destName = targetId
+            ? engine.workspace.pages[targetId]?.title || 'Selected page'
+            : 'Workspace Root';
+          showCommandToast(`Moved "${activePage.title}" → ${destName}`);
+        }
+        return;
+      }
+      case 'convert': {
+        if (!activePage) return;
+        engine.convertPageToDatabase(activePage.id);
+        setActiveView('page');
+        showCommandToast(`Converted "${activePage.title}" into a live Database`);
+        return;
+      }
+      case 'export': {
+        if (!activePage) return;
+        const md = `# ${activePage.title}\n\n${pageToMarkdown(activePage)}\n`;
+        const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${activePage.title.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'page'}.md`;
+        a.click();
+        URL.revokeObjectURL(url);
+        showCommandToast(`Exported "${activePage.title}.md"`);
+        return;
+      }
+      case 'duplicate': {
+        if (!activePage) return;
+        engine.duplicatePage(activePage.id);
+        setActiveView('page');
+        showCommandToast(`Duplicated "${activePage.title}"`);
+        return;
+      }
+      case 'trash': {
+        if (!activePage) return;
+        const name = activePage.title;
+        engine.trashPage(activePage.id);
+        showCommandToast(`Moved "${name}" to Trash`);
+        return;
+      }
+      case 'favorite': {
+        if (!activePage) return;
+        const nextFav = !activePage.isFavorite;
+        engine.updatePageMeta(activePage.id, { isFavorite: nextFav });
+        showCommandToast(nextFav ? `Starred "${activePage.title}"` : `Unstarred "${activePage.title}"`);
+        return;
+      }
+      case 'width': {
+        if (!activePage) return;
+        const nextWidth = !activePage.style.fullWidth;
+        engine.updatePageMeta(activePage.id, {
+          style: { ...activePage.style, fullWidth: nextWidth },
+        });
+        showCommandToast(nextWidth ? 'Switched to Full Width' : 'Switched to Standard Width');
+        return;
+      }
+      case 'split': {
+        handleToggleSplitPane();
+        return;
+      }
+      case 'capture': {
+        setCaptureOpen(true);
+        return;
+      }
+      case 'import': {
+        setImportOpen(true);
+        return;
+      }
+      case 'graph': {
+        setActiveView('knowledge-graph');
+        return;
+      }
+      case 'publish': {
+        if (activePage) setPublishOpen(true);
+        return;
+      }
+      case 'undo': {
+        if (engine.undo()) showCommandToast('Undid last workspace edit');
+        else showCommandToast('Nothing to undo');
+        return;
+      }
+      case 'redo': {
+        if (engine.redo()) showCommandToast('Redid workspace edit');
+        else showCommandToast('Nothing to redo');
+        return;
+      }
+      default:
+        return;
+    }
+  };
 
   const handleOpenPageAi = () => {
     if (!activePage) return;
@@ -301,6 +503,8 @@ export default function App() {
           engine.setActivePageId(id);
           setActiveView('page');
         }}
+        onSelectKnowledgeGraph={() => setActiveView('knowledge-graph')}
+        onSelectLlmWiki={() => setActiveView('llm-wiki')}
         onSelectAgentBoard={() => setActiveView('agent-board')}
         onSelectGitHubHub={() => setActiveView('github-hub')}
         onSelectEnterpriseHub={() => setActiveView('enterprise-hub')}
@@ -326,6 +530,8 @@ export default function App() {
           setSearchModalMode('search');
           setSearchOpen(true);
         }}
+        onOpenQuickCapture={() => setCaptureOpen(true)}
+        onOpenImport={() => setImportOpen(true)}
         onOpenTemplates={() => setTemplatesOpen(true)}
         onOpenOnboarding={() => setOnboardingOpen(true)}
         onOpenSettings={(tab = 'mcp') => setSettingsModal({ open: true, tab })}
@@ -343,6 +549,17 @@ export default function App() {
           collaborators={engine.collaborators}
           selfClientId={engine.selfClientId}
           displayName={engine.displayName}
+          canUndo={engine.canUndo}
+          canRedo={engine.canRedo}
+          splitActive={Boolean(splitPage)}
+          onUndo={() => {
+            if (engine.undo()) showCommandToast('Undid last workspace edit');
+          }}
+          onRedo={() => {
+            if (engine.redo()) showCommandToast('Redid workspace edit');
+          }}
+          onToggleSplit={handleToggleSplitPane}
+          onOpenPublish={() => setPublishOpen(true)}
           onChangeDisplayName={engine.setDisplayName}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
           onSelectPage={(id) => {
@@ -441,6 +658,47 @@ export default function App() {
               displayName={engine.displayName}
               onOpenSecretsVault={() => setActiveView('github-hub')}
             />
+          ) : activeView === 'knowledge-graph' ? (
+            <WorkspaceGraphView
+              pages={engine.workspace.pages}
+              activePageId={activePage?.id ?? ''}
+              onSelectPage={(pageId) => {
+                engine.setActivePageId(pageId);
+                setActiveView('page');
+              }}
+              onOpenInSplit={(pageId) => {
+                setSplitPageId(pageId);
+                setActiveView('page');
+              }}
+              onLinkUnlinkedMention={(sourcePageId, targetTitle, matchedTerm, blockId) => {
+                engine.linkUnlinkedMention(sourcePageId, targetTitle, matchedTerm, blockId);
+                showCommandToast(`Linked [[${targetTitle}]]`);
+              }}
+              onLinkAllUnlinkedMentions={(mentions) => {
+                const count = engine.linkAllUnlinkedMentions(mentions);
+                showCommandToast(`Auto-linked ${count || mentions.length} unlinked mention(s)`);
+              }}
+            />
+          ) : activeView === 'llm-wiki' ? (
+            <LlmWikiView
+              pages={engine.workspace.pages}
+              displayName={engine.displayName}
+              eventTick={engine.agentBoardEventTick}
+              onExportArticleToFolioPage={(payload) => {
+                const blocks = markdownToBlocks(payload.markdown, () => `${Date.now()}-0-wiki`).map(
+                  ({ id: _id, order: _order, hlc: _hlc, ...rest }) => rest
+                );
+                engine.createPage({
+                  title: payload.title,
+                  icon: '📚',
+                  pageType: 'page',
+                  blocks: blocks.length > 0 ? blocks : [{ type: 'paragraph', content: payload.markdown }],
+                });
+                setActiveView('page');
+                showCommandToast(`Exported "${payload.title}" to Folio Pages`);
+              }}
+              onOpenApiRegistry={() => setActiveView('api-registry')}
+            />
           ) : activeView === 'api-registry' ? (
             <ApiRegistryView
               onOpenOAuthSettings={() => setSettingsModal({ open: true, tab: 'mcp' })}
@@ -450,59 +708,154 @@ export default function App() {
               }}
             />
           ) : activePage ? (
-            <BlockEditor
-              page={activePage}
-              allPages={engine.workspace.pages}
-              editorMode={editorMode}
-              collaborators={engine.collaborators}
-              selfClientId={engine.selfClientId}
-              onFocusBlockChange={engine.setFocusedBlockId}
-              onAttachInlineDatabase={() =>
-                engine.attachInlineDatabase(activePage.id, `${activePage.title} · Database`)
+            <div
+              className={
+                splitPage
+                  ? 'grid h-full grid-cols-1 divide-y divide-black/[0.08] xl:grid-cols-2 xl:divide-x xl:divide-y-0 dark:divide-white/[0.09]'
+                  : 'h-full'
               }
-              onOpenAiForBlock={(blockId, text) =>
-                setAiPanel({
-                  open: true,
-                  task: text.trim() ? 'rephrase' : 'generate',
-                  targetBlockId: blockId,
-                  sourceText: text,
-                })
-              }
-              onUpdatePageMeta={(patch) => engine.updatePageMeta(activePage.id, patch)}
-              onAddBlock={(afterId, initial) => engine.addBlock(activePage.id, afterId, initial)}
-              onUpdateBlock={(blockId, patch) => engine.updateBlock(activePage.id, blockId, patch)}
-              onDeleteBlock={(blockId) => engine.deleteBlock(activePage.id, blockId)}
-              onMoveBlock={(blockId, targetIdx) => engine.moveBlock(activePage.id, blockId, targetIdx)}
-              onBatchDeleteBlocks={(blockIds) => engine.batchDeleteBlocks(activePage.id, blockIds)}
-              onBatchApplyStyle={(blockIds, action) =>
-                engine.batchApplyBlockStyle(activePage.id, blockIds, action)
-              }
-              onBatchMoveBlocks={(blockIds, target) =>
-                engine.batchMoveBlocks(activePage.id, blockIds, target)
-              }
-              onBatchMoveBlocksToPage={(targetPageId, blockIds) =>
-                engine.batchMoveBlocksToPage(activePage.id, targetPageId, blockIds)
-              }
-              onReplaceBlocksFromMarkdown={(md) =>
-                engine.replacePageBlocksFromMarkdown(activePage.id, md)
-              }
-              onNavigatePage={(pageId) => {
-                engine.setActivePageId(pageId);
-                setActiveView('page');
-              }}
             >
-              {activePage.database && (
-                <DatabaseView
-                  database={activePage.database}
-                  onAddRow={(initialProps) => engine.addDatabaseRow(activePage.id, initialProps)}
-                  onUpdateRow={(rowId, propId, value) =>
-                    engine.updateDatabaseRow(activePage.id, rowId, propId, value)
+              <div className={splitPage ? 'h-full overflow-y-auto' : 'h-full'}>
+                <BlockEditor
+                  page={activePage}
+                  allPages={engine.workspace.pages}
+                  editorMode={editorMode}
+                  collaborators={engine.collaborators}
+                  selfClientId={engine.selfClientId}
+                  onFocusBlockChange={engine.setFocusedBlockId}
+                  onAttachInlineDatabase={() =>
+                    engine.attachInlineDatabase(activePage.id, `${activePage.title} · Database`)
                   }
-                  onDeleteRow={(rowId) => engine.deleteDatabaseRow(activePage.id, rowId)}
-                  onAddProperty={(prop) => engine.addDatabaseProperty(activePage.id, prop)}
-                />
+                  onOpenAiForBlock={(blockId, text) =>
+                    setAiPanel({
+                      open: true,
+                      task: text.trim() ? 'rephrase' : 'generate',
+                      targetBlockId: blockId,
+                      sourceText: text,
+                    })
+                  }
+                  onUpdatePageMeta={(patch) => engine.updatePageMeta(activePage.id, patch)}
+                  onAddBlock={(afterId, initial) => engine.addBlock(activePage.id, afterId, initial)}
+                  onUpdateBlock={(blockId, patch) => engine.updateBlock(activePage.id, blockId, patch)}
+                  onDeleteBlock={(blockId) => engine.deleteBlock(activePage.id, blockId)}
+                  onMoveBlock={(blockId, targetIdx) => engine.moveBlock(activePage.id, blockId, targetIdx)}
+                  onBatchDeleteBlocks={(blockIds) => engine.batchDeleteBlocks(activePage.id, blockIds)}
+                  onBatchApplyStyle={(blockIds, action) =>
+                    engine.batchApplyBlockStyle(activePage.id, blockIds, action)
+                  }
+                  onBatchMoveBlocks={(blockIds, target) =>
+                    engine.batchMoveBlocks(activePage.id, blockIds, target)
+                  }
+                  onBatchMoveBlocksToPage={(targetPageId, blockIds) =>
+                    engine.batchMoveBlocksToPage(activePage.id, targetPageId, blockIds)
+                  }
+                  onReplaceBlocksFromMarkdown={(md) =>
+                    engine.replacePageBlocksFromMarkdown(activePage.id, md)
+                  }
+                  onNavigatePage={(pageId) => {
+                    engine.setActivePageId(pageId);
+                    setActiveView('page');
+                  }}
+                  onOpenInSplit={(pageId) => setSplitPageId(pageId)}
+                >
+                  {activePage.database && (
+                    <DatabaseView
+                      database={activePage.database}
+                      onAddRow={(initialProps) => engine.addDatabaseRow(activePage.id, initialProps)}
+                      onUpdateRow={(rowId, propId, value) =>
+                        engine.updateDatabaseRow(activePage.id, rowId, propId, value)
+                      }
+                      onDeleteRow={(rowId) => engine.deleteDatabaseRow(activePage.id, rowId)}
+                      onAddProperty={(prop) => engine.addDatabaseProperty(activePage.id, prop)}
+                    />
+                  )}
+                </BlockEditor>
+              </div>
+
+              {splitPage && (
+                <div
+                  data-testid="split-pane-right"
+                  className="flex h-full flex-col overflow-hidden bg-[#FCFCFB] dark:bg-[#171717]"
+                >
+                  <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-black/[0.07] px-3 text-xs dark:border-white/[0.08]">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <Columns2 className="h-3.5 w-3.5 shrink-0 text-[#2383E2]" />
+                      <select
+                        aria-label="Choose split pane page"
+                        data-testid="split-pane-select"
+                        value={splitPage.id}
+                        onChange={(e) => setSplitPageId(e.target.value)}
+                        className="max-w-[240px] truncate bg-transparent font-medium text-[#37352F] outline-none dark:text-[#E6E5E1]"
+                      >
+                        {Object.values(engine.workspace.pages)
+                          .filter((p) => !p.isTrashed)
+                          .map((p) => (
+                            <option
+                              key={p.id}
+                              value={p.id}
+                              className="bg-white text-[#37352F] dark:bg-[#222222] dark:text-[#E6E5E1]"
+                            >
+                              {p.icon} {p.title || 'Untitled'}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="close-split-pane-btn"
+                      onClick={() => setSplitPageId(null)}
+                      aria-label="Close split pane"
+                      className="rounded p-1 text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:hover:bg-white/[0.08] dark:hover:text-white"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <div className="flex-1 overflow-y-auto">
+                    <BlockEditor
+                      page={splitPage}
+                      allPages={engine.workspace.pages}
+                      editorMode="blocks"
+                      collaborators={engine.collaborators}
+                      selfClientId={engine.selfClientId}
+                      onAttachInlineDatabase={() =>
+                        engine.attachInlineDatabase(splitPage.id, `${splitPage.title} · Database`)
+                      }
+                      onUpdatePageMeta={(patch) => engine.updatePageMeta(splitPage.id, patch)}
+                      onAddBlock={(afterId, initial) => engine.addBlock(splitPage.id, afterId, initial)}
+                      onUpdateBlock={(blockId, patch) => engine.updateBlock(splitPage.id, blockId, patch)}
+                      onDeleteBlock={(blockId) => engine.deleteBlock(splitPage.id, blockId)}
+                      onMoveBlock={(blockId, targetIdx) => engine.moveBlock(splitPage.id, blockId, targetIdx)}
+                      onBatchDeleteBlocks={(blockIds) => engine.batchDeleteBlocks(splitPage.id, blockIds)}
+                      onBatchApplyStyle={(blockIds, action) =>
+                        engine.batchApplyBlockStyle(splitPage.id, blockIds, action)
+                      }
+                      onBatchMoveBlocks={(blockIds, target) =>
+                        engine.batchMoveBlocks(splitPage.id, blockIds, target)
+                      }
+                      onBatchMoveBlocksToPage={(targetPageId, blockIds) =>
+                        engine.batchMoveBlocksToPage(splitPage.id, targetPageId, blockIds)
+                      }
+                      onReplaceBlocksFromMarkdown={(md) =>
+                        engine.replacePageBlocksFromMarkdown(splitPage.id, md)
+                      }
+                      onNavigatePage={(pageId) => setSplitPageId(pageId)}
+                    >
+                      {splitPage.database && (
+                        <DatabaseView
+                          database={splitPage.database}
+                          onAddRow={(initialProps) => engine.addDatabaseRow(splitPage.id, initialProps)}
+                          onUpdateRow={(rowId, propId, value) =>
+                            engine.updateDatabaseRow(splitPage.id, rowId, propId, value)
+                          }
+                          onDeleteRow={(rowId) => engine.deleteDatabaseRow(splitPage.id, rowId)}
+                          onAddProperty={(prop) => engine.addDatabaseProperty(splitPage.id, prop)}
+                        />
+                      )}
+                    </BlockEditor>
+                  </div>
+                </div>
               )}
-            </BlockEditor>
+            </div>
           ) : (
             <div className="flex h-full flex-col items-center justify-center p-8 text-center">
               <p className="text-sm text-[#787774]">No active page selected.</p>
@@ -534,6 +887,7 @@ export default function App() {
         isOpen={searchOpen}
         initialMode={searchModalMode}
         pages={engine.workspace.pages}
+        activePage={activePage}
         onClose={() => setSearchOpen(false)}
         onSelectPage={(id) => {
           engine.setActivePageId(id);
@@ -545,6 +899,38 @@ export default function App() {
         }}
         onToggleDarkMode={() => setDarkMode((d) => !d)}
         onOpenSettings={(tab) => setSettingsModal({ open: true, tab })}
+        onExecuteCommand={handleExecuteCommandAction}
+      />
+
+      <NotionObsidianImportModal
+        isOpen={importOpen}
+        onClose={() => setImportOpen(false)}
+        onImportPages={(docs) => {
+          const ids = engine.importPagesBatch(docs);
+          setActiveView('page');
+          showCommandToast(`Imported ${ids.length} document${ids.length === 1 ? '' : 's'} into E2EE vault`);
+          return ids;
+        }}
+      />
+
+      <QuickCaptureModal
+        isOpen={captureOpen}
+        onClose={() => setCaptureOpen(false)}
+        onCapture={(text, mode) => engine.quickCaptureToInbox(text, mode)}
+        onOpenInbox={(inboxId) => {
+          engine.setActivePageId(inboxId);
+          setActiveView('page');
+        }}
+      />
+
+      <PublicPublishModal
+        isOpen={publishOpen}
+        page={activePage}
+        onClose={() => setPublishOpen(false)}
+        onOpenPreviewHash={(fragment) => {
+          window.location.hash = fragment;
+          setPublicSnapshotParams(parsePublicSnapshotFragment(fragment));
+        }}
       />
 
       <TemplatesModal
@@ -595,6 +981,16 @@ export default function App() {
         onClose={() => setOnboardingOpen(false)}
         onNavigate={handleGuideNavigate}
       />
+
+      {commandToast && (
+        <div
+          role="status"
+          data-testid="command-action-toast"
+          className="fixed right-5 bottom-5 z-50 rounded-lg border border-black/[0.1] bg-[#37352F] px-3.5 py-2 text-xs font-medium text-white shadow-lg dark:border-white/[0.12] dark:bg-[#E6E5E1] dark:text-[#191919]"
+        >
+          {commandToast}
+        </div>
+      )}
     </div>
   );
 }

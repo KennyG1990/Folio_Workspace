@@ -44,6 +44,38 @@ import {
 } from './src/server/secretsVault';
 import { maskSecretHint, parseWorkflowYaml } from './src/lib/folioActions';
 import {
+  computeLocalSmartContext,
+  parseAiSmartContextJson,
+} from './src/lib/smartContext';
+import {
+  decodeBase64ToText,
+  encodeUtf8ToBase64,
+  getAttachmentPreviewKind,
+  sanitizeAttachmentFileName,
+  validateAttachmentInput,
+} from './src/lib/attachments';
+import {
+  normalizeThreadTags,
+  suggestHandoffTags,
+} from './src/lib/agentAutoTag';
+import {
+  classifyStorageItems,
+  computeStorageSummary,
+  DEFAULT_LARGE_FILE_THRESHOLD_BYTES,
+  validatePruneSelection,
+} from './src/lib/storageFileManager';
+import {
+  addImmutableRawSource,
+  applyWikiLintFix,
+  executeWikiLint,
+  getWikiOverview,
+  ingestRawSourceIntoWiki,
+  mapArticle,
+  queryLlmWiki,
+  seedDefaultLlmWiki,
+  upsertWikiArticle,
+} from './src/server/llmWikiService';
+import {
   applyEnterpriseSecurityHeaders,
   createAdminLockGuard,
   createSlidingWindowRateLimiter,
@@ -142,8 +174,8 @@ if (!process.env.DATABASE_URL) {
 }
 
 const prisma = new PrismaClient();
-const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
+const PORT = isProduction ? Number(process.env.PORT || 3000) : 3000;
 
 // Ephemeral fallback secret if FOLIO_ADMIN_SECRET is unset (never hardcoded)
 const RUNTIME_SIGNING_SECRET =
@@ -342,6 +374,142 @@ async function seedDefaultDatabaseState(): Promise<void> {
   await seedDefaultEnterpriseToolkit(prisma);
   await seedDefaultDiscordBots(prisma);
   await seedInitialScheduledJobs(prisma);
+  await seedDefaultLlmWiki(prisma);
+
+  // Seed one realistic agent-attached error report on the WebSocket blocker thread if none exist yet
+  const attachmentCount = await prisma.postAttachment.count();
+  if (attachmentCount === 0) {
+    const targetThread =
+      (await prisma.agentThread.findFirst({
+        where: { title: { contains: 'WebSocket' } },
+      })) ??
+      (await prisma.agentThread.findFirst({
+        orderBy: { createdAt: 'asc' },
+      }));
+    if (targetThread) {
+      const reportText = [
+        '=== Folio Agent Diagnostic Error Report ===',
+        'Agent: codex-swe (MCP attach_file)',
+        `Thread: ${targetThread.title}`,
+        'Timestamp: 2026-11-23T04:15:22.410Z',
+        'Environment: Node v22 / SQLite WAL / CRDT LWW-HLC',
+        '',
+        'Error: SQLITE_BUSY: database is locked during parallel WebSocket reconnect',
+        '    at WorkspaceSyncEngine.flushOutbox (src/hooks/useWorkspaceEngine.ts:214:18)',
+        '    at handleSyncBatch (server.ts:742:11)',
+        '    at async WebSocket.<anonymous> (server.ts:318:7)',
+        '',
+        'Observed Telemetry:',
+        '- Concurrent writers: 4 tabs',
+        '- Retry backoff: none (immediate burst)',
+        '- Suggested fix: Enable busy_timeout=5000 + jittered 150ms outbox retry',
+      ].join('\n');
+      const contentBase64 = encodeUtf8ToBase64(reportText);
+      const rawBuf = Buffer.from(contentBase64, 'base64');
+      const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
+      await prisma.postAttachment.create({
+        data: {
+          targetType: 'thread',
+          targetId: targetThread.id,
+          fileName: 'ws-reconnect-error-report.log',
+          mimeType: 'text/plain',
+          sizeBytes: rawBuf.byteLength,
+          sha256,
+          category: 'error_report',
+          description: 'Captured stack trace and concurrency telemetry from codex-swe',
+          uploadedBy: 'codex-swe',
+          uploaderType: 'agent',
+          contentBase64,
+        },
+      });
+    }
+  }
+
+  // Seed one orphaned attachment + one large diagnostic snapshot once (never re-seed after user has pruned)
+  const priorPruneCount = await prisma.apiAuditLog.count({
+    where: { path: '/api/storage/files/prune' },
+  });
+  const totalAttachments = await prisma.postAttachment.count();
+  if (priorPruneCount === 0 && totalAttachments <= 1) {
+    const orphanExists = await prisma.postAttachment.findFirst({
+      where: { fileName: 'retired-worker-crash-dump.log' },
+    });
+    if (!orphanExists) {
+      const orphanText = [
+        '=== Retired Agent Worker Crash Dump (Orphaned Attachment) ===',
+        'Previous Parent Thread: thread_retired_worker_archive_001 (deleted during board cleanup)',
+        'Timestamp: 2026-11-19T02:14:09.104Z',
+        'Signal: SIGABRT — orphaned after thread purge; safe to securely prune.',
+        '',
+        ...Array.from({ length: 180 }, (_, idx) => `[frame ${idx}] worker_pool.dispatch(seq=${10400 + idx}) heap=${142 + (idx % 19)}MB`),
+      ].join('\n');
+      const contentBase64 = encodeUtf8ToBase64(orphanText);
+      const rawBuf = Buffer.from(contentBase64, 'base64');
+      const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
+      await prisma.postAttachment.create({
+        data: {
+          targetType: 'thread',
+          targetId: 'thread_retired_worker_archive_001',
+          fileName: 'retired-worker-crash-dump.log',
+          mimeType: 'text/plain',
+          sizeBytes: rawBuf.byteLength,
+          sha256,
+          category: 'error_report',
+          description: 'Orphaned crash log left behind by a deleted worker handoff thread',
+          uploadedBy: 'codex-swe',
+          uploaderType: 'agent',
+          contentBase64,
+        },
+      });
+    }
+
+    const largeExists = await prisma.postAttachment.findFirst({
+      where: { fileName: 'crdt-heap-profile-snapshot.json' },
+    });
+    if (!largeExists) {
+      const targetThread = await prisma.agentThread.findFirst({
+        orderBy: { createdAt: 'asc' },
+      });
+      if (targetThread) {
+        const samples = Array.from({ length: 420 }, (_, i) => ({
+          seq: 50000 + i,
+          entityId: `page_snapshot_${i % 12}`,
+          heapKb: 4096 + (i * 37) % 1024,
+          walFrames: 120 + (i % 45),
+          hlc: `2026-11-22T14:${String(i % 60).padStart(2, '0')}:00.000Z-0001-nodeA`,
+        }));
+        const largeJson = JSON.stringify(
+          {
+            profile: 'folio-crdt-compaction-benchmark',
+            generatedBy: 'claude-architect',
+            nodeVersion: 'v22.x',
+            sampleCount: samples.length,
+            samples,
+          },
+          null,
+          2
+        );
+        const contentBase64 = encodeUtf8ToBase64(largeJson);
+        const rawBuf = Buffer.from(contentBase64, 'base64');
+        const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
+        await prisma.postAttachment.create({
+          data: {
+            targetType: 'thread',
+            targetId: targetThread.id,
+            fileName: 'crdt-heap-profile-snapshot.json',
+            mimeType: 'application/json',
+            sizeBytes: rawBuf.byteLength,
+            sha256,
+            category: 'data',
+            description: 'Large CRDT heap profile capture attached for compaction benchmarking',
+            uploadedBy: 'claude-architect',
+            uploaderType: 'agent',
+            contentBase64,
+          },
+        });
+      }
+    }
+  }
 }
 
 async function bootstrapServer() {
@@ -933,6 +1101,759 @@ async function bootstrapServer() {
     res.json(result.data);
   });
 
+  const smartContextSchema = z.object({
+    pageTitle: z.string().max(240).default('Untitled'),
+    currentBlockType: z.string().max(40).default('paragraph'),
+    currentContent: z.string().max(4000).optional(),
+    currentBlockText: z.string().max(4000).optional(),
+    previousBlocks: z
+      .array(
+        z.object({
+          type: z.string().max(40),
+          content: z.string().max(600),
+        })
+      )
+      .max(8)
+      .optional(),
+    precedingBlocks: z
+      .array(
+        z.object({
+          type: z.string().max(40),
+          content: z.string().max(600),
+        })
+      )
+      .max(8)
+      .optional(),
+    useAi: z.boolean().default(false),
+    providerOverride: z.string().max(40).optional(),
+  });
+
+  app.post('/api/ai/smart-context', async (req, res) => {
+    const parsed = smartContextSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid smart-context request payload.' });
+      return;
+    }
+
+    const {
+      pageTitle,
+      currentBlockType,
+      currentContent,
+      currentBlockText,
+      previousBlocks,
+      precedingBlocks,
+      useAi,
+      providerOverride,
+    } = parsed.data;
+
+    const resolvedContent = currentContent ?? currentBlockText ?? '';
+    const resolvedPrev = previousBlocks ?? precedingBlocks ?? [];
+
+    const localSuggestions = computeLocalSmartContext({
+      pageTitle,
+      currentBlockType: currentBlockType as Parameters<typeof computeLocalSmartContext>[0]['currentBlockType'],
+      currentContent: resolvedContent,
+      previousBlocks: resolvedPrev.map((b) => ({
+        type: b.type as Parameters<typeof computeLocalSmartContext>[0]['currentBlockType'],
+        content: b.content,
+      })),
+    });
+
+    if (!useAi) {
+      res.json({
+        source: 'local',
+        providerUsed: 'local-heuristic',
+        suggestions: localSuggestions,
+      });
+      return;
+    }
+
+    const contextSummary = [
+      `Page title: ${pageTitle}`,
+      ...resolvedPrev.slice(-4).map((b, i) => `Prev[${i + 1}] (${b.type}): ${b.content.slice(0, 180)}`),
+      `Current (${currentBlockType}): ${resolvedContent.slice(0, 600)}`,
+    ].join('\n');
+
+    const prompt = [
+      'Return ONLY a strict JSON object {"suggestions":[...]} (no markdown fences) with 3 logical next-block suggestions for a block editor.',
+      'Allowed blockType values: paragraph, heading1, heading2, heading3, bulleted_list, numbered_list, todo, toggle, quote, callout, code, divider, database.',
+      'Each item must have: blockType, label (max 32 chars), reason (max 70 chars), starterContent (optional short starter text), language (only for code), icon (optional single emoji for callout).',
+    ].join(' ');
+
+    const aiRes = await runAiAssist(prisma, {
+      taskType: 'generate',
+      providerOverride: providerOverride as AiProviderId | undefined,
+      prompt,
+      text: contextSummary,
+    });
+
+    if (aiRes.ok) {
+      const parsedAi = parseAiSmartContextJson(
+        aiRes.data.output,
+        `${aiRes.data.providerUsed}`
+      );
+      if (parsedAi.length > 0) {
+        res.json({
+          source: 'ai',
+          providerUsed: aiRes.data.providerUsed,
+          modelUsed: aiRes.data.modelUsed,
+          suggestions: parsedAi,
+        });
+        return;
+      }
+    }
+
+    res.json({
+      source: 'local-fallback',
+      providerUsed: 'local-heuristic',
+      fallbackReason: aiRes.ok ? 'Could not parse AI JSON response' : aiRes.error,
+      suggestions: localSuggestions,
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 4B. ZERO-KNOWLEDGE ENCRYPTED PUBLIC SNAPSHOTS
+  // Decryption keys NEVER touch this server; they live strictly in URL #hash.
+  // ---------------------------------------------------------------------------
+  const ALLOWED_SNAPSHOT_EXPIRY_HOURS = new Set([0, 24, 168, 720]);
+
+  const createPublicSnapshotSchema = z.object({
+    titleHint: z.string().trim().max(120).optional().default('Encrypted Folio Page'),
+    ciphertextB64: z.string().min(16).max(512_000),
+    ivB64: z.string().min(8).max(64),
+    expiresInHours: z.number().int().default(168),
+  });
+
+  app.post('/api/public-snapshots', async (req, res) => {
+    const startMs = Date.now();
+    const parsed = createPublicSnapshotSchema.safeParse(req.body || {});
+    if (!parsed.success || !ALLOWED_SNAPSHOT_EXPIRY_HOURS.has(parsed.data.expiresInHours)) {
+      res.status(400).json({
+        error: 'Invalid encrypted snapshot payload or unsupported expiration window.',
+      });
+      return;
+    }
+
+    const slug = `pub_${crypto.randomBytes(9).toString('base64url')}`;
+    const expiresAt =
+      parsed.data.expiresInHours > 0
+        ? new Date(Date.now() + parsed.data.expiresInHours * 3600 * 1000)
+        : null;
+
+    const created = await prisma.publicEncryptedSnapshot.create({
+      data: {
+        slug,
+        titleHint: parsed.data.titleHint || 'Encrypted Folio Page',
+        ciphertextB64: parsed.data.ciphertextB64,
+        ivB64: parsed.data.ivB64,
+        expiresAt,
+      },
+    });
+
+    await recordAudit(
+      'workspace',
+      'POST',
+      '/api/public-snapshots',
+      201,
+      startMs,
+      `Published zero-knowledge snapshot ${slug}`
+    );
+
+    res.status(201).json({
+      snapshot: {
+        id: created.id,
+        slug: created.slug,
+        titleHint: created.titleHint,
+        expiresAt: created.expiresAt?.toISOString() ?? null,
+        viewCount: created.viewCount,
+        createdAt: created.createdAt.toISOString(),
+      },
+    });
+  });
+
+  app.get('/api/public-snapshots/:slug', async (req, res) => {
+    const slug = String(req.params.slug || '').trim();
+    if (!/^pub_[A-Za-z0-9_-]{6,40}$/.test(slug)) {
+      res.status(400).json({ error: 'Invalid snapshot slug format.' });
+      return;
+    }
+
+    const found = await prisma.publicEncryptedSnapshot.findUnique({ where: { slug } });
+    if (!found) {
+      res.status(404).json({ error: 'Encrypted snapshot not found or already revoked.' });
+      return;
+    }
+
+    if (found.expiresAt && found.expiresAt.getTime() < Date.now()) {
+      res.status(410).json({ error: 'This encrypted public link has expired.' });
+      return;
+    }
+
+    const updated = await prisma.publicEncryptedSnapshot.update({
+      where: { slug },
+      data: { viewCount: { increment: 1 } },
+    });
+
+    res.json({
+      snapshot: {
+        slug: updated.slug,
+        titleHint: updated.titleHint,
+        ciphertextB64: updated.ciphertextB64,
+        ivB64: updated.ivB64,
+        expiresAt: updated.expiresAt?.toISOString() ?? null,
+        viewCount: updated.viewCount,
+        createdAt: updated.createdAt.toISOString(),
+      },
+    });
+  });
+
+  app.delete('/api/public-snapshots/:slug', async (req, res) => {
+    const startMs = Date.now();
+    const slug = String(req.params.slug || '').trim();
+    if (!/^pub_[A-Za-z0-9_-]{6,40}$/.test(slug)) {
+      res.status(400).json({ error: 'Invalid snapshot slug format.' });
+      return;
+    }
+
+    const existing = await prisma.publicEncryptedSnapshot.findUnique({ where: { slug } });
+    if (!existing) {
+      res.status(404).json({ error: 'Snapshot not found.' });
+      return;
+    }
+
+    await prisma.publicEncryptedSnapshot.delete({ where: { slug } });
+    await recordAudit(
+      'workspace',
+      'DELETE',
+      `/api/public-snapshots/${slug}`,
+      200,
+      startMs,
+      `Revoked zero-knowledge snapshot ${slug}`
+    );
+    res.json({ revoked: true, slug });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 4C. POST & AGENT BOARD FILE ATTACHMENTS (ONLINE + OFFLINE SYNC + AGENTS)
+  // ---------------------------------------------------------------------------
+  const createAttachmentSchema = z.object({
+    clientTempId: z.string().trim().max(128).optional().nullable(),
+    targetType: z.enum(['thread', 'message', 'page']),
+    targetId: z.string().trim().min(1).max(128),
+    fileName: z.string().trim().min(1).max(240),
+    mimeType: z.string().trim().max(120).optional(),
+    category: z
+      .enum(['error_report', 'log', 'diff', 'screenshot', 'data', 'file'])
+      .optional(),
+    description: z.string().trim().max(400).optional().default(''),
+    uploadedBy: z.string().trim().min(1).max(80).optional().default('workspace-user'),
+    uploaderType: z.enum(['user', 'agent']).optional().default('user'),
+    contentBase64: z.string().optional(),
+    textContent: z.string().optional(),
+  });
+
+  function serializeAttachmentMeta(row: {
+    id: string;
+    clientTempId: string | null;
+    targetType: string;
+    targetId: string;
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    sha256: string;
+    category: string;
+    description: string;
+    uploadedBy: string;
+    uploaderType: string;
+    createdAt: Date;
+  }) {
+    return {
+      id: row.id,
+      clientTempId: row.clientTempId,
+      targetType: row.targetType,
+      targetId: row.targetId,
+      fileName: row.fileName,
+      mimeType: row.mimeType,
+      sizeBytes: row.sizeBytes,
+      sha256: row.sha256,
+      category: row.category,
+      description: row.description,
+      uploadedBy: row.uploadedBy,
+      uploaderType: row.uploaderType === 'agent' ? 'agent' : 'user',
+      createdAt: row.createdAt.toISOString(),
+      syncState: 'synced' as const,
+    };
+  }
+
+  app.get('/api/attachments', async (req, res) => {
+    const targetType = typeof req.query.targetType === 'string' ? req.query.targetType.trim() : '';
+    const targetId = typeof req.query.targetId === 'string' ? req.query.targetId.trim() : '';
+
+    if (targetType && !['thread', 'message', 'page'].includes(targetType)) {
+      res.status(400).json({ error: 'Invalid targetType filter.' });
+      return;
+    }
+
+    const where: Record<string, string> = {};
+    if (targetType) where.targetType = targetType;
+    if (targetId) where.targetId = targetId;
+
+    const rows = await prisma.postAttachment.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+      select: {
+        id: true,
+        clientTempId: true,
+        targetType: true,
+        targetId: true,
+        fileName: true,
+        mimeType: true,
+        sizeBytes: true,
+        sha256: true,
+        category: true,
+        description: true,
+        uploadedBy: true,
+        uploaderType: true,
+        createdAt: true,
+      },
+    });
+
+    res.json({ attachments: rows.map(serializeAttachmentMeta) });
+  });
+
+  const inFlightAttachmentTempIds = new Map<string, Promise<ReturnType<typeof serializeAttachmentMeta>>>();
+
+  app.post('/api/attachments', async (req, res) => {
+    const startMs = Date.now();
+    const parsed = createAttachmentSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid attachment payload.', details: parsed.error.flatten() });
+      return;
+    }
+
+    const validated = validateAttachmentInput({
+      targetType: parsed.data.targetType,
+      targetId: parsed.data.targetId,
+      fileName: parsed.data.fileName,
+      mimeType: parsed.data.mimeType,
+      contentBase64: parsed.data.contentBase64,
+      textContent: parsed.data.textContent,
+      category: parsed.data.category,
+    });
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    const dedupKey = parsed.data.clientTempId
+      ? `${validated.targetType}:${validated.targetId}:${parsed.data.clientTempId}`
+      : null;
+
+    // Wait on concurrent in-flight upload for the same offline clientTempId
+    if (dedupKey && inFlightAttachmentTempIds.has(dedupKey)) {
+      const existingMeta = await inFlightAttachmentTempIds.get(dedupKey)!;
+      res.status(200).json({ attachment: existingMeta, deduplicated: true });
+      return;
+    }
+
+    // Idempotent offline sync deduplication via clientTempId
+    if (parsed.data.clientTempId) {
+      const existing = await prisma.postAttachment.findFirst({
+        where: {
+          clientTempId: parsed.data.clientTempId,
+          targetType: validated.targetType,
+          targetId: validated.targetId,
+        },
+        select: {
+          id: true,
+          clientTempId: true,
+          targetType: true,
+          targetId: true,
+          fileName: true,
+          mimeType: true,
+          sizeBytes: true,
+          sha256: true,
+          category: true,
+          description: true,
+          uploadedBy: true,
+          uploaderType: true,
+          createdAt: true,
+        },
+      });
+      if (existing) {
+        res.status(200).json({ attachment: serializeAttachmentMeta(existing), deduplicated: true });
+        return;
+      }
+    }
+
+    const createTask = (async () => {
+      const rawBuf = Buffer.from(validated.contentBase64, 'base64');
+      const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
+
+      const created = await prisma.postAttachment.create({
+        data: {
+          clientTempId: parsed.data.clientTempId ?? null,
+          targetType: validated.targetType,
+          targetId: validated.targetId,
+          fileName: validated.fileName,
+          mimeType: validated.mimeType,
+          sizeBytes: rawBuf.byteLength,
+          sha256,
+          category: validated.category,
+          description: parsed.data.description,
+          uploadedBy: parsed.data.uploadedBy,
+          uploaderType: parsed.data.uploaderType,
+          contentBase64: validated.contentBase64,
+        },
+        select: {
+          id: true,
+          clientTempId: true,
+          targetType: true,
+          targetId: true,
+          fileName: true,
+          mimeType: true,
+          sizeBytes: true,
+          sha256: true,
+          category: true,
+          description: true,
+          uploadedBy: true,
+          uploaderType: true,
+          createdAt: true,
+        },
+      });
+
+      broadcastAgentBoardEvent({
+        action: 'attachment:created',
+        targetType: created.targetType,
+        targetId: created.targetId,
+        attachmentId: created.id,
+      });
+
+      await recordAudit(
+        created.uploaderType === 'agent' ? created.uploadedBy : 'workspace',
+        'POST',
+        '/api/attachments',
+        201,
+        startMs,
+        `Attached ${created.fileName} (${created.category}) to ${created.targetType}:${created.targetId}`
+      );
+
+      return serializeAttachmentMeta(created);
+    })();
+
+    if (dedupKey) {
+      inFlightAttachmentTempIds.set(dedupKey, createTask);
+    }
+
+    try {
+      const serialized = await createTask;
+      res.status(201).json({ attachment: serialized });
+    } finally {
+      if (dedupKey) {
+        inFlightAttachmentTempIds.delete(dedupKey);
+      }
+    }
+  });
+
+  app.get('/api/attachments/:id/content', async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const row = await prisma.postAttachment.findUnique({ where: { id } });
+    if (!row) {
+      res.status(404).json({ error: 'Attachment not found.' });
+      return;
+    }
+
+    const previewKind = getAttachmentPreviewKind(row.fileName, row.mimeType);
+    if (previewKind === 'text') {
+      const { text, truncated } = decodeBase64ToText(row.contentBase64, 120_000);
+      res.json({
+        id: row.id,
+        fileName: row.fileName,
+        mimeType: row.mimeType,
+        previewKind,
+        text,
+        truncated,
+        contentBase64: row.sizeBytes <= 512 * 1024 ? row.contentBase64 : undefined,
+      });
+      return;
+    }
+
+    if (previewKind === 'image') {
+      res.json({
+        id: row.id,
+        fileName: row.fileName,
+        mimeType: row.mimeType,
+        previewKind,
+        contentBase64: row.contentBase64,
+      });
+      return;
+    }
+
+    res.json({
+      id: row.id,
+      fileName: row.fileName,
+      mimeType: row.mimeType,
+      previewKind: 'none',
+    });
+  });
+
+  app.get('/api/attachments/:id/download', async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const row = await prisma.postAttachment.findUnique({ where: { id } });
+    if (!row) {
+      res.status(404).json({ error: 'Attachment not found.' });
+      return;
+    }
+
+    const safeName = sanitizeAttachmentFileName(row.fileName);
+    const rawBuf = Buffer.from(row.contentBase64, 'base64');
+
+    // Enforce strict download sandboxing so uploaded files can never execute inline
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Content-Length', String(rawBuf.byteLength));
+    res.send(rawBuf);
+  });
+
+  app.delete('/api/attachments/:id', async (req, res) => {
+    const startMs = Date.now();
+    const id = String(req.params.id || '').trim();
+    const existing = await prisma.postAttachment.findUnique({
+      where: { id },
+      select: { id: true, targetType: true, targetId: true, fileName: true },
+    });
+    if (!existing) {
+      res.status(404).json({ error: 'Attachment not found.' });
+      return;
+    }
+
+    await prisma.postAttachment.delete({ where: { id } });
+    broadcastAgentBoardEvent({
+      action: 'attachment:deleted',
+      targetType: existing.targetType,
+      targetId: existing.targetId,
+      attachmentId: existing.id,
+    });
+    await recordAudit(
+      'workspace',
+      'DELETE',
+      `/api/attachments/${id}`,
+      200,
+      startMs,
+      `Deleted attachment ${existing.fileName}`
+    );
+    res.json({ deleted: true, id });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 5C. ENTERPRISE FILE MANAGEMENT — ORPHANED, LARGE & ENCRYPTED STORAGE PRUNING
+  // ---------------------------------------------------------------------------
+  async function buildStorageAuditSnapshot(largeThresholdBytes: number) {
+    const [attachments, threads, messages, indexedPages, encryptedRecords, crdtOps] =
+      await Promise.all([
+        prisma.postAttachment.findMany({
+          orderBy: { createdAt: 'desc' },
+          select: {
+            id: true,
+            targetType: true,
+            targetId: true,
+            fileName: true,
+            mimeType: true,
+            sizeBytes: true,
+            sha256: true,
+            category: true,
+            uploadedBy: true,
+            createdAt: true,
+          },
+        }),
+        prisma.agentThread.findMany({ select: { id: true } }),
+        prisma.agentMessage.findMany({ select: { id: true } }),
+        prisma.agentDocumentIndex.findMany({ select: { id: true } }),
+        prisma.encryptedRecord.findMany({
+          select: {
+            id: true,
+            entityType: true,
+            entityId: true,
+            ciphertext: true,
+            deleted: true,
+            updatedAt: true,
+          },
+        }),
+        prisma.crdtOperation.findMany({
+          orderBy: { seq: 'desc' },
+          take: 200,
+          select: {
+            seq: true,
+            opId: true,
+            entityType: true,
+            entityId: true,
+            ciphertext: true,
+            createdAt: true,
+          },
+        }),
+      ]);
+
+    // Union of live non-deleted encrypted pages AND agent-indexed pages so private E2EE pages are NEVER flagged orphaned
+    const livePageIds = new Set<string>();
+    const liveSnapshotByEntity = new Map<string, number>();
+    for (const p of indexedPages) livePageIds.add(p.id);
+    for (const rec of encryptedRecords) {
+      if (!rec.deleted) {
+        if (rec.entityType === 'page') livePageIds.add(rec.entityId);
+        liveSnapshotByEntity.set(`${rec.entityType}:${rec.entityId}`, rec.updatedAt.getTime());
+      }
+    }
+
+    // Identify superseded CRDT deltas older than the latest encrypted snapshot (at least 10m older)
+    const staleCrdtOps = crdtOps.filter((op) => {
+      const snapMs = liveSnapshotByEntity.get(`${op.entityType}:${op.entityId}`);
+      if (!snapMs) return false;
+      return op.createdAt.getTime() < snapMs - 10 * 60_000;
+    });
+
+    const items = classifyStorageItems({
+      attachments,
+      liveThreadIds: threads.map((t) => t.id),
+      liveMessageIds: messages.map((m) => m.id),
+      livePageIds,
+      encryptedRecords,
+      staleCrdtOps,
+      largeThresholdBytes,
+    });
+
+    const summary = computeStorageSummary(items, largeThresholdBytes);
+    return {
+      scannedAt: new Date().toISOString(),
+      largeThresholdBytes,
+      summary,
+      items,
+    };
+  }
+
+  app.get('/api/storage/files', async (req, res) => {
+    const rawKb = Number(req.query.largeThresholdKb);
+    const thresholdKb = Number.isFinite(rawKb)
+      ? Math.max(4, Math.min(10_240, Math.round(rawKb)))
+      : Math.round(DEFAULT_LARGE_FILE_THRESHOLD_BYTES / 1024);
+    const snapshot = await buildStorageAuditSnapshot(thresholdKb * 1024);
+    res.json(snapshot);
+  });
+
+  const pruneStorageSchema = z.object({
+    items: z
+      .array(
+        z.object({
+          id: z.string().min(1).max(120),
+          itemType: z.enum([
+            'attachment',
+            'encrypted_tombstone',
+            'encrypted_live',
+            'crdt_delta',
+            'local_cache',
+          ]),
+        })
+      )
+      .min(1)
+      .max(200),
+    confirmPrune: z.literal(true),
+    largeThresholdKb: z.number().int().min(4).max(10_240).optional(),
+  });
+
+  app.post('/api/storage/files/prune', adminLockGuard, async (req, res) => {
+    const startMs = Date.now();
+    const parsed = pruneStorageSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid storage prune request. Explicit confirmPrune: true and valid item IDs are required.',
+        details: parsed.error.flatten(),
+      });
+      return;
+    }
+
+    const thresholdBytes = (parsed.data.largeThresholdKb ?? 32) * 1024;
+    const before = await buildStorageAuditSnapshot(thresholdBytes);
+    const serverSideRequested = parsed.data.items.filter((i) => i.itemType !== 'local_cache');
+    const validated = validatePruneSelection(serverSideRequested, before.items);
+
+    const totalDeletable =
+      validated.attachmentIds.length +
+      validated.encryptedTombstoneIds.length +
+      validated.crdtDeltaOpIds.length;
+
+    if (totalDeletable === 0) {
+      res.status(400).json({
+        error:
+          validated.rejected[0]?.reason ||
+          'No eligible prunable files found in selection.',
+        rejectedIds: validated.rejected,
+      });
+      return;
+    }
+
+    await prisma.$transaction(async (tx) => {
+      if (validated.attachmentIds.length > 0) {
+        await tx.postAttachment.deleteMany({
+          where: { id: { in: validated.attachmentIds } },
+        });
+      }
+      if (validated.encryptedTombstoneIds.length > 0) {
+        // SQL-level safety predicate: ONLY delete soft-deleted tombstones
+        await tx.encryptedRecord.deleteMany({
+          where: {
+            id: { in: validated.encryptedTombstoneIds },
+            deleted: true,
+          },
+        });
+      }
+      if (validated.crdtDeltaOpIds.length > 0) {
+        await tx.crdtOperation.deleteMany({
+          where: { opId: { in: validated.crdtDeltaOpIds } },
+        });
+      }
+    });
+
+    const prunedIds = [
+      ...validated.attachmentIds,
+      ...validated.encryptedTombstoneIds,
+      ...validated.crdtDeltaOpIds,
+    ];
+    const auditHash = crypto
+      .createHash('sha256')
+      .update(
+        JSON.stringify({
+          at: new Date().toISOString(),
+          prunedIds,
+          bytesReclaimed: validated.estimatedBytesReclaimed,
+        })
+      )
+      .digest('hex')
+      .slice(0, 16);
+
+    await recordAudit(
+      'workspace-admin',
+      'POST',
+      '/api/storage/files/prune',
+      200,
+      startMs,
+      `Securely pruned ${prunedIds.length} storage object(s), reclaimed ${validated.estimatedBytesReclaimed} bytes (audit:${auditHash})`
+    );
+
+    const after = await buildStorageAuditSnapshot(thresholdBytes);
+    res.json({
+      prunedCount: prunedIds.length,
+      skippedCount: validated.rejected.length,
+      bytesReclaimed: validated.estimatedBytesReclaimed,
+      auditHash,
+      prunedIds,
+      rejectedIds: validated.rejected,
+      summary: after.summary,
+    });
+  });
+
   // ---------------------------------------------------------------------------
   // 5. SWE MULTI-AGENT COMMUNICATION & HANDOFF BOARD (UI + OAUTH REST + WS)
   // ---------------------------------------------------------------------------
@@ -992,6 +1913,7 @@ async function bootstrapServer() {
       agent: req.query.agent ? String(req.query.agent) : undefined,
       awaiting: req.query.awaiting ? String(req.query.awaiting) : undefined,
       verdict: req.query.verdict ? String(req.query.verdict) : undefined,
+      tag: req.query.tag ? String(req.query.tag) : undefined,
       includeArchived: req.query.includeArchived === 'true',
       q: req.query.q ? String(req.query.q) : undefined,
     });
@@ -1025,6 +1947,8 @@ async function bootstrapServer() {
     linkedPageId: z.string().nullable().optional(),
     gitBranch: z.string().max(120).nullable().optional(),
     filePaths: z.array(z.string().max(200)).default([]),
+    tags: z.array(z.string().max(32)).max(8).optional(),
+    autoTag: z.boolean().default(true),
     reproSteps: z.string().max(4000).nullable().optional(),
     acceptanceCriteria: z.string().max(4000).nullable().optional(),
     bodyMarkdown: z.string().min(1).max(40000),
@@ -1037,6 +1961,25 @@ async function bootstrapServer() {
       return;
     }
     const d = parsed.data;
+    const explicitTags = normalizeThreadTags(d.tags ?? []);
+    const autoSuggestedTags =
+      explicitTags.length === 0 && d.autoTag !== false
+        ? suggestHandoffTags({
+            title: d.title,
+            summary: d.bodyMarkdown.slice(0, 280),
+            kind: d.kind,
+            priority: d.priority,
+            reproSteps: d.reproSteps,
+            acceptanceCriteria: d.acceptanceCriteria,
+            gitBranch: d.gitBranch,
+            filePaths: d.filePaths,
+            messages: [d.bodyMarkdown],
+          })
+            .slice(0, 3)
+            .map((s) => s.tag)
+        : [];
+    const finalTags = explicitTags.length > 0 ? explicitTags : autoSuggestedTags;
+
     const created = await prisma.agentThread.create({
       data: {
         channelId: d.channelId,
@@ -1056,6 +1999,7 @@ async function bootstrapServer() {
         linkedPageId: d.linkedPageId || null,
         gitBranch: d.gitBranch || null,
         filePathsJson: JSON.stringify(d.filePaths),
+        tagsJson: JSON.stringify(finalTags),
         reproSteps: d.reproSteps || null,
         acceptanceCriteria: d.acceptanceCriteria || null,
         summary: d.bodyMarkdown.slice(0, 280),
@@ -1169,6 +2113,7 @@ async function bootstrapServer() {
       archived: z.boolean().optional(),
       priority: z.enum(['critical', 'high', 'medium', 'low']).optional(),
       summary: z.string().max(2000).optional(),
+      tags: z.array(z.string().max(32)).max(8).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -1192,6 +2137,9 @@ async function bootstrapServer() {
         ...(parsed.data.archived !== undefined ? { archivedAt: parsed.data.archived ? new Date() : null } : {}),
         ...(parsed.data.priority !== undefined ? { priority: parsed.data.priority } : {}),
         ...(parsed.data.summary !== undefined ? { summary: parsed.data.summary } : {}),
+        ...(parsed.data.tags !== undefined
+          ? { tagsJson: JSON.stringify(normalizeThreadTags(parsed.data.tags)) }
+          : {}),
       },
     });
     broadcastAgentBoardEvent({ action: 'thread:updated', threadId: updated.id });
@@ -1211,6 +2159,94 @@ async function bootstrapServer() {
       }).catch(() => null);
     }
     res.json({ thread: detail });
+  });
+
+  // Scan a single thread's messages + metadata for auto-tag suggestions (optionally apply them)
+  app.post('/api/agents/threads/:id/auto-tag', async (req, res) => {
+    const apply = req.body?.apply === true;
+    const detail = await getAgentThreadDetail(prisma, req.params.id);
+    if (!detail) {
+      res.status(404).json({ error: 'Handoff thread not found' });
+      return;
+    }
+    const suggestions = suggestHandoffTags({
+      title: detail.title,
+      summary: detail.summary,
+      kind: detail.kind,
+      priority: detail.priority,
+      reproSteps: detail.reproSteps,
+      acceptanceCriteria: detail.acceptanceCriteria,
+      gitBranch: detail.gitBranch,
+      filePaths: detail.filePaths,
+      messages: (detail.messages ?? []).map((m) => m.bodyMarkdown),
+    });
+
+    if (apply && suggestions.length > 0) {
+      const merged = normalizeThreadTags([
+        ...detail.tags,
+        ...suggestions.slice(0, 3).map((s) => s.tag),
+      ]);
+      await prisma.agentThread.update({
+        where: { id: detail.id },
+        data: { tagsJson: JSON.stringify(merged) },
+      });
+      broadcastAgentBoardEvent({ action: 'thread:updated', threadId: detail.id });
+      const refreshed = await getAgentThreadDetail(prisma, detail.id);
+      res.json({ thread: refreshed, suggestions, appliedTags: merged });
+      return;
+    }
+
+    res.json({ thread: detail, suggestions, appliedTags: detail.tags });
+  });
+
+  // Batch scan & auto-tag all active threads on the board
+  app.post('/api/agents/auto-tag-all', async (_req, res) => {
+    const activeThreads = await prisma.agentThread.findMany({
+      where: { archivedAt: null },
+      include: { messages: { select: { bodyMarkdown: true } } },
+    });
+    let updatedCount = 0;
+    for (const t of activeThreads) {
+      let existingTags: string[] = [];
+      try {
+        existingTags = normalizeThreadTags(JSON.parse(t.tagsJson || '[]'));
+      } catch {
+        existingTags = [];
+      }
+      let filePaths: string[] = [];
+      try {
+        filePaths = JSON.parse(t.filePathsJson || '[]');
+      } catch {
+        filePaths = [];
+      }
+      const suggestions = suggestHandoffTags({
+        title: t.title,
+        summary: t.summary,
+        kind: t.kind,
+        priority: t.priority,
+        reproSteps: t.reproSteps,
+        acceptanceCriteria: t.acceptanceCriteria,
+        gitBranch: t.gitBranch,
+        filePaths,
+        messages: t.messages.map((m) => m.bodyMarkdown),
+      });
+      const merged = normalizeThreadTags([
+        ...existingTags,
+        ...suggestions.slice(0, 2).map((s) => s.tag),
+      ]);
+      if (merged.length !== existingTags.length) {
+        await prisma.agentThread.update({
+          where: { id: t.id },
+          data: { tagsJson: JSON.stringify(merged) },
+        });
+        updatedCount += 1;
+      }
+    }
+    if (updatedCount > 0) {
+      broadcastAgentBoardEvent({ action: 'board:autotagged' });
+    }
+    const threads = await listAgentThreads(prisma, {});
+    res.json({ updatedCount, threads });
   });
 
   app.post('/api/agents/threads/:id/link-github', async (req, res) => {
@@ -2108,6 +3144,128 @@ async function bootstrapServer() {
         properties: { workflowId: { type: 'string' }, slug: { type: 'string' } },
       },
     },
+    {
+      name: 'attach_file',
+      description:
+        'Attach an error report, log, stack trace, diff, JSON dump, or base64 file to an Agent Board thread, message, or workspace page.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          targetType: { type: 'string', enum: ['thread', 'message', 'page'] },
+          targetId: { type: 'string' },
+          fileName: { type: 'string' },
+          category: {
+            type: 'string',
+            enum: ['error_report', 'log', 'diff', 'screenshot', 'data', 'file'],
+          },
+          description: { type: 'string' },
+          textContent: { type: 'string' },
+          contentBase64: { type: 'string' },
+          mimeType: { type: 'string' },
+          uploadedBy: { type: 'string' },
+        },
+        required: ['targetType', 'targetId', 'fileName'],
+      },
+    },
+    {
+      name: 'list_attachments',
+      description: 'List all files and error reports attached to a board thread, message, or page.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          targetType: { type: 'string', enum: ['thread', 'message', 'page'] },
+          targetId: { type: 'string' },
+        },
+        required: ['targetType', 'targetId'],
+      },
+    },
+    {
+      name: 'read_attachment',
+      description: 'Read the decoded text contents of an attached error report, log, diff, or JSON file.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          attachmentId: { type: 'string' },
+        },
+        required: ['attachmentId'],
+      },
+    },
+    {
+      name: 'wiki_read_schema',
+      description: 'Read the Karpathy LLM Wiki AGENTS.md / SCHEMA.md instructions governing how agents ingest, link, query, and lint the workspace wiki.',
+      inputSchema: { type: 'object', properties: {} },
+    },
+    {
+      name: 'wiki_read_index',
+      description: 'Read the auto-maintained Karpathy LLM Wiki index.md catalog before selecting specific wiki articles to read.',
+      inputSchema: { type: 'object', properties: {} },
+    },
+    {
+      name: 'wiki_list_sources',
+      description: 'List immutable Layer-1 raw/ sources (read-only ground truth) with SHA-256 hashes, ingestion status, and prompt-injection flags.',
+      inputSchema: { type: 'object', properties: {} },
+    },
+    {
+      name: 'wiki_get_article',
+      description: 'Read a single compiled wiki/ Markdown article by slug, including its outbound [[links]] and cited raw sources.',
+      inputSchema: {
+        type: 'object',
+        properties: { slug: { type: 'string' } },
+        required: ['slug'],
+      },
+    },
+    {
+      name: 'wiki_ingest_source',
+      description: 'Compile an immutable raw/ source (by sourceSlug or sourceId) into a source_summary wiki article, cross-link touched concept pages, update index.md, and append to log.md.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          sourceSlug: { type: 'string' },
+          sourceId: { type: 'string' },
+          useAi: { type: 'boolean' },
+        },
+      },
+    },
+    {
+      name: 'wiki_upsert_article',
+      description: 'Create or update a compiled Layer-2 wiki/ article (concept, entity, synthesis, comparison, overview). Raw sources remain strictly immutable.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          slug: { type: 'string' },
+          title: { type: 'string' },
+          category: { type: 'string', enum: ['overview', 'concept', 'entity', 'source_summary', 'synthesis', 'comparison'] },
+          summary: { type: 'string' },
+          bodyMarkdown: { type: 'string' },
+          tags: { type: 'array', items: { type: 'string' } },
+          sourceSlugs: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['title', 'bodyMarkdown'],
+      },
+    },
+    {
+      name: 'wiki_query',
+      description: 'Query the compiled LLM Wiki using index.md + relevant articles, optionally compounding the cited answer back into wiki/ (saveToWiki=true).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          question: { type: 'string' },
+          saveToWiki: { type: 'boolean' },
+          articleTitle: { type: 'string' },
+        },
+        required: ['question'],
+      },
+    },
+    {
+      name: 'wiki_lint',
+      description: 'Run the deterministic Karpathy Wiki Lint audit detecting orphan articles, broken [[links]], missing concept pages, unlinked cross-references, and contradictions.',
+      inputSchema: { type: 'object', properties: {} },
+    },
+    {
+      name: 'wiki_read_log',
+      description: 'Read the append-only chronological Karpathy LLM Wiki log.md.',
+      inputSchema: { type: 'object', properties: {} },
+    },
   ];
 
   app.get('/api/mcp/manifest', (_req, res) => {
@@ -2243,8 +3401,12 @@ async function bootstrapServer() {
           'run_board_clerk',
           'create_page',
           'append_markdown',
+          'attach_file',
+          'wiki_ingest_source',
+          'wiki_upsert_article',
         ]);
-        if (writeTools.has(toolName)) {
+        const isWikiCompoundWrite = toolName === 'wiki_query' && Boolean(args.saveToWiki);
+        if (writeTools.has(toolName) || isWikiCompoundWrite) {
           const isDestructive =
             (toolName === 'run_board_clerk' && String(args.mode || '') === 'execute') ||
             (toolName === 'update_handoff_thread' && Boolean(args.archived));
@@ -2369,10 +3531,27 @@ async function bootstrapServer() {
             return;
           }
           const kind = String(args.kind || 'handoff');
+          const title = String(args.title || 'Agent Handoff').slice(0, 200);
+          const bodyMarkdown = String(args.bodyMarkdown || '');
+          const filePaths = Array.isArray(args.filePaths) ? args.filePaths.map(String) : [];
+          const explicitTags = normalizeThreadTags(args.tags);
+          const autoTags =
+            explicitTags.length > 0
+              ? explicitTags
+              : suggestHandoffTags({
+                  title,
+                  kind,
+                  priority: String(args.priority || 'medium'),
+                  filePaths,
+                  messages: [bodyMarkdown],
+                })
+                  .slice(0, 3)
+                  .map((s) => s.tag);
+
           const created = await prisma.agentThread.create({
             data: {
               channelId: channel.id,
-              title: String(args.title || 'Agent Handoff').slice(0, 200),
+              title,
               kind,
               priority: String(args.priority || 'medium'),
               status: kind === 'blocker' ? 'blocked' : 'open',
@@ -2383,14 +3562,15 @@ async function bootstrapServer() {
               lastCommitSha: args.lastCommitSha ? String(args.lastCommitSha).slice(0, 64) : null,
               githubItemId: args.githubItemId ? String(args.githubItemId) : null,
               gitBranch: args.gitBranch ? String(args.gitBranch) : null,
-              filePathsJson: JSON.stringify(Array.isArray(args.filePaths) ? args.filePaths : []),
-              summary: String(args.bodyMarkdown || '').slice(0, 280),
+              filePathsJson: JSON.stringify(filePaths),
+              tagsJson: JSON.stringify(autoTags),
+              summary: bodyMarkdown.slice(0, 280),
               messages: {
                 create: {
                   senderAgent: String(args.fromAgent || auth.clientName),
                   senderProvider: auth.providerType,
                   messageType: kind === 'blocker' ? 'blocker' : 'handoff',
-                  bodyMarkdown: String(args.bodyMarkdown || ''),
+                  bodyMarkdown,
                   artifactsJson: '[]',
                 },
               },
@@ -2401,7 +3581,7 @@ async function bootstrapServer() {
           res.json({
             jsonrpc: '2.0',
             id: rpcId,
-            result: { content: [{ type: 'text', text: JSON.stringify({ created: true, threadId: created.id, title: created.title }) }] },
+            result: { content: [{ type: 'text', text: JSON.stringify({ created: true, threadId: created.id, title: created.title, tags: autoTags }) }] },
           });
           return;
         }
@@ -2677,6 +3857,192 @@ async function bootstrapServer() {
           return;
         }
 
+        if (toolName === 'attach_file') {
+          const validated = validateAttachmentInput({
+            targetType: String(args.targetType || ''),
+            targetId: String(args.targetId || ''),
+            fileName: String(args.fileName || ''),
+            mimeType: typeof args.mimeType === 'string' ? args.mimeType : undefined,
+            contentBase64: typeof args.contentBase64 === 'string' ? args.contentBase64 : undefined,
+            textContent: typeof args.textContent === 'string' ? args.textContent : undefined,
+            category: typeof args.category === 'string' ? args.category : undefined,
+          });
+          if (!validated.ok) {
+            res.json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32602, message: validated.error },
+            });
+            return;
+          }
+          const rawBuf = Buffer.from(validated.contentBase64, 'base64');
+          const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
+          const created = await prisma.postAttachment.create({
+            data: {
+              targetType: validated.targetType,
+              targetId: validated.targetId,
+              fileName: validated.fileName,
+              mimeType: validated.mimeType,
+              sizeBytes: rawBuf.byteLength,
+              sha256,
+              category: validated.category,
+              description: typeof args.description === 'string' ? args.description.slice(0, 400) : '',
+              uploadedBy:
+                typeof args.uploadedBy === 'string' && args.uploadedBy.trim()
+                  ? args.uploadedBy.trim().slice(0, 80)
+                  : auth.clientName || auth.providerType,
+              uploaderType: 'agent',
+              contentBase64: validated.contentBase64,
+            },
+            select: {
+              id: true,
+              clientTempId: true,
+              targetType: true,
+              targetId: true,
+              fileName: true,
+              mimeType: true,
+              sizeBytes: true,
+              sha256: true,
+              category: true,
+              description: true,
+              uploadedBy: true,
+              uploaderType: true,
+              createdAt: true,
+            },
+          });
+          broadcastAgentBoardEvent({
+            action: 'attachment:created',
+            targetType: created.targetType,
+            targetId: created.targetId,
+            attachmentId: created.id,
+          });
+          await recordAudit(
+            auth.providerType,
+            'POST',
+            '/api/mcp',
+            200,
+            startMs,
+            `MCP attach_file ${created.fileName} -> ${created.targetType}:${created.targetId}`
+          );
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({ attachment: serializeAttachmentMeta(created) }, null, 2),
+                },
+              ],
+            },
+          });
+          return;
+        }
+
+        if (toolName === 'list_attachments') {
+          const targetType = String(args.targetType || '').trim();
+          const targetId = String(args.targetId || '').trim();
+          if (!['thread', 'message', 'page'].includes(targetType) || !targetId) {
+            res.json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32602, message: 'Valid targetType (thread|message|page) and targetId are required.' },
+            });
+            return;
+          }
+          const rows = await prisma.postAttachment.findMany({
+            where: { targetType, targetId },
+            orderBy: { createdAt: 'desc' },
+            take: 100,
+            select: {
+              id: true,
+              clientTempId: true,
+              targetType: true,
+              targetId: true,
+              fileName: true,
+              mimeType: true,
+              sizeBytes: true,
+              sha256: true,
+              category: true,
+              description: true,
+              uploadedBy: true,
+              uploaderType: true,
+              createdAt: true,
+            },
+          });
+          await recordAudit(
+            auth.providerType,
+            'POST',
+            '/api/mcp',
+            200,
+            startMs,
+            `MCP list_attachments (${targetType}:${targetId}) -> ${rows.length}`
+          );
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify(
+                    { count: rows.length, attachments: rows.map(serializeAttachmentMeta) },
+                    null,
+                    2
+                  ),
+                },
+              ],
+            },
+          });
+          return;
+        }
+
+        if (toolName === 'read_attachment') {
+          const attachmentId = String(args.attachmentId || '').trim();
+          const row = await prisma.postAttachment.findUnique({ where: { id: attachmentId } });
+          if (!row) {
+            res.json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32004, message: 'Attachment not found.' },
+            });
+            return;
+          }
+          const previewKind = getAttachmentPreviewKind(row.fileName, row.mimeType);
+          const decoded =
+            previewKind === 'text' ? decodeBase64ToText(row.contentBase64, 120_000) : null;
+          await recordAudit(
+            auth.providerType,
+            'POST',
+            '/api/mcp',
+            200,
+            startMs,
+            `MCP read_attachment ${row.fileName}`
+          );
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify(
+                    {
+                      attachment: serializeAttachmentMeta(row),
+                      previewKind,
+                      text: decoded?.text ?? null,
+                      truncated: decoded?.truncated ?? false,
+                    },
+                    null,
+                    2
+                  ),
+                },
+              ],
+            },
+          });
+          return;
+        }
+
         if (toolName === 'search_pages') {
           const q = String(args.query || '').toLowerCase();
           const docs = await prisma.agentDocumentIndex.findMany({ orderBy: { updatedAt: 'desc' } });
@@ -2805,6 +4171,159 @@ async function bootstrapServer() {
             jsonrpc: '2.0',
             id: rpcId,
             result: { content: [{ type: 'text', text: JSON.stringify({ updated: true, pageId }) }] },
+          });
+          return;
+        }
+
+        // Native Karpathy LLM Wiki MCP tools (raw/ sources are strictly read-only for all MCP agents)
+        if (toolName === 'wiki_read_schema') {
+          const overview = await getWikiOverview(prisma);
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, 'MCP wiki_read_schema');
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: overview.config.schemaMarkdown }] },
+          });
+          return;
+        }
+
+        if (toolName === 'wiki_read_index') {
+          const overview = await getWikiOverview(prisma);
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, 'MCP wiki_read_index');
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: overview.indexMarkdown }] },
+          });
+          return;
+        }
+
+        if (toolName === 'wiki_list_sources') {
+          const overview = await getWikiOverview(prisma);
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP wiki_list_sources (${overview.sources.length})`);
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify(
+                    {
+                      immutablePolicy: 'raw/ sources are read-only ground truth; mutations via MCP are forbidden.',
+                      count: overview.sources.length,
+                      sources: overview.sources.map((s) => ({
+                        id: s.id,
+                        slug: s.slug,
+                        title: s.title,
+                        sourceType: s.sourceType,
+                        contentHash: s.contentHash,
+                        ingestedAt: s.ingestedAt,
+                        promptInjectionFlags: s.promptInjectionFlags,
+                      })),
+                    },
+                    null,
+                    2
+                  ),
+                },
+              ],
+            },
+          });
+          return;
+        }
+
+        if (toolName === 'wiki_get_article') {
+          const slug = String(args.slug || '').trim();
+          const row = await prisma.wikiArticle.findUnique({ where: { slug } });
+          if (!row) {
+            res.json({ jsonrpc: '2.0', id: rpcId, error: { code: -32004, message: `Wiki article '${slug}' not found` } });
+            return;
+          }
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP wiki_get_article (${slug})`);
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(mapArticle(row), null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'wiki_ingest_source') {
+          const result = await ingestRawSourceIntoWiki(prisma, {
+            sourceId: typeof args.sourceId === 'string' ? args.sourceId : undefined,
+            sourceSlug: typeof args.sourceSlug === 'string' ? args.sourceSlug : undefined,
+            useAi: typeof args.useAi === 'boolean' ? args.useAi : false,
+            actor: `mcp:${auth.providerType}`,
+          });
+          broadcastAgentBoardEvent({ type: 'wiki:updated', operation: 'ingest', slugs: result.updatedSlugs });
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP wiki_ingest_source (${result.source.slug})`);
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'wiki_upsert_article') {
+          const article = await upsertWikiArticle(prisma, {
+            slug: typeof args.slug === 'string' ? args.slug : undefined,
+            title: String(args.title || ''),
+            category: typeof args.category === 'string' ? args.category : undefined,
+            summary: typeof args.summary === 'string' ? args.summary : undefined,
+            bodyMarkdown: String(args.bodyMarkdown || ''),
+            tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
+            sourceSlugs: Array.isArray(args.sourceSlugs) ? args.sourceSlugs.map(String) : undefined,
+            actor: `mcp:${auth.providerType}`,
+          });
+          broadcastAgentBoardEvent({ type: 'wiki:updated', operation: 'upsert', slugs: [article.slug] });
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP wiki_upsert_article (${article.slug})`);
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(article, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'wiki_query') {
+          const result = await queryLlmWiki(prisma, {
+            question: String(args.question || ''),
+            saveToWiki: Boolean(args.saveToWiki),
+            articleTitle: typeof args.articleTitle === 'string' ? args.articleTitle : undefined,
+            useAi: false,
+            actor: `mcp:${auth.providerType}`,
+          });
+          if (result.compoundedArticle) {
+            broadcastAgentBoardEvent({ type: 'wiki:updated', operation: 'compound', slugs: [result.compoundedArticle.slug] });
+          }
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, 'MCP wiki_query');
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'wiki_lint') {
+          const report = await executeWikiLint(prisma, `mcp:${auth.providerType}`);
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP wiki_lint (${report.totalIssues} issues)`);
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(report, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'wiki_read_log') {
+          const overview = await getWikiOverview(prisma);
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, 'MCP wiki_read_log');
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: overview.logMarkdown }] },
           });
           return;
         }
@@ -5138,6 +6657,207 @@ async function bootstrapServer() {
   app.get('/api/audit/trail/verify', async (_req, res) => {
     const verification = await verifyAgentAuditChain(prisma);
     res.json({ verification });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 16B. NATIVE KARPATHY LLM WIKI (3-Layer: Immutable Raw Sources, Wiki, Schema & Log)
+  // ---------------------------------------------------------------------------
+  app.get('/api/wiki/overview', async (_req, res) => {
+    try {
+      const overview = await getWikiOverview(prisma);
+      res.json(overview);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load LLM Wiki' });
+    }
+  });
+
+  app.put('/api/wiki/schema', async (req, res) => {
+    const parsed = z
+      .object({
+        name: z.string().min(1).max(120).optional(),
+        schemaMarkdown: z.string().min(10).max(50_000),
+        autoUpdateIndex: z.boolean().optional(),
+        requireSourceImmutability: z.boolean().optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid wiki schema payload', details: parsed.error.flatten() });
+      return;
+    }
+    const updated = await prisma.wikiConfig.upsert({
+      where: { id: 'default' },
+      update: {
+        name: parsed.data.name,
+        schemaMarkdown: parsed.data.schemaMarkdown,
+        autoUpdateIndex: parsed.data.autoUpdateIndex ?? true,
+        requireSourceImmutability: parsed.data.requireSourceImmutability ?? true,
+      },
+      create: {
+        id: 'default',
+        name: parsed.data.name || 'Folio LLM Wiki',
+        schemaMarkdown: parsed.data.schemaMarkdown,
+        autoUpdateIndex: parsed.data.autoUpdateIndex ?? true,
+        requireSourceImmutability: parsed.data.requireSourceImmutability ?? true,
+      },
+    });
+    await prisma.wikiLogEntry.create({
+      data: {
+        operation: 'schema',
+        title: 'Updated AGENTS.md / Wiki Schema',
+        summary: 'Revised workspace wiki instructions and agent guardrails.',
+        actor: 'workspace-user',
+        affectedSlugsJson: '[]',
+        detailsMarkdown: '',
+      },
+    });
+    res.json({ config: updated });
+  });
+
+  app.post('/api/wiki/sources', async (req, res) => {
+    const parsed = z
+      .object({
+        title: z.string().min(1).max(160),
+        slug: z.string().max(80).optional(),
+        sourceType: z.enum(['note', 'article', 'paper', 'transcript', 'log', 'folio_page']).optional(),
+        originUrl: z.string().max(500).nullable().optional(),
+        linkedPageId: z.string().max(120).nullable().optional(),
+        contentMarkdown: z.string().min(10).max(250_000),
+        actor: z.string().max(80).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid raw source payload', details: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const source = await addImmutableRawSource(prisma, parsed.data);
+      broadcastAgentBoardEvent({ type: 'wiki:updated', operation: 'source_added', slugs: [source.slug] });
+      res.status(201).json({ source });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to add raw source' });
+    }
+  });
+
+  // Strict Layer-1 Immutability Guard: raw sources are read-only ground truth
+  app.all('/api/wiki/sources/:id', (req, res) => {
+    if (req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE') {
+      res.status(403).json({
+        error:
+          'Raw sources (Layer 1) are strictly immutable ground truth in the Karpathy LLM Wiki architecture and cannot be overwritten or deleted.',
+        code: 'RAW_SOURCE_IMMUTABLE',
+      });
+      return;
+    }
+    res.status(405).json({ error: 'Method not allowed' });
+  });
+
+  app.post('/api/wiki/ingest', async (req, res) => {
+    const parsed = z
+      .object({
+        sourceId: z.string().min(1).optional(),
+        sourceSlug: z.string().min(1).optional(),
+        useAi: z.boolean().optional(),
+        actor: z.string().max(80).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success || (!parsed.data.sourceId && !parsed.data.sourceSlug)) {
+      res.status(400).json({ error: 'Provide sourceId or sourceSlug to ingest.' });
+      return;
+    }
+    try {
+      const result = await ingestRawSourceIntoWiki(prisma, parsed.data);
+      broadcastAgentBoardEvent({ type: 'wiki:updated', operation: 'ingest', slugs: result.updatedSlugs });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Ingest failed' });
+    }
+  });
+
+  app.post('/api/wiki/query', async (req, res) => {
+    const parsed = z
+      .object({
+        question: z.string().min(3).max(1000),
+        saveToWiki: z.boolean().optional(),
+        articleTitle: z.string().max(140).optional(),
+        useAi: z.boolean().optional(),
+        actor: z.string().max(80).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide a valid question to query the LLM Wiki.' });
+      return;
+    }
+    try {
+      const result = await queryLlmWiki(prisma, parsed.data);
+      if (result.compoundedArticle) {
+        broadcastAgentBoardEvent({
+          type: 'wiki:updated',
+          operation: 'compound',
+          slugs: [result.compoundedArticle.slug],
+        });
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Query failed' });
+    }
+  });
+
+  app.post('/api/wiki/lint', async (req, res) => {
+    const actor = typeof req.body?.actor === 'string' ? req.body.actor.slice(0, 80) : 'workspace-user';
+    const report = await executeWikiLint(prisma, actor);
+    res.json({ report });
+  });
+
+  app.post('/api/wiki/lint/fix', async (req, res) => {
+    const parsed = z
+      .object({
+        action: z.enum(['link_cross_ref', 'create_concept_stub']),
+        sourceSlug: z.string().optional(),
+        targetSlug: z.string().optional(),
+        targetTitle: z.string().optional(),
+        term: z.string().optional(),
+        mentionedInSlugs: z.array(z.string()).optional(),
+        actor: z.string().max(80).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid lint fix payload' });
+      return;
+    }
+    try {
+      const result = await applyWikiLintFix(prisma, parsed.data);
+      broadcastAgentBoardEvent({ type: 'wiki:updated', operation: 'lint_fix', slugs: result.affectedSlugs });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Lint fix failed' });
+    }
+  });
+
+  app.post('/api/wiki/articles', async (req, res) => {
+    const parsed = z
+      .object({
+        slug: z.string().max(80).optional(),
+        title: z.string().min(1).max(160),
+        category: z.enum(['overview', 'concept', 'entity', 'source_summary', 'synthesis', 'comparison']).optional(),
+        summary: z.string().max(240).optional(),
+        bodyMarkdown: z.string().min(1).max(250_000),
+        tags: z.array(z.string()).optional(),
+        sourceSlugs: z.array(z.string()).optional(),
+        confidence: z.enum(['verified', 'draft', 'needs_review', 'contradiction']).optional(),
+        actor: z.string().max(80).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid wiki article payload', details: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const article = await upsertWikiArticle(prisma, parsed.data);
+      broadcastAgentBoardEvent({ type: 'wiki:updated', operation: 'upsert', slugs: [article.slug] });
+      res.status(201).json({ article });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save wiki article' });
+    }
   });
 
   // Lightweight background scheduler worker (runs every 30s without overlapping)

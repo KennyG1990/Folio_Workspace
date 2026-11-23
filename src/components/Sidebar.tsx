@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  BookMarked,
   BookOpen,
   Bot,
   ChevronDown,
@@ -23,6 +24,8 @@ import {
   Star,
   Terminal,
   Trash2,
+  Upload,
+  Zap,
 } from 'lucide-react';
 import type { NotionPage, SyncStatus } from '../types/notion';
 import { pageToMarkdown } from '../lib/markdown';
@@ -33,6 +36,8 @@ interface SidebarProps {
   activePageId: string;
   activeView:
     | 'page'
+    | 'knowledge-graph'
+    | 'llm-wiki'
     | 'agent-board'
     | 'github-hub'
     | 'enterprise-hub'
@@ -47,6 +52,8 @@ interface SidebarProps {
   onCloseMobile: () => void;
   onToggleCollapse: () => void;
   onSelectPage: (id: string) => void;
+  onSelectKnowledgeGraph: () => void;
+  onSelectLlmWiki: () => void;
   onSelectAgentBoard: () => void;
   onSelectGitHubHub: () => void;
   onSelectEnterpriseHub: () => void;
@@ -60,6 +67,8 @@ interface SidebarProps {
   onTrashPage: (id: string) => void;
   onRestorePage: (id: string) => void;
   onOpenSearch: () => void;
+  onOpenQuickCapture: () => void;
+  onOpenImport: () => void;
   onOpenTemplates: () => void;
   onOpenOnboarding: () => void;
   onOpenSettings: (tab?: 'mcp' | 'routes' | 'ai' | 'automations' | 'vault') => void;
@@ -77,6 +86,8 @@ export function Sidebar({
   onCloseMobile,
   onToggleCollapse,
   onSelectPage,
+  onSelectKnowledgeGraph,
+  onSelectLlmWiki,
   onSelectAgentBoard,
   onSelectGitHubHub,
   onSelectEnterpriseHub,
@@ -90,6 +101,8 @@ export function Sidebar({
   onTrashPage,
   onRestorePage,
   onOpenSearch,
+  onOpenQuickCapture,
+  onOpenImport,
   onOpenTemplates,
   onOpenOnboarding,
   onOpenSettings,
@@ -322,9 +335,59 @@ export function Sidebar({
           >
             <span className="flex items-center gap-2.5">
               <Search className="h-4 w-4 opacity-75" />
-              Search
+              Search &amp; Commands
             </span>
             <kbd className="font-mono text-[11px] text-[#787774] dark:text-[#8E8D89]">⌘K</kbd>
+          </button>
+
+          <button
+            type="button"
+            data-testid="sidebar-quick-capture-btn"
+            onClick={() => {
+              onOpenQuickCapture();
+              onCloseMobile();
+            }}
+            className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-[13.5px] text-[#5A5852] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white"
+          >
+            <span className="flex items-center gap-2.5">
+              <Zap className="h-4 w-4 text-amber-500" />
+              Quick Capture
+            </span>
+            <kbd className="font-mono text-[10.5px] text-[#787774] dark:text-[#8E8D89]">⌘⇧N</kbd>
+          </button>
+
+          <button
+            type="button"
+            data-testid="sidebar-knowledge-graph-btn"
+            onClick={() => {
+              onSelectKnowledgeGraph();
+              onCloseMobile();
+            }}
+            className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13.5px] transition-colors ${
+              activeView === 'knowledge-graph'
+                ? 'bg-black/[0.08] font-medium text-[#37352F] dark:bg-white/[0.1] dark:text-white'
+                : 'text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white'
+            }`}
+          >
+            <GitBranch className="h-4 w-4 text-[#2383E2]" />
+            Knowledge Graph
+          </button>
+
+          <button
+            type="button"
+            data-testid="sidebar-llm-wiki-btn"
+            onClick={() => {
+              onSelectLlmWiki();
+              onCloseMobile();
+            }}
+            className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13.5px] transition-colors ${
+              activeView === 'llm-wiki'
+                ? 'bg-black/[0.08] font-medium text-[#37352F] dark:bg-white/[0.1] dark:text-white'
+                : 'text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white'
+            }`}
+          >
+            <BookMarked className="h-4 w-4 text-[#0F7B6C] dark:text-[#4DAB9A]" />
+            LLM Wiki
           </button>
 
           <button
@@ -450,6 +513,19 @@ export function Sidebar({
           >
             <BookOpen className="h-4 w-4 text-[#2383E2]" />
             Guide &amp; Handbook
+          </button>
+
+          <button
+            type="button"
+            data-testid="sidebar-import-btn"
+            onClick={() => {
+              onOpenImport();
+              onCloseMobile();
+            }}
+            className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13.5px] text-[#5A5852] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white"
+          >
+            <Upload className="h-4 w-4 text-[#0F7B6C] dark:text-[#4DAB9A]" />
+            Import Notion / Obsidian
           </button>
 
           <button
