@@ -58,6 +58,7 @@ import {
   normalizeThreadTags,
   suggestHandoffTags,
 } from './src/lib/agentAutoTag';
+import { shouldAcceptIndexTransition } from './src/lib/agentIndex';
 import {
   addNotebookLmSource,
   createNotebookLmNotebook,
@@ -963,67 +964,136 @@ async function bootstrapServer() {
   });
 
   // ---------------------------------------------------------------------------
-  // 3. OPT-IN SCOPED AGENT DOCUMENT INDEX
+  // 3. OPT-IN SCOPED AGENT DOCUMENT INDEX (Zero-Leak + Monotonic Revocation)
   // ---------------------------------------------------------------------------
+  const agentIndexExposedSchema = z
+    .object({
+      id: z.string().min(1).max(128),
+      title: z.string().max(300),
+      icon: z.string().max(16).default('📄'),
+      pageType: z.enum(['page', 'database']).default('page'),
+      parentId: z.string().nullable().optional(),
+      markdown: z.string().max(500_000),
+      dbJson: z.string().nullable().optional(),
+      tags: z.array(z.string()).default([]),
+      mcpExposed: z.literal(true),
+      isTrashed: z.literal(false).optional().default(false),
+      consentHlc: z.string().max(128).optional(),
+    })
+    .strict();
+
+  // Removal records MUST NOT carry private plaintext content (title/markdown/dbJson/tags).
+  const agentIndexRemovalSchema = z
+    .object({
+      id: z.string().min(1).max(128),
+      mcpExposed: z.literal(false),
+      isTrashed: z.boolean().optional(),
+      consentHlc: z.string().max(128).optional(),
+    })
+    .strict();
+
   const agentIndexSyncSchema = z.object({
-    pages: z.array(
-      z.object({
-        id: z.string().min(1).max(128),
-        title: z.string().max(300),
-        icon: z.string().max(16).default('📄'),
-        pageType: z.enum(['page', 'database']).default('page'),
-        parentId: z.string().nullable().optional(),
-        markdown: z.string().max(500_000),
-        dbJson: z.string().nullable().optional(),
-        tags: z.array(z.string()).default([]),
-        mcpExposed: z.boolean(),
-        isTrashed: z.boolean(),
-      })
-    ),
+    pages: z.array(z.discriminatedUnion('mcpExposed', [agentIndexExposedSchema, agentIndexRemovalSchema])),
   });
 
   app.post('/api/agent-index/sync', async (req, res) => {
     const parsed = agentIndexSyncSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid agent index payload' });
+      res.status(400).json({
+        error: 'Invalid agent index payload (private/trashed pages must send ID-only removal records without content)',
+      });
       return;
     }
 
-    const exposedIds: string[] = [];
-    for (const p of parsed.data.pages) {
-      if (p.mcpExposed && !p.isTrashed) {
-        exposedIds.push(p.id);
-        await prisma.agentDocumentIndex.upsert({
-          where: { id: p.id },
-          update: {
-            title: p.title,
-            icon: p.icon,
-            pageType: p.pageType,
-            parentId: p.parentId ?? null,
-            markdown: p.markdown,
-            dbJson: p.dbJson ?? null,
-            tags: JSON.stringify(p.tags),
-          },
-          create: {
-            id: p.id,
-            workspaceId: 'default',
-            title: p.title,
-            icon: p.icon,
-            pageType: p.pageType,
-            parentId: p.parentId ?? null,
-            markdown: p.markdown,
-            dbJson: p.dbJson ?? null,
-            tags: JSON.stringify(p.tags),
-          },
-        });
-      } else {
-        await prisma.agentDocumentIndex.deleteMany({
-          where: { id: p.id },
-        });
-      }
-    }
+    const result = await prisma.$transaction(async (tx) => {
+      let indexedCount = 0;
+      let removedCount = 0;
+      let staleIgnored = 0;
 
-    res.json({ indexedCount: exposedIds.length });
+      for (const p of parsed.data.pages) {
+        const existingConsent = await tx.agentIndexConsent.findUnique({
+          where: { pageId: p.id },
+        });
+
+        const decision = shouldAcceptIndexTransition(
+          existingConsent
+            ? { mcpExposed: existingConsent.mcpExposed, lastHlc: existingConsent.lastHlc }
+            : null,
+          { mcpExposed: p.mcpExposed, consentHlc: p.consentHlc }
+        );
+
+        if (!decision.accept) {
+          staleIgnored += 1;
+          continue;
+        }
+
+        if (p.mcpExposed) {
+          indexedCount += 1;
+          await tx.agentDocumentIndex.upsert({
+            where: { id: p.id },
+            update: {
+              title: p.title,
+              icon: p.icon,
+              pageType: p.pageType,
+              parentId: p.parentId ?? null,
+              markdown: p.markdown,
+              dbJson: p.dbJson ?? null,
+              tags: JSON.stringify(p.tags),
+            },
+            create: {
+              id: p.id,
+              workspaceId: 'default',
+              title: p.title,
+              icon: p.icon,
+              pageType: p.pageType,
+              parentId: p.parentId ?? null,
+              markdown: p.markdown,
+              dbJson: p.dbJson ?? null,
+              tags: JSON.stringify(p.tags),
+            },
+          });
+          await tx.agentIndexConsent.upsert({
+            where: { pageId: p.id },
+            update: {
+              mcpExposed: true,
+              lastHlc: decision.nextHlc,
+              revokedAt: null,
+            },
+            create: {
+              pageId: p.id,
+              workspaceId: 'default',
+              mcpExposed: true,
+              lastHlc: decision.nextHlc,
+              revokedAt: null,
+            },
+          });
+        } else {
+          removedCount += 1;
+          await tx.agentDocumentIndex.deleteMany({
+            where: { id: p.id },
+          });
+          await tx.agentIndexConsent.upsert({
+            where: { pageId: p.id },
+            update: {
+              mcpExposed: false,
+              lastHlc: decision.nextHlc,
+              revokedAt: new Date(),
+            },
+            create: {
+              pageId: p.id,
+              workspaceId: 'default',
+              mcpExposed: false,
+              lastHlc: decision.nextHlc,
+              revokedAt: new Date(),
+            },
+          });
+        }
+      }
+
+      return { indexedCount, removedCount, staleIgnored };
+    });
+
+    res.json(result);
   });
 
   // ---------------------------------------------------------------------------

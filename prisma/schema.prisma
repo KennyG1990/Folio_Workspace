@@ -68,6 +68,17 @@ model AgentDocumentIndex {
   @@index([workspaceId, updatedAt])
 }
 
+model AgentIndexConsent {
+  pageId      String    @id
+  workspaceId String    @default("default")
+  mcpExposed  Boolean   @default(false)
+  lastHlc     String?
+  revokedAt   DateTime?
+  updatedAt   DateTime  @updatedAt
+
+  @@index([workspaceId, updatedAt])
+}
+
 model OAuthClient {
   id                            String       @id @default(cuid())
   name                          String
