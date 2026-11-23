@@ -3,8 +3,9 @@ set -euo pipefail
 umask 077
 
 app=/opt/folio-workspace
-live=folio-workspace
-network=deckwright_default
+live="$(cat "$app/active-backend")"
+network=folio-backend
+router=folio-router
 proxy=deckwright-caddy
 base=node@sha256:dd5847a04b0deee391fa145f1f4c6d214196668b6bcc7988ebed67249f226844
 origin=https://folio.2-28-58-140.sslip.io
@@ -14,16 +15,16 @@ source_dir="$(realpath -- "$1")"
 release="$2"
 test "$(hostname -s)" = ubuntu-4gb-nbg1-2
 [[ "$source_dir" == "$app"/.stage.*/source ]]
-[[ "$release" =~ ^([0-9a-f]{40}|privacy-[0-9a-f]{12})$ ]]
+[[ "$release" =~ ^[0-9a-f]{40}$ ]]
 stage="${source_dir%/source}"
 image="folio-workspace:$release"
-candidate="folio-workspace-next-${release:0:12}"
-previous="folio-workspace-before-${release:0:12}"
+candidate="folio-app-${release:0:12}"
 fixture="$stage/fixture"
-backup="$app/backups/$release.db"
-unit_changed=0
-promoted=0
-schema_changed=0
+backup="$app/backups/$release-$(date +%s).db"
+route="$app/router/Caddyfile"
+previous_route="$stage/Caddyfile.previous"
+route_changed=0
+candidate_started=0
 probe=''
 
 exec 9>/run/lock/folio-release.lock
@@ -35,9 +36,10 @@ fi
 test ! -e "$backup"
 test "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}' "$live")" = "$app/data"
 old_image="$(docker inspect -f '{{.Image}}' "$live")"
-old_schema="$(docker exec "$live" sha256sum /app/prisma/schema.prisma | cut -d ' ' -f 1)"
 test -f "$source_dir/prisma/schema.prisma"
-new_schema="$(sha256sum "$source_dir/prisma/schema.prisma" | cut -d ' ' -f 1)"
+[[ "$live" =~ ^(folio-workspace|folio-app-[0-9a-f]{12})$ ]]
+test -f "$route"
+cp "$route" "$previous_route"
 ! find "$source_dir" -maxdepth 2 \( -name '.env' -o -name 'folio.db*' -o -name .git \) -print -quit | grep -q .
 test "$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)" -ge 1250000
 
@@ -68,10 +70,10 @@ json_health() {
   python3 -c 'import json,sys; report=json.load(sys.stdin); assert report.get("status")=="ok" or report.get("ok") is True'
 }
 
-wait_http() {
-  local port="$1" attempt
+wait_backend() {
+  local target="$1" attempt
   for attempt in {1..25}; do
-    if curl -fsS --max-time 4 "http://127.0.0.1:$port/api/health" 2>/dev/null | json_health 2>/dev/null; then
+    if docker exec "$router" wget -q -T 4 -O - "http://$target:3000/api/health" | json_health 2>/dev/null; then
       return
     fi
     sleep 1
@@ -80,26 +82,19 @@ wait_http() {
 }
 
 verify_proxy() {
-  local target="$1"
-  docker exec "$proxy" wget -q -O - "http://$target:3000/api/health" | json_health
+  local expected="$1"
+  docker exec "$proxy" wget -S -T 6 -O /dev/null "http://$router:3000/api/health" 2>&1 |
+    tr -d '\r' | awk -v expected="$expected" 'tolower($1) == "x-folio-release:" && $2 == expected { found=1 } END { exit !found }'
   curl -fsS --max-time 8 "$deckwright" | json_health
   test "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "$origin/api/health")" = 401
 }
 
-quiet_workspace() {
-  curl -fsS --max-time 8 http://127.0.0.1:3300/api/health | python3 -c '
-import json, sys
-assert json.load(sys.stdin).get("activeCollaborators") == 0
-'
-}
-
 run_app() {
-  local name="$1" data="$2" port="$3" restart="$4"
-  docker run -d --name "$name" --network "$network" --publish "127.0.0.1:$port:3000" \
-    --restart "$restart" --init --memory 512m --cpus 0.75 --pids-limit 128 \
+  docker run -d --name "$candidate" --network "$network" \
+    --restart unless-stopped --init --memory 512m --cpus 0.75 --pids-limit 128 \
     --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,noexec,nosuid,size=32m \
     --env-file "$app/.env" --env "APP_URL=$origin" \
-    --mount "type=bind,source=$data,target=/data" --log-opt max-size=10m --log-opt max-file=3 \
+    --mount "type=bind,source=$app/data,target=/data" --log-opt max-size=10m --log-opt max-file=3 \
     --health-cmd="node -e \"fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\"" \
     --health-interval 30s --health-timeout 5s --health-start-period 20s "$image" >/dev/null
 }
@@ -117,38 +112,23 @@ finish() {
   if (( result == 0 )); then return; fi
   set +e
   if [ -n "$probe" ]; then docker rm -f "$probe" >/dev/null 2>&1; fi
-  if (( unit_changed )); then
-    if (( promoted )); then docker rename "$live" "$candidate"; fi
-    docker rm -f "$candidate" >/dev/null 2>&1
-    if (( schema_changed && !promoted )); then
-      local failed="$app/backups/$release.failed"
-      install -d -m 0700 "$failed"
-      for f in folio.db folio.db-wal folio.db-shm; do
-        if [ -e "$app/data/$f" ]; then mv -- "$app/data/$f" "$failed/$f"; fi
-      done
-      install -m 0600 -o 1000 -g 1000 "$backup" "$app/data/folio.db"
+  if (( route_changed )); then
+    cp "$previous_route" "$route.restore"
+    mv -- "$route.restore" "$route"
+    if ! docker exec "$router" caddy reload --config /router/Caddyfile --adapter caddyfile; then
+      echo "Router rollback failed. Both backends remain available for recovery." >&2
+      exit "$result"
     fi
-    if docker container inspect "$previous" >/dev/null 2>&1; then
-      docker rename "$previous" "$live"
-    fi
-    docker start "$live" >/dev/null
-    if wait_http 3300 && verify_proxy "$live"; then
-      echo "Previous Folio release restored" >&2
-    else
-      echo "Previous Folio release needs operator attention" >&2
-    fi
+    echo "Previous Folio route restored" >&2
   fi
+  if (( candidate_started )); then docker rm -f "$candidate" >/dev/null 2>&1; fi
   if [ -z "$(docker ps -aq --filter "ancestor=$image")" ]; then docker image rm "$image" >/dev/null 2>&1; fi
   exit "$result"
 }
 
 trap finish EXIT
-if [ "${FOLIO_AUTOMATIC:-0}" = 1 ] && ! quiet_workspace; then
-  echo "Folio update deferred while a browser is connected."
-  exit 75
-fi
 capacity
-curl -fsS --max-time 8 "$deckwright" | json_health
+verify_proxy "$(cat "$app/current-release")"
 install -d -m 0700 "$app/backups"
 install -d -m 0700 -o 1000 -g 1000 "$fixture"
 cp "$(dirname "$(realpath "$0")")/Dockerfile" "$source_dir/Dockerfile"
@@ -180,11 +160,19 @@ JS
     test -s dist/index.html
   '
 docker build --network none --build-arg "BASE_IMAGE=$base" --label "io.folio.release=$release" --tag "$image" "$source_dir"
+# The release image now owns the runtime files. Reclaim only transient copies
+# created in this stage before asking the shared-host guard for more capacity.
+for dir in node_modules dist; do
+  test "$(realpath -- "$source_dir/$dir")" = "$source_dir/$dir"
+  rm -rf -- "$source_dir/$dir"
+done
 capacity
 
 database_backup "$app/data/folio.db" "$fixture/folio.db"
 chown 1000:1000 "$fixture/folio.db"
+python3 "$app/bin/rollout.py" snapshot "$fixture/folio.db" "$stage/schema-before.json"
 sync_schema "$fixture"
+python3 "$app/bin/rollout.py" plan "$stage/schema-before.json" "$fixture/folio.db" "$stage/schema-plan.json"
 # Health-check the new code and migrated fixture without network access or live secrets.
 probe="$(docker run -d --network none --init --memory 512m --cpus 0.75 --pids-limit 128 --cap-drop ALL \
   --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,noexec,nosuid,size=32m \
@@ -202,41 +190,46 @@ docker rm -f "$probe" >/dev/null
 probe=''
 test "$test_result" = 0
 
-# Only the Folio service is paused from here through name promotion.
-if [ "${FOLIO_AUTOMATIC:-0}" = 1 ] && ! quiet_workspace; then
-  echo "Folio update deferred because a browser connected during the build."
-  exit 75
-fi
-unit_changed=1
-docker stop "$live" >/dev/null
+# The old app remains available while additive schema and the candidate start.
 database_backup "$app/data/folio.db" "$backup"
-docker rename "$live" "$previous"
-# The old app and candidate share no data until after the isolated schema check.
-if [ "$new_schema" != "$old_schema" ]; then
-  schema_changed=1
-  sync_schema "$app/data"
-fi
-run_app "$candidate" "$app/data" 3300 unless-stopped
-wait_http 3300
-docker exec "$proxy" wget -q -O - "http://$candidate:3000/api/health" | json_health
-docker rename "$candidate" "$live"
-promoted=1
-verify_proxy "$live"
+python3 "$app/bin/rollout.py" apply "$app/data/folio.db" "$stage/schema-plan.json"
+run_app
+candidate_started=1
+wait_backend "$candidate"
+mkdir "$stage/bundles"
+docker cp "$candidate:/app/dist/assets/." "$stage/bundles"
+python3 "$app/bin/rollout.py" assets "$stage/bundles" "$app/router/assets" > "$stage/assets.txt"
+python3 "$app/bin/rollout.py" render "$candidate" "$release" > "$route.next"
+chmod 0644 "$route.next"
+docker exec "$router" caddy validate --config /router/Caddyfile.next --adapter caddyfile
+route_changed=1
+mv -- "$route.next" "$route"
+docker exec "$router" caddy reload --config /router/Caddyfile --adapter caddyfile
+verify_proxy "$release"
 
 record="$app/current-release.tmp"
 printf '%s\n' "$release" > "$record"
+printf '%s\n' "$candidate" > "$app/active-backend.tmp"
+mv -- "$app/active-backend.tmp" "$app/active-backend"
 mv -- "$record" "$app/current-release"
 trap - EXIT
-printf 'Folio release %s is healthy. Previous image %s, rollback container %s, SQLite backup %s\n' "$release" "$old_image" "$previous" "$backup"
+printf 'Folio release %s is healthy. Previous image %s, rollback container %s, SQLite backup %s\n' "$release" "$old_image" "$live" "$backup"
+sleep 25
+if ! docker stop --time 10 "$live" >/dev/null; then echo "Drain completed but the old Folio container needs attention" >&2; fi
+if python3 "$app/bin/rollout.py" retain-assets "$app/router/assets" "$stage/assets.txt" "$app/router/active-assets"; then
+  install -m 0600 "$stage/assets.txt" "$app/router/active-assets"
+else
+  echo "Bundle retention needs attention. Active and previous assets remain available." >&2
+fi
 
-# Keep the current and previous containers. Dispose of older containers and
-# images made by this release script. Original or manually managed images stay.
+# Keep the new backend and the one it replaced. Reclaim only this updater's
+# older stopped containers. The original pre-router container stays available.
 while read -r container; do
-  if [[ "$container" != folio-workspace-before-* || "$container" == "$previous" ]]; then continue; fi
+  if [[ "$container" != folio-app-* || "$container" == "$live" || "$container" == "$candidate" ]]; then continue; fi
   if [ "$(docker inspect -f '{{.State.Status}}' "$container")" != exited ]; then continue; fi
   retired_image="$(docker inspect -f '{{.Image}}' "$container")"
   label="$(docker image inspect -f '{{index .Config.Labels "io.folio.release"}}' "$retired_image")"
   if [[ ! "$label" =~ ^([0-9a-f]{40}|privacy-[0-9a-f]{12})$ ]]; then continue; fi
   docker rm "$container" >/dev/null || continue
   docker image rm "folio-workspace:$label" >/dev/null 2>&1 || true
-done < <(docker ps -a --filter name=folio-workspace-before- --format '{{.Names}}')
+done < <(docker ps -a --filter name=folio-app- --format '{{.Names}}')
