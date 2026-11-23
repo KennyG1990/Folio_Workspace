@@ -14,6 +14,8 @@ export type BlockType =
   | 'image'
   | 'database';
 
+export type BlockColor = 'default' | 'gray' | 'amber' | 'blue' | 'green' | 'rose';
+
 export interface NotionBlock {
   id: string;
   type: BlockType;
@@ -25,6 +27,7 @@ export interface NotionBlock {
   icon?: string;
   imageUrl?: string;
   indent?: number;
+  bgColor?: BlockColor;
   databaseId?: string;
   order: string;
   hlc: string;
