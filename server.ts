@@ -74,6 +74,59 @@ import {
   updateStorageBackendConfig,
   type EncryptedDatabaseBundle,
 } from './src/server/enterpriseEngine';
+import {
+  checkAgentMcpGuardrail,
+  createAndVerifyBackupSnapshot,
+  createSignedTestWebhook,
+  decidePendingApproval,
+  executeDiscordBotRun,
+  executeScheduledJobById,
+  handleDiscordInteraction,
+  listBackupLogs,
+  listDiscordBots,
+  listPageVersions,
+  listPendingApprovals,
+  listScheduledJobs,
+  processDueScheduledJobs,
+  processInboundGitHubWebhook,
+  rotateBackupSnapshots,
+  savePageVersionSnapshot,
+  seedDefaultDiscordBots,
+  seedInitialScheduledJobs,
+} from './src/server/platformServices';
+import { buildUnifiedApiRegistry, renderRegistryLlmsTxt } from './src/lib/apiRegistry';
+import {
+  completeAntigravityOAuthCallback,
+  consumeAntigravityOAuthState,
+  createAntigravityAuthorizeUrl,
+  disconnectAntigravityOAuth,
+  getAntigravityOAuthStatus,
+} from './src/server/antigravityOAuth';
+import {
+  authenticateExternalDbApiRequest,
+  consolidateExternalDbMemories,
+  forkExternalDbBranch,
+  generateAndAttachDatabaseKey,
+  getExternalDatabaseSnapshot,
+  importPublicKeyForDatabase,
+  listExternalDatabases,
+  listExternalDbBranches,
+  recallExternalDbMemories,
+  runExternalDbSecuritySelfTest,
+  seedDefaultExternalAppDatabases,
+  upsertEncryptedExternalRecord,
+} from './src/server/externalDbService';
+import {
+  appendAgentAuditEntry,
+  listAgentAuditTrail,
+  seedInitialAgentAuditTrail,
+  verifyAgentAuditChain,
+} from './src/server/agentAuditService';
+import {
+  getWorkspaceSandboxSummary,
+  resetWorkspaceSandbox,
+  runWorkspaceSandboxRequest,
+} from './src/server/sandboxService';
 import type {
   AgentMetricsWindow,
   AiProviderId,
@@ -287,10 +340,14 @@ async function seedDefaultDatabaseState(): Promise<void> {
   await seedDefaultAgentBoard(prisma);
   await seedDefaultGitHubHub(prisma);
   await seedDefaultEnterpriseToolkit(prisma);
+  await seedDefaultDiscordBots(prisma);
+  await seedInitialScheduledJobs(prisma);
 }
 
 async function bootstrapServer() {
   await seedDefaultDatabaseState();
+  await seedDefaultExternalAppDatabases(prisma);
+  await seedInitialAgentAuditTrail(prisma);
 
   const app = express();
   app.set('trust proxy', 1);
@@ -324,6 +381,82 @@ async function bootstrapServer() {
   app.use('/api/security/claim-admin', authRateLimiter);
   app.use('/api/github/webhook', authRateLimiter);
   app.use('/api', apiRateLimiter);
+
+  // Automatic append-only Agent Audit Trail capture for every MCP, REST v1, and External DB Signed call
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const reqPath = req.path || '';
+    const isAuditedSurface =
+      reqPath === '/api/mcp' ||
+      (reqPath.startsWith('/api/v1/') && reqPath !== '/api/v1/openapi.json') ||
+      reqPath.startsWith('/api/ext-db/v1/');
+
+    if (!isAuditedSurface || req.get('x-folio-sandbox') === 'true') {
+      next();
+      return;
+    }
+
+    const startMs = Date.now();
+    let capturedResponse: unknown = null;
+    const origJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      capturedResponse = body;
+      return origJson(body);
+    }) as typeof res.json;
+
+    res.on('finish', () => {
+      const protocol =
+        reqPath === '/api/mcp'
+          ? 'MCP'
+          : reqPath.startsWith('/api/ext-db/v1/')
+            ? 'EXTERNAL_DB'
+            : 'REST';
+      const bodyObj = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const mcpParams = (bodyObj.params && typeof bodyObj.params === 'object'
+        ? bodyObj.params
+        : {}) as Record<string, unknown>;
+      const toolName =
+        protocol === 'MCP'
+          ? bodyObj.method === 'tools/call'
+            ? String(mcpParams.name || 'tools/call')
+            : String(bodyObj.method || 'mcp')
+          : null;
+      const actor =
+        (res.locals.auditActor as string | undefined) ||
+        req.get('x-folio-actor') ||
+        req.get('x-folio-key-id') ||
+        (protocol === 'MCP' ? 'MCP Agent Client' : protocol === 'EXTERNAL_DB' ? 'External App Client' : 'API Client');
+      const targetResource =
+        (res.locals.auditTarget as string | undefined) ||
+        (toolName ? `mcp:${toolName}` : reqPath);
+      const flaggedReason =
+        res.statusCode === 401 || res.statusCode === 403
+          ? `Rejected unauthorized/forbidden ${protocol} request (HTTP ${res.statusCode})`
+          : res.statusCode === 429
+            ? `Rate limit triggered on ${reqPath}`
+            : null;
+
+      void appendAgentAuditEntry(prisma, {
+        environment: 'production',
+        protocol,
+        actor,
+        clientId: (res.locals.auditClientId as string | undefined) || req.get('x-folio-key-id') || null,
+        method: req.method,
+        path: reqPath,
+        toolName,
+        targetResource,
+        statusCode: res.statusCode,
+        durationMs: Date.now() - startMs,
+        requestPayload: {
+          query: Object.keys(req.query || {}).length > 0 ? req.query : undefined,
+          body: req.body,
+        },
+        responsePayload: capturedResponse ?? { statusCode: res.statusCode },
+        flaggedReason,
+      }).catch(() => undefined);
+    });
+
+    next();
+  });
 
   // ---------------------------------------------------------------------------
   // 1. HEALTH & DISCOVERY
@@ -1063,6 +1196,13 @@ async function bootstrapServer() {
     });
     broadcastAgentBoardEvent({ action: 'thread:updated', threadId: updated.id });
     const detail = await getAgentThreadDetail(prisma, updated.id);
+    if (parsed.data.status !== undefined) {
+      void emitFolioEvent(prisma, {
+        eventType: 'status.changed',
+        payload: { thread: detail, status: { to: parsed.data.status } },
+        onBoardEvent: broadcastAgentBoardEvent,
+      }).catch(() => null);
+    }
     if (parsed.data.status === 'resolved' || parsed.data.status === 'blocked') {
       void emitFolioEvent(prisma, {
         eventType: parsed.data.status === 'resolved' ? 'thread.resolved' : 'thread.blocked',
@@ -1136,6 +1276,57 @@ async function bootstrapServer() {
     await prisma.agentThread.delete({ where: { id: req.params.id } }).catch(() => null);
     broadcastAgentBoardEvent({ action: 'thread:deleted', threadId: req.params.id });
     res.json({ deleted: true });
+  });
+
+  // Unified Agent Board Awareness Snapshot (Session or Bearer token)
+  app.get('/api/v1/board/summary', async (req, res) => {
+    const startMs = Date.now();
+    const authHeader = req.get('authorization');
+    if (authHeader && authHeader.toLowerCase().startsWith('bearer ')) {
+      const auth = await verifyBearerToken(req);
+      if (!auth) {
+        res.status(401).json({ error: 'Unauthorized: invalid Bearer token' });
+        return;
+      }
+      await recordAudit(auth.providerType, 'GET', '/api/v1/board/summary', 200, startMs, 'Fetched board awareness snapshot');
+    }
+    const [channels, threads, policy] = await Promise.all([
+      listAgentChannels(prisma),
+      listAgentThreads(prisma, { includeArchived: false }),
+      getClerkPolicy(prisma),
+    ]);
+    const awaitingGroups: Record<string, Array<{ id: string; title: string; status: string; priority: string; kind: string; linkedPr: number | null }>> = {};
+    for (const t of threads) {
+      const key = t.awaitingActor || t.toAgent || 'unassigned';
+      if (!awaitingGroups[key]) awaitingGroups[key] = [];
+      awaitingGroups[key].push({
+        id: t.id,
+        title: t.title,
+        status: t.status,
+        priority: t.priority,
+        kind: t.kind,
+        linkedPr: t.linkedGithubItem?.number ?? null,
+      });
+    }
+    const openBlockers = threads.filter((t) => t.kind === 'blocker' || t.status === 'blocked');
+    res.json({
+      generatedAt: new Date().toISOString(),
+      totals: {
+        channels: channels.length,
+        activeThreads: threads.length,
+        openBlockers: openBlockers.length,
+        linkedGitHubItems: threads.filter((t) => t.githubItemId != null || t.linkedGithubItem != null).length,
+      },
+      clerkPolicy: {
+        retirementWaitHours: policy.retirementWaitHours,
+        editCooldownMinutes: policy.editCooldownMinutes,
+        maxArchivesPerRun: policy.maxArchivesPerRun,
+        activeCap: policy.activeCap,
+        maxDetailsChars: policy.maxDetailsChars,
+      },
+      awaitingGroups,
+      channels: channels.map((c) => ({ id: c.id, slug: c.slug, name: c.name, threadCount: c.threadCount })),
+    });
   });
 
   // OAuth-Protected Agent Board REST API v1 (100% Agent Awareness & Full Control)
@@ -1363,7 +1554,7 @@ async function bootstrapServer() {
   });
 
   // ---------------------------------------------------------------------------
-  // 6. OAUTH 2.0 PROVIDER (CODEX, CHATGPT, CLAUDE, CUSTOM)
+  // 6. OAUTH 2.0 PROVIDER (GEMINI ANTIGRAVITY, CODEX, CHATGPT, CLAUDE, CUSTOM)
   // ---------------------------------------------------------------------------
   app.get('/api/oauth/clients', async (_req, res) => {
     const clients = await prisma.oAuthClient.findMany({
@@ -1385,6 +1576,9 @@ async function bootstrapServer() {
         redirectUris: safeJsonParse<string[]>(c.redirectUris, []),
         scopes: safeJsonParse<string[]>(c.scopes, []),
         allowedPageIds: safeJsonParse<string[]>(c.allowedPageIds, ['*']),
+        maxWritesPerHour: c.maxWritesPerHour,
+        allowedChannels: safeJsonParse<string[]>(c.allowedChannelsJson, ['*']),
+        requireApprovalForDestructive: c.requireApprovalForDestructive,
         enabled: c.enabled,
         createdAt: c.createdAt.toISOString(),
         lastUsedAt: c.lastUsedAt ? c.lastUsedAt.toISOString() : null,
@@ -1395,12 +1589,15 @@ async function bootstrapServer() {
 
   const createClientSchema = z.object({
     name: z.string().min(2).max(80),
-    providerType: z.enum(['codex', 'chatgpt', 'claude', 'custom']),
+    providerType: z.enum(['gemini_antigravity', 'codex', 'chatgpt', 'claude', 'custom']),
     redirectUris: z.array(z.string()).default([]),
     scopes: z
       .array(z.enum(['pages:read', 'pages:write', 'databases:read', 'mcp:execute']))
       .min(1),
     allowedPageIds: z.array(z.string()).default(['*']),
+    maxWritesPerHour: z.number().int().min(1).max(5000).default(120),
+    allowedChannels: z.array(z.string()).default(['*']),
+    requireApprovalForDestructive: z.boolean().default(true),
     issueImmediateToken: z.boolean().default(true),
   });
 
@@ -1424,6 +1621,9 @@ async function bootstrapServer() {
         redirectUris: JSON.stringify(parsed.data.redirectUris),
         scopes: JSON.stringify(parsed.data.scopes),
         allowedPageIds: JSON.stringify(parsed.data.allowedPageIds),
+        maxWritesPerHour: parsed.data.maxWritesPerHour,
+        allowedChannelsJson: JSON.stringify(parsed.data.allowedChannels),
+        requireApprovalForDestructive: parsed.data.requireApprovalForDestructive,
         enabled: true,
       },
     });
@@ -1451,6 +1651,9 @@ async function bootstrapServer() {
         redirectUris: parsed.data.redirectUris,
         scopes: parsed.data.scopes,
         allowedPageIds: parsed.data.allowedPageIds,
+        maxWritesPerHour: created.maxWritesPerHour,
+        allowedChannels: parsed.data.allowedChannels,
+        requireApprovalForDestructive: created.requireApprovalForDestructive,
         enabled: created.enabled,
         createdAt: created.createdAt.toISOString(),
         lastUsedAt: null,
@@ -1493,6 +1696,9 @@ async function bootstrapServer() {
       enabled: z.boolean().optional(),
       scopes: z.array(z.string()).optional(),
       allowedPageIds: z.array(z.string()).optional(),
+      maxWritesPerHour: z.number().int().min(1).max(5000).optional(),
+      allowedChannels: z.array(z.string()).optional(),
+      requireApprovalForDestructive: z.boolean().optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -1508,9 +1714,23 @@ async function bootstrapServer() {
         ...(parsed.data.allowedPageIds
           ? { allowedPageIds: JSON.stringify(parsed.data.allowedPageIds) }
           : {}),
+        ...(parsed.data.maxWritesPerHour !== undefined
+          ? { maxWritesPerHour: parsed.data.maxWritesPerHour }
+          : {}),
+        ...(parsed.data.allowedChannels
+          ? { allowedChannelsJson: JSON.stringify(parsed.data.allowedChannels) }
+          : {}),
+        ...(parsed.data.requireApprovalForDestructive !== undefined
+          ? { requireApprovalForDestructive: parsed.data.requireApprovalForDestructive }
+          : {}),
       },
     });
-    res.json({ id: updated.id, enabled: updated.enabled });
+    res.json({
+      id: updated.id,
+      enabled: updated.enabled,
+      maxWritesPerHour: updated.maxWritesPerHour,
+      requireApprovalForDestructive: updated.requireApprovalForDestructive,
+    });
   });
 
   app.delete('/api/oauth/clients/:id', async (req, res) => {
@@ -1903,6 +2123,19 @@ async function bootstrapServer() {
 
   app.post('/api/mcp', async (req, res) => {
     const startMs = Date.now();
+    // Honor X-Folio-Sandbox: true header by routing strictly to isolated mock DB (never touches SQLite workspace)
+    if (req.get('x-folio-sandbox') === 'true') {
+      const sbxResult = await runWorkspaceSandboxRequest(prisma, {
+        method: 'POST',
+        path: '/api/mcp',
+        actor: req.get('x-folio-actor') || 'MCP Sandbox Client',
+        body: req.body,
+      });
+      res.setHeader('X-Folio-Sandbox', 'active');
+      res.status(sbxResult.statusCode).json(sbxResult.responsePayload);
+      return;
+    }
+
     const auth = await verifyBearerToken(req);
     if (!auth) {
       await recordAudit('mcp', 'POST', '/api/mcp', 401, startMs, 'Unauthorized MCP JSON-RPC call rejected');
@@ -1914,6 +2147,8 @@ async function bootstrapServer() {
       });
       return;
     }
+    res.locals.auditActor = auth.providerType || 'MCP Agent';
+    res.locals.auditClientId = auth.clientId || null;
 
     if (!auth.scopes.includes('mcp:execute') && !auth.scopes.includes('pages:read')) {
       await recordAudit(auth.providerType, 'POST', '/api/mcp', 403, startMs, 'Insufficient OAuth scope');
@@ -1997,7 +2232,63 @@ async function bootstrapServer() {
 
       if (method === 'tools/call') {
         const toolName = String(params.name || '');
-        const args = params.arguments || {};
+        const args = (params.arguments || {}) as Record<string, unknown>;
+
+        // Enforce per-agent MCP write quotas, channel ACLs & human approval gates
+        const writeTools = new Set([
+          'create_handoff_thread',
+          'update_handoff_thread',
+          'claim_handoff_thread',
+          'post_agent_message',
+          'run_board_clerk',
+          'create_page',
+          'append_markdown',
+        ]);
+        if (writeTools.has(toolName)) {
+          const isDestructive =
+            (toolName === 'run_board_clerk' && String(args.mode || '') === 'execute') ||
+            (toolName === 'update_handoff_thread' && Boolean(args.archived));
+          const guard = await checkAgentMcpGuardrail(prisma, {
+            clientId: auth.clientId,
+            actionType: toolName,
+            targetChannel: typeof args.channelSlug === 'string' ? args.channelSlug : null,
+            targetSummary: `MCP ${toolName} (${JSON.stringify(args).slice(0, 120)})`,
+            payload: args,
+            isDestructive,
+          });
+          if (!guard.allowed) {
+            await recordAudit(
+              auth.providerType,
+              'POST',
+              '/api/mcp',
+              guard.statusCode || 403,
+              startMs,
+              `MCP guardrail paused/blocked ${toolName}`
+            );
+            res.status(guard.statusCode || 403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              result: guard.approvalId
+                ? {
+                    content: [
+                      {
+                        type: 'text',
+                        text: JSON.stringify({
+                          status: 'pending_human_approval',
+                          approvalId: guard.approvalId,
+                          message: guard.message,
+                        }),
+                      },
+                    ],
+                  }
+                : undefined,
+              error: guard.approvalId
+                ? undefined
+                : { code: -32005, message: guard.message || 'Blocked by MCP guardrail policy.' },
+            });
+            return;
+          }
+        }
 
         if (toolName === 'list_channels') {
           const channels = await listAgentChannels(prisma);
@@ -3514,6 +3805,9 @@ async function bootstrapServer() {
       'thread.blocked',
       'thread.resolved',
       'thread.message_posted',
+      'status.changed',
+      'block.tagged',
+      'schedule.interval',
       'github.pr_merged',
       'github.issue_linked',
       'github.push',
@@ -3539,6 +3833,11 @@ async function bootstrapServer() {
             'run_board_clerk',
             'dispatch_workflow',
             'notify_webhook',
+            'wait_duration',
+            'move_to_board',
+            'archive_row',
+            'cleanup_inactive_rows',
+            'update_page',
           ]),
           params: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])),
         })
@@ -3572,6 +3871,31 @@ async function bootstrapServer() {
     res.status(201).json({ id: created.id });
   });
 
+  app.put('/api/triggers/:id', adminLockGuard, async (req, res) => {
+    const parsed = createTriggerSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid workflow rule update', details: parsed.error.flatten() });
+      return;
+    }
+    const existing = await prisma.automationTriggerRule.findUnique({ where: { id: req.params.id } });
+    if (!existing) {
+      res.status(404).json({ error: 'Trigger rule not found' });
+      return;
+    }
+    const updated = await prisma.automationTriggerRule.update({
+      where: { id: req.params.id },
+      data: {
+        name: parsed.data.name.trim(),
+        description: parsed.data.description.trim(),
+        eventType: parsed.data.eventType,
+        conditionsJson: JSON.stringify(parsed.data.conditions),
+        actionsJson: JSON.stringify(parsed.data.actions),
+        enabled: parsed.data.enabled,
+      },
+    });
+    res.json({ id: updated.id, updated: true });
+  });
+
   app.patch('/api/triggers/:id', adminLockGuard, async (req, res) => {
     const schema = z.object({ enabled: z.boolean() });
     const parsed = schema.safeParse(req.body);
@@ -3586,21 +3910,59 @@ async function bootstrapServer() {
     res.json({ updated: true });
   });
 
+  app.get('/api/triggers/executions', async (req, res) => {
+    const limit = Math.min(250, Math.max(10, Number(req.query.limit) || 150));
+    const executions = await listTriggerExecutions(prisma, limit);
+    res.json({ executions });
+  });
+
   app.post('/api/triggers/:id/test', async (req, res) => {
     const rule = await prisma.automationTriggerRule.findUnique({ where: { id: req.params.id } });
     if (!rule) {
       res.status(404).json({ error: 'Trigger rule not found' });
       return;
     }
-    const sampleThread = await prisma.agentThread.findFirst({
-      where: { archivedAt: null, isProtected: false },
-      orderBy: { updatedAt: 'desc' },
-    });
+    const [sampleThread, samplePage] = await Promise.all([
+      prisma.agentThread.findFirst({
+        where: { archivedAt: null, isProtected: false },
+        orderBy: { updatedAt: 'desc' },
+      }),
+      prisma.agentDocumentIndex.findFirst({
+        orderBy: { updatedAt: 'desc' },
+      }),
+    ]);
+    const nowIso = new Date().toISOString();
+    const authorName =
+      typeof req.body?.authorName === 'string' && req.body.authorName.trim()
+        ? req.body.authorName.trim().slice(0, 80)
+        : 'Alex Chen';
     const executions = await emitFolioEvent(prisma, {
       eventType: rule.eventType as TriggerEventType,
       ruleIdOverride: rule.id,
       payload: {
         event: { type: rule.eventType },
+        timestamp: nowIso,
+        author: {
+          name: authorName,
+          role: 'workspace-owner',
+        },
+        page: samplePage
+          ? {
+              id: samplePage.id,
+              title: samplePage.title,
+              updatedAt: samplePage.updatedAt.toISOString(),
+            }
+          : {
+              id: 'page_welcome',
+              title: 'Workspace Home',
+              updatedAt: nowIso,
+            },
+        status: { to: sampleThread?.status || 'resolved' },
+        block: {
+          tag: 'urgent',
+          type: 'callout',
+          text: 'Escalate database backup check before release',
+        },
         thread: sampleThread
           ? {
               id: sampleThread.id,
@@ -3711,7 +4073,1080 @@ async function bootstrapServer() {
   });
 
   // ---------------------------------------------------------------------------
-  // 10. VITE MIDDLEWARE (DEV) OR STATIC BUNDLE (PROD)
+  // 10. UNIFIED API & MCP REGISTRY (MACHINE + HUMAN + LLMS.TXT)
+  // ---------------------------------------------------------------------------
+  app.get('/api/registry', (req, res) => {
+    const proto = req.get('x-forwarded-proto') || req.protocol || 'http';
+    const host = req.get('host') || `localhost:${PORT}`;
+    const origin = process.env.APP_URL && !process.env.APP_URL.includes('MY_APP_URL')
+      ? process.env.APP_URL
+      : `${proto}://${host}`;
+    res.json(buildUnifiedApiRegistry(origin));
+  });
+
+  app.get('/api/registry/llms.txt', (req, res) => {
+    const proto = req.get('x-forwarded-proto') || req.protocol || 'http';
+    const host = req.get('host') || `localhost:${PORT}`;
+    const origin = process.env.APP_URL && !process.env.APP_URL.includes('MY_APP_URL')
+      ? process.env.APP_URL
+      : `${proto}://${host}`;
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.send(renderRegistryLlmsTxt(origin));
+  });
+
+  // ---------------------------------------------------------------------------
+  // 11. DISCORD BOT RUNNER (GITHUB-ACTIONS-STYLE SELF-HOSTED BOT HOSTING)
+  // ---------------------------------------------------------------------------
+  app.get('/api/discord/bots', async (_req, res) => {
+    res.json({ bots: await listDiscordBots(prisma) });
+  });
+
+  const discordBotSchema = z.object({
+    name: z.string().min(2).max(80),
+    description: z.string().max(400).default(''),
+    mode: z.enum(['event_bridge', 'slash_command', 'scheduled_dispatch']).default('event_bridge'),
+    applicationId: z.string().max(64).default(''),
+    guildId: z.string().max(64).default(''),
+    defaultChannelId: z.string().max(64).default(''),
+    tokenSecretName: z.string().min(2).max(80).default('DISCORD_BOT_TOKEN'),
+    publicKeySecret: z.string().max(80).default('DISCORD_PUBLIC_KEY'),
+    commands: z
+      .array(
+        z.object({
+          name: z.string().min(1).max(32),
+          description: z.string().max(120).default(''),
+          responseTemplate: z.string().min(1).max(1600),
+          triggerWorkflowSlug: z.string().optional(),
+        })
+      )
+      .default([]),
+    triggerEvents: z.array(z.string()).default([]),
+    scheduleMinutes: z.number().int().min(0).max(1440).default(0),
+    enabled: z.boolean().default(true),
+  });
+
+  app.post('/api/discord/bots', adminLockGuard, async (req, res) => {
+    const parsed = discordBotSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid Discord bot configuration', details: parsed.error.flatten() });
+      return;
+    }
+    const baseSlug = parsed.data.name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 42) || 'discord-bot';
+    const slug = `${baseSlug}-${crypto.randomBytes(2).toString('hex')}`;
+    const created = await prisma.discordBotConfig.create({
+      data: {
+        slug,
+        name: parsed.data.name,
+        description: parsed.data.description,
+        mode: parsed.data.mode,
+        applicationId: parsed.data.applicationId,
+        guildId: parsed.data.guildId,
+        defaultChannelId: parsed.data.defaultChannelId,
+        tokenSecretName: parsed.data.tokenSecretName.toUpperCase(),
+        publicKeySecret: parsed.data.publicKeySecret.toUpperCase(),
+        commandsJson: JSON.stringify(parsed.data.commands),
+        triggerEventsJson: JSON.stringify(parsed.data.triggerEvents),
+        scheduleMinutes: parsed.data.scheduleMinutes,
+        enabled: parsed.data.enabled,
+        status: parsed.data.enabled ? 'running' : 'paused',
+      },
+    });
+    res.status(201).json({ id: created.id, bots: await listDiscordBots(prisma) });
+  });
+
+  app.patch('/api/discord/bots/:id', adminLockGuard, async (req, res) => {
+    const parsed = discordBotSchema.partial().safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid Discord bot update' });
+      return;
+    }
+    const d = parsed.data;
+    await prisma.discordBotConfig.update({
+      where: { id: req.params.id },
+      data: {
+        ...(d.name !== undefined ? { name: d.name } : {}),
+        ...(d.description !== undefined ? { description: d.description } : {}),
+        ...(d.mode !== undefined ? { mode: d.mode } : {}),
+        ...(d.applicationId !== undefined ? { applicationId: d.applicationId } : {}),
+        ...(d.guildId !== undefined ? { guildId: d.guildId } : {}),
+        ...(d.defaultChannelId !== undefined ? { defaultChannelId: d.defaultChannelId } : {}),
+        ...(d.tokenSecretName !== undefined ? { tokenSecretName: d.tokenSecretName.toUpperCase() } : {}),
+        ...(d.commands !== undefined ? { commandsJson: JSON.stringify(d.commands) } : {}),
+        ...(d.triggerEvents !== undefined ? { triggerEventsJson: JSON.stringify(d.triggerEvents) } : {}),
+        ...(d.scheduleMinutes !== undefined ? { scheduleMinutes: d.scheduleMinutes } : {}),
+        ...(d.enabled !== undefined
+          ? { enabled: d.enabled, status: d.enabled ? 'running' : 'paused' }
+          : {}),
+      },
+    });
+    res.json({ bots: await listDiscordBots(prisma) });
+  });
+
+  app.delete('/api/discord/bots/:id', adminLockGuard, async (req, res) => {
+    await prisma.discordBotConfig.delete({ where: { id: req.params.id } }).catch(() => null);
+    res.json({ deleted: true, bots: await listDiscordBots(prisma) });
+  });
+
+  app.post('/api/discord/bots/:id/run', adminLockGuard, async (req, res) => {
+    try {
+      const run = await executeDiscordBotRun(prisma, req.params.id, {
+        triggerType: String(req.body?.triggerType || 'manual_test'),
+        commandName: typeof req.body?.commandName === 'string' ? req.body.commandName : undefined,
+        authorName: typeof req.body?.authorName === 'string' ? req.body.authorName : 'workspace-user',
+        liveSend: Boolean(req.body?.liveSend),
+      });
+      res.json({ run, bots: await listDiscordBots(prisma) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Discord bot run failed' });
+    }
+  });
+
+  app.post('/api/discord/interactions/:botId', async (req, res) => {
+    try {
+      const responsePayload = await handleDiscordInteraction(
+        prisma,
+        req.params.botId,
+        (req.body || {}) as Record<string, unknown>
+      );
+      res.json(responsePayload);
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Bot not found' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 12. PERSISTENT HOLD QUEUE & BACKGROUND WORKFLOW SCHEDULER
+  // ---------------------------------------------------------------------------
+  app.get('/api/scheduler/jobs', async (_req, res) => {
+    res.json({ jobs: await listScheduledJobs(prisma) });
+  });
+
+  app.post('/api/scheduler/jobs', adminLockGuard, async (req, res) => {
+    const schema = z.object({
+      ruleId: z.string().min(1),
+      ruleName: z.string().min(1).max(120),
+      jobType: z.enum(['wait_hold', 'interval_schedule']).default('wait_hold'),
+      delayMinutes: z.number().min(1).max(10080).default(360),
+      payload: z.record(z.string(), z.unknown()).default({}),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid scheduled job request' });
+      return;
+    }
+    const runAt = new Date(Date.now() + parsed.data.delayMinutes * 60_000);
+    await prisma.scheduledWorkflowJob.create({
+      data: {
+        ruleId: parsed.data.ruleId,
+        ruleName: parsed.data.ruleName,
+        jobType: parsed.data.jobType,
+        payloadJson: JSON.stringify(parsed.data.payload),
+        runAt,
+        status: 'queued',
+        resultSummary: `Scheduled to run in ${parsed.data.delayMinutes}m (${runAt.toISOString()}).`,
+      },
+    });
+    res.status(201).json({ jobs: await listScheduledJobs(prisma) });
+  });
+
+  app.post('/api/scheduler/jobs/:id/run-now', adminLockGuard, async (req, res) => {
+    try {
+      const job = await executeScheduledJobById(prisma, req.params.id, (evt) =>
+        broadcastAgentBoardEvent(evt)
+      );
+      res.json({ job, jobs: await listScheduledJobs(prisma) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to execute job' });
+    }
+  });
+
+  app.post('/api/scheduler/jobs/:id/cancel', adminLockGuard, async (req, res) => {
+    await prisma.scheduledWorkflowJob
+      .update({
+        where: { id: req.params.id },
+        data: { status: 'cancelled', resultSummary: 'Cancelled manually by workspace operator.' },
+      })
+      .catch(() => null);
+    res.json({ jobs: await listScheduledJobs(prisma) });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 13. PAGE VERSION HISTORY & POINT-IN-TIME SNAPSHOTS
+  // ---------------------------------------------------------------------------
+  app.get('/api/pages/:pageId/versions', async (req, res) => {
+    res.json({ versions: await listPageVersions(prisma, req.params.pageId) });
+  });
+
+  app.post('/api/pages/:pageId/versions', async (req, res) => {
+    const schema = z.object({
+      title: z.string().max(240),
+      icon: z.string().max(16).optional(),
+      markdown: z.string().max(250_000),
+      authorName: z.string().max(60).optional(),
+      reason: z.string().max(120).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid version snapshot payload' });
+      return;
+    }
+    const result = await savePageVersionSnapshot(prisma, {
+      pageId: req.params.pageId,
+      ...parsed.data,
+    });
+    res.status(201).json({
+      ...result,
+      versions: await listPageVersions(prisma, req.params.pageId),
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 14. HUMAN-IN-THE-LOOP AGENT APPROVAL QUEUE
+  // ---------------------------------------------------------------------------
+  app.get('/api/approvals', async (_req, res) => {
+    res.json({ approvals: await listPendingApprovals(prisma) });
+  });
+
+  app.post('/api/approvals/:id/decide', adminLockGuard, async (req, res) => {
+    const schema = z.object({
+      decision: z.enum(['approved', 'rejected']),
+      decidedBy: z.string().max(60).default('Workspace Owner'),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid approval decision' });
+      return;
+    }
+    try {
+      const updated = await decidePendingApproval(
+        prisma,
+        req.params.id,
+        parsed.data.decision,
+        parsed.data.decidedBy,
+        (evt) => broadcastAgentBoardEvent(evt)
+      );
+      res.json({ approval: updated, approvals: await listPendingApprovals(prisma) });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Approval not found' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 15. INBOUND GITHUB WEBHOOK RECEIVER (HMAC-SHA256)
+  // ---------------------------------------------------------------------------
+  app.post('/api/webhooks/github', async (req, res) => {
+    const startMs = Date.now();
+    const rawBody = (req as Request & { rawBody?: string }).rawBody || JSON.stringify(req.body || {});
+    const eventType = String(req.get('x-github-event') || 'pull_request');
+    const signatureHeader = req.get('x-hub-signature-256') || undefined;
+
+    const result = await processInboundGitHubWebhook(prisma, {
+      eventType,
+      signatureHeader,
+      rawBody,
+      onBoardEvent: (evt) => broadcastAgentBoardEvent(evt),
+    });
+
+    await recordAudit(
+      'github-webhook',
+      'POST',
+      '/api/webhooks/github',
+      result.verified ? 200 : 401,
+      startMs,
+      result.summary
+    );
+
+    if (!result.verified) {
+      res.status(401).json({ error: result.summary });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/webhooks/github/simulate', adminLockGuard, async (req, res) => {
+    const eventType = String(req.body?.eventType || 'pull_request');
+    const testSecret = `whsec_sim_${crypto.randomBytes(8).toString('hex')}`;
+    const samplePayload =
+      eventType === 'issues'
+        ? {
+            action: 'opened',
+            repository: { full_name: 'folio-hq/folio-workspace' },
+            sender: { login: 'codex-swe' },
+            issue: {
+              number: 108,
+              title: 'Verify HMAC-SHA256 inbound webhook trigger pipeline',
+              state: 'open',
+              user: { login: 'codex-swe' },
+            },
+          }
+        : {
+            action: 'closed',
+            repository: { full_name: 'folio-hq/folio-workspace' },
+            sender: { login: 'claude-architect' },
+            pull_request: {
+              number: 42,
+              title: 'Fix WebSocket idempotent opId deduplication',
+              state: 'closed',
+              merged: true,
+              user: { login: 'codex-swe' },
+            },
+          };
+
+    const signed = createSignedTestWebhook(eventType, samplePayload, testSecret);
+    const result = await processInboundGitHubWebhook(prisma, {
+      eventType: signed.eventType,
+      signatureHeader: signed.signatureHeader,
+      rawBody: signed.rawBody,
+      allowTestSecretOverride: testSecret,
+      onBoardEvent: (evt) => broadcastAgentBoardEvent(evt),
+    });
+
+    res.json({
+      ...result,
+      signaturePreview: `${signed.signatureHeader.slice(0, 22)}…`,
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 16. ENCRYPTED BACKUP ROTATION & MASTER VAULT KEY ROTATION
+  // ---------------------------------------------------------------------------
+  app.get('/api/storage/backups', async (_req, res) => {
+    res.json({ backups: await listBackupLogs(prisma) });
+  });
+
+  app.post('/api/storage/backups/snapshot', adminLockGuard, async (req, res) => {
+    const destination = String(req.body?.destination || 'local_vault');
+    const tier = (['daily', 'weekly', 'manual'].includes(String(req.body?.retentionTier))
+      ? String(req.body?.retentionTier)
+      : 'daily') as 'daily' | 'weekly' | 'manual';
+    const created = await createAndVerifyBackupSnapshot(prisma, destination, tier);
+    res.status(201).json({ backup: created, backups: await listBackupLogs(prisma) });
+  });
+
+  app.post('/api/storage/backups/rotate', adminLockGuard, async (req, res) => {
+    const retainDaily = Math.max(1, Math.min(90, Number(req.body?.retainDaily ?? 7)));
+    const retainWeekly = Math.max(1, Math.min(52, Number(req.body?.retainWeekly ?? 4)));
+    const result = await rotateBackupSnapshots(prisma, { retainDaily, retainWeekly });
+    res.json({ ...result, backups: await listBackupLogs(prisma) });
+  });
+
+  app.post('/api/vault/rotate-key', async (req, res) => {
+    const schema = z.object({
+      salt: z.string().min(8).max(128),
+      keyFingerprint: z.string().min(8).max(64),
+      verifierIv: z.string().nullable().optional(),
+      verifierCipher: z.string().nullable().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid key rotation payload' });
+      return;
+    }
+    const existing = await prisma.workspaceVault.findUnique({ where: { id: 'default' } });
+    const nextVersion = (existing?.keyVersion || 1) + 1;
+    const updated = await prisma.workspaceVault.upsert({
+      where: { id: 'default' },
+      update: {
+        salt: parsed.data.salt,
+        keyFingerprint: parsed.data.keyFingerprint,
+        keyVersion: nextVersion,
+        verifierIv: parsed.data.verifierIv ?? null,
+        verifierCipher: parsed.data.verifierCipher ?? null,
+      },
+      create: {
+        id: 'default',
+        salt: parsed.data.salt,
+        keyFingerprint: parsed.data.keyFingerprint,
+        keyVersion: nextVersion,
+        verifierIv: parsed.data.verifierIv ?? null,
+        verifierCipher: parsed.data.verifierCipher ?? null,
+      },
+    });
+    res.json({
+      vault: {
+        workspaceId: updated.id,
+        salt: updated.salt,
+        keyFingerprint: updated.keyFingerprint,
+        keyVersion: updated.keyVersion,
+        hasPassphrase: Boolean(updated.verifierCipher),
+      },
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 16B. GOOGLE GEMINI ANTIGRAVITY DIRECT OAUTH 2.0 PKCE FLOW
+  // ---------------------------------------------------------------------------
+  app.get('/api/antigravity/oauth/status', async (req, res) => {
+    const status = await getAntigravityOAuthStatus(prisma, req);
+    res.json({ status });
+  });
+
+  app.get('/api/antigravity/oauth/url', (req, res) => {
+    try {
+      const payload = createAntigravityAuthorizeUrl(req);
+      res.json(payload);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Google Gemini Antigravity OAuth is not configured.',
+      });
+    }
+  });
+
+  const handleAntigravityOAuthCallback = async (req: Request, res: Response) => {
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+    const errParam =
+      typeof req.query.error_description === 'string'
+        ? req.query.error_description
+        : typeof req.query.error === 'string'
+          ? req.query.error
+          : '';
+
+    const sendPopupHtml = (ok: boolean, message: string, email?: string) => {
+      const safeMsg = escapeHtml(message);
+      const payloadJson = JSON.stringify(
+        ok
+          ? { type: 'ANTIGRAVITY_OAUTH_SUCCESS', provider: 'gemini_antigravity', email: email || '' }
+          : { type: 'ANTIGRAVITY_OAUTH_ERROR', provider: 'gemini_antigravity', error: message }
+      ).replace(/</g, '\\u003c');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.send(`<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Folio — Google Gemini Antigravity OAuth</title></head>
+  <body style="font-family:system-ui,-apple-system,sans-serif;padding:32px;color:#37352F;background:#FFFFFF;">
+    <h2 style="margin:0 0 8px;">${ok ? 'Google Gemini Antigravity Connected' : 'Antigravity Connection Failed'}</h2>
+    <p style="margin:0;color:#787774;font-size:14px;">${safeMsg}</p>
+    <script>
+      if (window.opener) {
+        window.opener.postMessage(${payloadJson}, '*');
+        setTimeout(function() { window.close(); }, 350);
+      } else {
+        window.location.href = '/';
+      }
+    </script>
+  </body>
+</html>`);
+    };
+
+    if (errParam) {
+      sendPopupHtml(false, errParam);
+      return;
+    }
+
+    const stateMeta = state ? consumeAntigravityOAuthState(state) : null;
+    if (!code || !stateMeta) {
+      sendPopupHtml(false, 'Invalid or expired OAuth state. Please start the Antigravity login again from Folio Settings.');
+      return;
+    }
+
+    try {
+      const account = await completeAntigravityOAuthCallback(prisma, code, stateMeta);
+      sendPopupHtml(
+        true,
+        `Connected as ${account.email}. Direct Gemini Antigravity routing is now active.`,
+        account.email
+      );
+    } catch (err) {
+      sendPopupHtml(false, err instanceof Error ? err.message : 'Unable to complete Google Gemini OAuth.');
+    }
+  };
+
+  app.get(['/api/oauth/antigravity/callback', '/api/oauth/antigravity/callback/'], handleAntigravityOAuthCallback);
+
+  app.delete('/api/antigravity/oauth/connection', adminLockGuard, async (req, res) => {
+    await disconnectAntigravityOAuth(prisma);
+    res.json({ disconnected: true, status: await getAntigravityOAuthStatus(prisma, req) });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 16C. HOSTED EXTERNAL APPLICATION DATABASES (AI GAME MEMORY, GRAPH & BOARD)
+  // ---------------------------------------------------------------------------
+  app.get('/api/ext-db/databases', async (_req, res) => {
+    res.json({ databases: await listExternalDatabases(prisma) });
+  });
+
+  const createExternalDbSchema = z.object({
+    name: z.string().min(2).max(96),
+    appType: z.enum(['ai_game_memory', 'agent_state', 'telemetry', 'custom']).default('ai_game_memory'),
+    description: z.string().max(400).default(''),
+    securityMode: z
+      .enum(['ed25519_ssh_sig', 'ssh_tunnel_only', 'hmac_sha256_timestamp'])
+      .default('ed25519_ssh_sig'),
+    ipAllowlist: z.array(z.string().max(64)).default(['127.0.0.1', '::1']),
+    requireTimestampWindowSec: z.number().int().min(30).max(3600).default(300),
+    rateLimitPerMinute: z.number().int().min(10).max(1200).default(120),
+  });
+
+  app.post('/api/ext-db/databases', adminLockGuard, async (req, res) => {
+    const parsed = createExternalDbSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid external database configuration', details: parsed.error.flatten() });
+      return;
+    }
+    const baseSlug =
+      parsed.data.name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 42) || 'app-db';
+    const slug = `${baseSlug}-${crypto.randomBytes(2).toString('hex')}`;
+    const created = await prisma.externalAppDatabase.create({
+      data: {
+        slug,
+        name: parsed.data.name,
+        appType: parsed.data.appType,
+        description: parsed.data.description,
+        securityMode: parsed.data.securityMode,
+        ipAllowlistJson: JSON.stringify(parsed.data.ipAllowlist),
+        requireTimestampWindowSec: parsed.data.requireTimestampWindowSec,
+        rateLimitPerMinute: parsed.data.rateLimitPerMinute,
+      },
+    });
+    const { publicKey, privateKeyPem } = await generateAndAttachDatabaseKey(
+      prisma,
+      created.id,
+      `${baseSlug}-primary-key`,
+      ['read', 'write']
+    );
+    res.status(201).json({
+      id: created.id,
+      slug: created.slug,
+      initialKey: publicKey,
+      initialPrivateKeyPem: privateKeyPem,
+      databases: await listExternalDatabases(prisma),
+    });
+  });
+
+  app.patch('/api/ext-db/databases/:id/security', adminLockGuard, async (req, res) => {
+    const schema = z.object({
+      securityMode: z.enum(['ed25519_ssh_sig', 'ssh_tunnel_only', 'hmac_sha256_timestamp']).optional(),
+      ipAllowlist: z.array(z.string().max(64)).optional(),
+      requireTimestampWindowSec: z.number().int().min(30).max(3600).optional(),
+      rateLimitPerMinute: z.number().int().min(10).max(1200).optional(),
+      defaultView: z.enum(['graph', 'board', 'table']).optional(),
+      boardGroupField: z.enum(['status', 'category', 'nodeType']).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid security policy update' });
+      return;
+    }
+    const d = parsed.data;
+    await prisma.externalAppDatabase.update({
+      where: { id: req.params.id },
+      data: {
+        ...(d.securityMode !== undefined ? { securityMode: d.securityMode } : {}),
+        ...(d.ipAllowlist !== undefined ? { ipAllowlistJson: JSON.stringify(d.ipAllowlist) } : {}),
+        ...(d.requireTimestampWindowSec !== undefined
+          ? { requireTimestampWindowSec: d.requireTimestampWindowSec }
+          : {}),
+        ...(d.rateLimitPerMinute !== undefined ? { rateLimitPerMinute: d.rateLimitPerMinute } : {}),
+        ...(d.defaultView !== undefined ? { defaultView: d.defaultView } : {}),
+        ...(d.boardGroupField !== undefined ? { boardGroupField: d.boardGroupField } : {}),
+      },
+    });
+    res.json({ snapshot: await getExternalDatabaseSnapshot(prisma, req.params.id) });
+  });
+
+  app.delete('/api/ext-db/databases/:id', adminLockGuard, async (req, res) => {
+    await prisma.externalAppDatabase.delete({ where: { id: req.params.id } }).catch(() => null);
+    res.json({ deleted: true, databases: await listExternalDatabases(prisma) });
+  });
+
+  app.post('/api/ext-db/databases/:id/keys/generate', adminLockGuard, async (req, res) => {
+    const label = typeof req.body?.label === 'string' ? req.body.label.trim() : 'Game Server Key';
+    const rawScopes = Array.isArray(req.body?.scopes) ? req.body.scopes : ['read', 'write'];
+    const scopes = rawScopes.filter((s: unknown): s is 'read' | 'write' | 'admin' =>
+      s === 'read' || s === 'write' || s === 'admin'
+    );
+    try {
+      const { publicKey, privateKeyPem } = await generateAndAttachDatabaseKey(
+        prisma,
+        req.params.id,
+        label,
+        scopes.length ? scopes : ['read', 'write']
+      );
+      res.status(201).json({
+        publicKey,
+        privateKeyPem,
+        snapshot: await getExternalDatabaseSnapshot(prisma, req.params.id),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to generate keypair' });
+    }
+  });
+
+  app.post('/api/ext-db/databases/:id/keys/import', adminLockGuard, async (req, res) => {
+    const label = typeof req.body?.label === 'string' ? req.body.label.trim() : 'Imported SSH Key';
+    const publicKeyText = typeof req.body?.publicKey === 'string' ? req.body.publicKey : '';
+    const rawScopes = Array.isArray(req.body?.scopes) ? req.body.scopes : ['read', 'write'];
+    const scopes = rawScopes.filter((s: unknown): s is 'read' | 'write' | 'admin' =>
+      s === 'read' || s === 'write' || s === 'admin'
+    );
+    try {
+      const imported = await importPublicKeyForDatabase(
+        prisma,
+        req.params.id,
+        label,
+        publicKeyText,
+        scopes.length ? scopes : ['read', 'write']
+      );
+      res.status(201).json({
+        publicKey: imported,
+        snapshot: await getExternalDatabaseSnapshot(prisma, req.params.id),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid Ed25519 SSH public key' });
+    }
+  });
+
+  app.delete('/api/ext-db/databases/:id/keys/:keyId', adminLockGuard, async (req, res) => {
+    const db = await prisma.externalAppDatabase.findUnique({ where: { id: req.params.id } });
+    if (!db) {
+      res.status(404).json({ error: 'Database not found' });
+      return;
+    }
+    const existing = safeJsonParse<Array<{ id: string }>>(db.allowedPublicKeysJson, []);
+    const remaining = existing.filter((k) => k.id !== req.params.keyId);
+    await prisma.externalAppDatabase.update({
+      where: { id: req.params.id },
+      data: { allowedPublicKeysJson: JSON.stringify(remaining) },
+    });
+    res.json({ snapshot: await getExternalDatabaseSnapshot(prisma, req.params.id) });
+  });
+
+  app.get('/api/ext-db/databases/:id/records', async (req, res) => {
+    const snapshot = await getExternalDatabaseSnapshot(prisma, req.params.id);
+    if (!snapshot) {
+      res.status(404).json({ error: 'Database not found' });
+      return;
+    }
+    res.json(snapshot);
+  });
+
+  const externalRecordSchema = z.object({
+    externalKey: z.string().min(1).max(96),
+    title: z.string().min(1).max(160),
+    saveSlot: z.string().min(1).max(48).default('main'),
+    gameTurn: z.number().int().min(1).max(999999).default(1),
+    nodeType: z.enum(['character', 'location', 'memory', 'quest', 'faction', 'item', 'fact']).default('memory'),
+    category: z.enum(['episodic', 'semantic', 'relationship', 'quest_state', 'secret']).default('episodic'),
+    status: z.enum(['active', 'pinned', 'consolidated', 'forgotten']).default('active'),
+    importance: z.number().min(0).max(1).default(0.75),
+    tags: z.array(z.string().max(40)).default([]),
+    payload: z.record(z.string(), z.unknown()).default({}),
+    payloadPreview: z.string().max(220).optional(),
+    sourceApp: z.string().max(64).optional(),
+  });
+
+  app.post('/api/ext-db/databases/:id/records', adminLockGuard, async (req, res) => {
+    const parsed = externalRecordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid memory record payload', details: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const record = await upsertEncryptedExternalRecord(prisma, req.params.id, parsed.data);
+      res.status(201).json({ record, snapshot: await getExternalDatabaseSnapshot(prisma, req.params.id) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to store record' });
+    }
+  });
+
+  app.patch('/api/ext-db/databases/:id/records/:recordId', adminLockGuard, async (req, res) => {
+    const existing = await prisma.externalDbRecord.findFirst({
+      where: { id: req.params.recordId, databaseId: req.params.id },
+    });
+    if (!existing) {
+      res.status(404).json({ error: 'Record not found' });
+      return;
+    }
+    const schema = externalRecordSchema.partial();
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid record update' });
+      return;
+    }
+    const d = parsed.data;
+    const currentSnapshot = await getExternalDatabaseSnapshot(prisma, req.params.id);
+    const currentRec = currentSnapshot?.records.find((r) => r.id === req.params.recordId);
+    const updated = await upsertEncryptedExternalRecord(prisma, req.params.id, {
+      externalKey: existing.externalKey,
+      saveSlot: d.saveSlot ?? existing.saveSlot,
+      gameTurn: d.gameTurn ?? existing.gameTurn,
+      title: d.title ?? existing.title,
+      nodeType: (d.nodeType ?? existing.nodeType) as 'memory',
+      category: (d.category ?? existing.category) as 'episodic',
+      status: (d.status ?? existing.status) as 'active',
+      importance: d.importance ?? existing.importance,
+      tags: d.tags ?? currentRec?.tags ?? [],
+      payload: d.payload ?? currentRec?.payload ?? {},
+      payloadPreview: d.payloadPreview ?? existing.payloadPreview,
+      sourceApp: d.sourceApp ?? existing.sourceApp,
+    });
+    res.json({ record: updated, snapshot: await getExternalDatabaseSnapshot(prisma, req.params.id) });
+  });
+
+  app.delete('/api/ext-db/databases/:id/records/:recordId', adminLockGuard, async (req, res) => {
+    await prisma.externalDbRecord
+      .deleteMany({ where: { id: req.params.recordId, databaseId: req.params.id } })
+      .catch(() => null);
+    res.json({ deleted: true, snapshot: await getExternalDatabaseSnapshot(prisma, req.params.id) });
+  });
+
+  app.post('/api/ext-db/databases/:id/edges', adminLockGuard, async (req, res) => {
+    const schema = z.object({
+      sourceRecordId: z.string().min(1),
+      targetRecordId: z.string().min(1),
+      relation: z.string().min(1).max(60),
+      weight: z.number().min(0.1).max(1).default(0.8),
+      saveSlot: z.string().min(1).max(48).optional(),
+      gameTurn: z.number().int().min(1).max(999999).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success || parsed.data.sourceRecordId === parsed.data.targetRecordId) {
+      res.status(400).json({ error: 'Invalid edge parameters (source and target must differ).' });
+      return;
+    }
+    const [srcRec, dstRec] = await Promise.all([
+      prisma.externalDbRecord.findUnique({ where: { id: parsed.data.sourceRecordId } }),
+      prisma.externalDbRecord.findUnique({ where: { id: parsed.data.targetRecordId } }),
+    ]);
+    await prisma.externalDbEdge.create({
+      data: {
+        databaseId: req.params.id,
+        saveSlot: parsed.data.saveSlot || srcRec?.saveSlot || 'main',
+        gameTurn: parsed.data.gameTurn ?? Math.max(srcRec?.gameTurn ?? 1, dstRec?.gameTurn ?? 1),
+        sourceRecordId: parsed.data.sourceRecordId,
+        targetRecordId: parsed.data.targetRecordId,
+        relation: parsed.data.relation.trim(),
+        weight: parsed.data.weight,
+      },
+    });
+    res.status(201).json({ snapshot: await getExternalDatabaseSnapshot(prisma, req.params.id) });
+  });
+
+  app.delete('/api/ext-db/databases/:id/edges/:edgeId', adminLockGuard, async (req, res) => {
+    await prisma.externalDbEdge
+      .deleteMany({ where: { id: req.params.edgeId, databaseId: req.params.id } })
+      .catch(() => null);
+    res.json({ deleted: true, snapshot: await getExternalDatabaseSnapshot(prisma, req.params.id) });
+  });
+
+  app.post('/api/ext-db/databases/:id/security-self-test', adminLockGuard, async (req, res) => {
+    try {
+      const result = await runExternalDbSecuritySelfTest(prisma, req.params.id);
+      res.json({ result, snapshot: await getExternalDatabaseSnapshot(prisma, req.params.id) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Security self-test failed' });
+    }
+  });
+
+  // External Application Signed Data Plane (Ed25519 SSH Key + Timestamp + Nonce + IP Allowlist)
+  app.get('/api/ext-db/v1/:slug/records', async (req, res) => {
+    const auth = await authenticateExternalDbApiRequest(prisma, req.params.slug, 'read', {
+      method: 'GET',
+      path: req.path,
+      bodyRaw: '',
+      clientIp: req.ip || req.socket.remoteAddress || '127.0.0.1',
+      headers: {
+        keyId: req.get('x-folio-key-id') || undefined,
+        timestamp: req.get('x-folio-timestamp') || undefined,
+        nonce: req.get('x-folio-nonce') || undefined,
+        signature: req.get('x-folio-signature') || undefined,
+      },
+    });
+    if (!auth.ok) {
+      res.status(auth.statusCode).json({ error: auth.error });
+      return;
+    }
+    const snapshot = await getExternalDatabaseSnapshot(prisma, auth.databaseId);
+    res.json({
+      database: snapshot?.database.slug,
+      records: snapshot?.records ?? [],
+      edges: snapshot?.edges ?? [],
+    });
+  });
+
+  app.post('/api/ext-db/v1/:slug/records', async (req, res) => {
+    const rawBody = (req as Request & { rawBody?: string }).rawBody || JSON.stringify(req.body || {});
+    const auth = await authenticateExternalDbApiRequest(prisma, req.params.slug, 'write', {
+      method: 'POST',
+      path: req.path,
+      bodyRaw: rawBody,
+      clientIp: req.ip || req.socket.remoteAddress || '127.0.0.1',
+      headers: {
+        keyId: req.get('x-folio-key-id') || undefined,
+        timestamp: req.get('x-folio-timestamp') || undefined,
+        nonce: req.get('x-folio-nonce') || undefined,
+        signature: req.get('x-folio-signature') || undefined,
+      },
+    });
+    if (!auth.ok) {
+      res.status(auth.statusCode).json({ error: auth.error });
+      return;
+    }
+    const parsed = externalRecordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid memory record payload', details: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const record = await upsertEncryptedExternalRecord(prisma, auth.databaseId, {
+        ...parsed.data,
+        sourceApp: parsed.data.sourceApp || auth.keyLabel,
+      });
+      res.status(201).json({ ok: true, record });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to write record' });
+    }
+  });
+
+  app.post('/api/ext-db/v1/:slug/edges', async (req, res) => {
+    const rawBody = (req as Request & { rawBody?: string }).rawBody || JSON.stringify(req.body || {});
+    const auth = await authenticateExternalDbApiRequest(prisma, req.params.slug, 'write', {
+      method: 'POST',
+      path: req.path,
+      bodyRaw: rawBody,
+      clientIp: req.ip || req.socket.remoteAddress || '127.0.0.1',
+      headers: {
+        keyId: req.get('x-folio-key-id') || undefined,
+        timestamp: req.get('x-folio-timestamp') || undefined,
+        nonce: req.get('x-folio-nonce') || undefined,
+        signature: req.get('x-folio-signature') || undefined,
+      },
+    });
+    if (!auth.ok) {
+      res.status(auth.statusCode).json({ error: auth.error });
+      return;
+    }
+    const schema = z.object({
+      sourceExternalKey: z.string().min(1),
+      targetExternalKey: z.string().min(1),
+      saveSlot: z.string().min(1).max(48).default('main'),
+      gameTurn: z.number().int().min(1).max(999999).optional(),
+      relation: z.string().min(1).max(60),
+      weight: z.number().min(0.1).max(1).default(0.8),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid edge payload' });
+      return;
+    }
+    const [src, dst] = await Promise.all([
+      prisma.externalDbRecord.findUnique({
+        where: {
+          databaseId_saveSlot_externalKey: {
+            databaseId: auth.databaseId,
+            saveSlot: parsed.data.saveSlot,
+            externalKey: parsed.data.sourceExternalKey,
+          },
+        },
+      }),
+      prisma.externalDbRecord.findUnique({
+        where: {
+          databaseId_saveSlot_externalKey: {
+            databaseId: auth.databaseId,
+            saveSlot: parsed.data.saveSlot,
+            externalKey: parsed.data.targetExternalKey,
+          },
+        },
+      }),
+    ]);
+    if (!src || !dst) {
+      res.status(404).json({ error: 'Source or target externalKey not found in this database save slot.' });
+      return;
+    }
+    const edge = await prisma.externalDbEdge.create({
+      data: {
+        databaseId: auth.databaseId,
+        saveSlot: parsed.data.saveSlot,
+        gameTurn: parsed.data.gameTurn ?? Math.max(src.gameTurn, dst.gameTurn),
+        sourceRecordId: src.id,
+        targetRecordId: dst.id,
+        relation: parsed.data.relation.trim(),
+        weight: parsed.data.weight,
+      },
+    });
+    res.status(201).json({ ok: true, edge });
+  });
+
+  // External DB Hybrid Semantic + Graph Recall, Memory Consolidation & Save-Slot Branches
+  app.post('/api/ext-db/databases/:id/recall', async (req, res) => {
+    const schema = z.object({
+      query: z.string().max(400).default(''),
+      saveSlot: z.string().min(1).max(48).default('main'),
+      maxTurn: z.number().int().min(1).nullable().optional(),
+      topK: z.number().int().min(1).max(20).default(6),
+      includeForgotten: z.boolean().default(false),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid recall query parameters.' });
+      return;
+    }
+    try {
+      const result = await recallExternalDbMemories(prisma, req.params.id, parsed.data);
+      res.json(result);
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Recall failed' });
+    }
+  });
+
+  app.post('/api/ext-db/databases/:id/consolidate', adminLockGuard, async (req, res) => {
+    const schema = z.object({
+      saveSlot: z.string().min(1).max(48).default('main'),
+      importanceCeiling: z.number().min(0.1).max(1).default(0.92),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid consolidation parameters.' });
+      return;
+    }
+    try {
+      const result = await consolidateExternalDbMemories(prisma, req.params.id, parsed.data);
+      const snapshot = await getExternalDatabaseSnapshot(prisma, req.params.id);
+      res.json({ result, snapshot });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Consolidation failed' });
+    }
+  });
+
+  app.get('/api/ext-db/databases/:id/branches', async (req, res) => {
+    const branches = await listExternalDbBranches(prisma, req.params.id);
+    res.json({ branches });
+  });
+
+  app.post('/api/ext-db/databases/:id/branches/fork', adminLockGuard, async (req, res) => {
+    const schema = z.object({
+      sourceSlot: z.string().min(1).max(48).default('main'),
+      targetSlot: z.string().min(1).max(48),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide both sourceSlot and targetSlot names.' });
+      return;
+    }
+    try {
+      const forked = await forkExternalDbBranch(
+        prisma,
+        req.params.id,
+        parsed.data.sourceSlot,
+        parsed.data.targetSlot
+      );
+      const [snapshot, branches] = await Promise.all([
+        getExternalDatabaseSnapshot(prisma, req.params.id),
+        listExternalDbBranches(prisma, req.params.id),
+      ]);
+      res.status(201).json({ forked, snapshot, branches });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Fork failed' });
+    }
+  });
+
+  // Signed External Recall endpoint for AI Game Servers
+  app.post('/api/ext-db/v1/:slug/recall', async (req, res) => {
+    const rawBody = (req as Request & { rawBody?: string }).rawBody || JSON.stringify(req.body || {});
+    const auth = await authenticateExternalDbApiRequest(prisma, req.params.slug, 'read', {
+      method: 'POST',
+      path: req.path,
+      bodyRaw: rawBody,
+      clientIp: req.ip || req.socket.remoteAddress || '127.0.0.1',
+      headers: {
+        keyId: req.get('x-folio-key-id') || undefined,
+        timestamp: req.get('x-folio-timestamp') || undefined,
+        nonce: req.get('x-folio-nonce') || undefined,
+        signature: req.get('x-folio-signature') || undefined,
+      },
+    });
+    if (!auth.ok) {
+      res.status(auth.statusCode).json({ error: auth.error });
+      return;
+    }
+    res.locals.auditActor = auth.keyLabel;
+    res.locals.auditTarget = `ext-db:${req.params.slug}/recall`;
+    const schema = z.object({
+      query: z.string().max(400).default(''),
+      saveSlot: z.string().min(1).max(48).default('main'),
+      maxTurn: z.number().int().min(1).nullable().optional(),
+      topK: z.number().int().min(1).max(20).default(6),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid recall query payload.' });
+      return;
+    }
+    const result = await recallExternalDbMemories(prisma, auth.databaseId, parsed.data);
+    res.json(result);
+  });
+
+  // ---------------------------------------------------------------------------
+  // 16B. API / MCP SANDBOX MODE & APPEND-ONLY AGENT AUDIT TRAIL
+  // ---------------------------------------------------------------------------
+  app.get('/api/sandbox/state', (_req, res) => {
+    res.json({ sandbox: getWorkspaceSandboxSummary() });
+  });
+
+  app.post('/api/sandbox/execute', async (req, res) => {
+    const schema = z.object({
+      method: z.enum(['GET', 'POST', 'PATCH', 'PUT', 'DELETE']).default('POST'),
+      path: z.string().min(1).max(240),
+      actor: z.string().max(80).optional(),
+      body: z.unknown().optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid sandbox execution request.' });
+      return;
+    }
+    const result = await runWorkspaceSandboxRequest(prisma, {
+      method: parsed.data.method,
+      path: parsed.data.path,
+      actor: parsed.data.actor || 'Workspace Sandbox Tester',
+      body: parsed.data.body,
+    });
+    res.json(result);
+  });
+
+  app.post('/api/sandbox/reset', (_req, res) => {
+    res.json({ reset: true, sandbox: resetWorkspaceSandbox() });
+  });
+
+  // Strictly append-only forensics ledger: GET and /verify ONLY (never PATCH/PUT/DELETE)
+  app.get('/api/audit/trail', async (req, res) => {
+    const environment = typeof req.query.environment === 'string' ? req.query.environment : undefined;
+    const protocol = typeof req.query.protocol === 'string' ? req.query.protocol : undefined;
+    const statusParam = typeof req.query.status === 'string' ? req.query.status : 'all';
+    const status = statusParam === 'ok' || statusParam === 'error' ? statusParam : 'all';
+    const q = typeof req.query.q === 'string' ? req.query.q : undefined;
+    const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 120;
+
+    const data = await listAgentAuditTrail(prisma, {
+      environment,
+      protocol,
+      status,
+      q,
+      limit: Number.isFinite(limit) ? limit : 120,
+    });
+    res.json(data);
+  });
+
+  app.get('/api/audit/trail/verify', async (_req, res) => {
+    const verification = await verifyAgentAuditChain(prisma);
+    res.json({ verification });
+  });
+
+  // Lightweight background scheduler worker (runs every 30s without overlapping)
+  setInterval(() => {
+    processDueScheduledJobs(prisma, (evt) => broadcastAgentBoardEvent(evt)).catch(() => null);
+  }, 30_000).unref();
+
+  // ---------------------------------------------------------------------------
+  // 17. VITE MIDDLEWARE (DEV) OR STATIC BUNDLE (PROD)
   // ---------------------------------------------------------------------------
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
@@ -3734,7 +5169,7 @@ async function bootstrapServer() {
   }
 
   // ---------------------------------------------------------------------------
-  // 11. HTTP SERVER + WEBSOCKET COLLABORATION SERVER ON PORT 3000
+  // 18. HTTP SERVER + WEBSOCKET COLLABORATION SERVER ON PORT 3000
   // ---------------------------------------------------------------------------
   const httpServer = http.createServer(app);
   const wss = new WebSocketServer({ server: httpServer, path: '/ws/collab' });

@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Check,
+  CheckCircle2,
   Copy,
   Database,
+  ExternalLink,
   KeyRound,
   Lock,
+  LogOut,
   Play,
   Plus,
   RefreshCw,
@@ -15,24 +18,34 @@ import {
   Trash2,
   Wifi,
   WifiOff,
+  Workflow,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
+  AgentChannelRecord,
   AiProviderId,
   AiProviderStatus,
   AiRouteRuleRecord,
+  AntigravityOAuthStatus,
   ApiAuditEntry,
+  AutomationTriggerRuleRecord,
   CustomRouteRecord,
   NotionPage,
   OAuthClientRecord,
   OAuthProviderType,
   SyncStatus,
+  TriggerActionSpec,
+  TriggerCondition,
+  TriggerEventType,
 } from '../types/notion';
 import type { VaultClientState } from '../hooks/useWorkspaceEngine';
 
+export type SettingsModalTab = 'mcp' | 'routes' | 'ai' | 'automations' | 'vault';
+
 interface SettingsModalProps {
   isOpen: boolean;
-  initialTab: 'mcp' | 'routes' | 'ai' | 'vault';
+  initialTab: SettingsModalTab;
   pages: Record<string, NotionPage>;
   deviceId: string;
   syncStatus: SyncStatus;
@@ -41,11 +54,13 @@ interface SettingsModalProps {
   isOfflineSimulated: boolean;
   vaultState: VaultClientState;
   onClose: () => void;
+  onOpenWorkflowBuilder?: () => void;
   onForceSync: () => Promise<void>;
   onToggleOffline: () => void;
   onSetPassphrase: (passphrase: string) => Promise<{ ok: boolean; error?: string }>;
   onLockVault: () => Promise<void>;
   onImportRecoveryKey: (key: string) => Promise<{ ok: boolean; error?: string }>;
+  onRotateVaultKey?: () => Promise<{ ok: boolean; keyVersion?: number; recoveryKey?: string; error?: string }>;
 }
 
 interface EncryptedRecordPreview {
@@ -65,6 +80,12 @@ const PROVIDER_PRESETS: Array<{
   description: string;
 }> = [
   {
+    type: 'gemini_antigravity',
+    label: 'Google Gemini Antigravity',
+    defaultName: 'Gemini Antigravity Agent',
+    description: 'OAuth 2.0 PKCE + Streamable HTTP MCP with per-agent write quotas & approval gates.',
+  },
+  {
     type: 'claude',
     label: 'Claude MCP',
     defaultName: 'Claude Desktop MCP',
@@ -80,7 +101,7 @@ const PROVIDER_PRESETS: Array<{
     type: 'chatgpt',
     label: 'ChatGPT Actions',
     defaultName: 'ChatGPT Custom Action',
-    description: 'OpenAPI 3.1 schema at /api/v1/openapi.json with OAuth 2.0 PKCE.',
+    description: 'OpenAPI 3.1 schema with OAuth 2.0 PKCE for ChatGPT Actions.',
   },
   {
     type: 'custom',
@@ -101,13 +122,15 @@ export function SettingsModal({
   isOfflineSimulated,
   vaultState,
   onClose,
+  onOpenWorkflowBuilder,
   onForceSync,
   onToggleOffline,
   onSetPassphrase,
   onLockVault,
   onImportRecoveryKey,
+  onRotateVaultKey,
 }: SettingsModalProps) {
-  const [tab, setTab] = useState<'mcp' | 'routes' | 'ai' | 'vault'>(initialTab);
+  const [tab, setTab] = useState<SettingsModalTab>(initialTab);
   const contentScrollRef = React.useRef<HTMLDivElement | null>(null);
   const [clients, setClients] = useState<OAuthClientRecord[]>([]);
   const [routes, setRoutes] = useState<CustomRouteRecord[]>([]);
@@ -116,10 +139,41 @@ export function SettingsModal({
   const [aiProviders, setAiProviders] = useState<AiProviderStatus[]>([]);
   const [aiRoutes, setAiRoutes] = useState<AiRouteRuleRecord[]>([]);
   const [aiSaveNotice, setAiSaveNotice] = useState<string>('');
+  const [antigravityStatus, setAntigravityStatus] = useState<AntigravityOAuthStatus | null>(null);
+  const [antigravityBusy, setAntigravityBusy] = useState<boolean>(false);
+  const [antigravityNotice, setAntigravityNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  // Low-code Automations tab state
+  const [automationRules, setAutomationRules] = useState<AutomationTriggerRuleRecord[]>([]);
+  const [boardChannels, setBoardChannels] = useState<AgentChannelRecord[]>([]);
+  const [autoName, setAutoName] = useState('');
+  const [autoTrigger, setAutoTrigger] = useState<
+    'status.changed' | 'block.tagged' | 'schedule.interval' | 'thread.blocked' | 'github.pr_merged'
+  >('status.changed');
+  const [autoTargetStatus, setAutoTargetStatus] = useState('blocked');
+  const [autoBlockTag, setAutoBlockTag] = useState('urgent');
+  const [autoIntervalMins, setAutoIntervalMins] = useState(60);
+  const [autoWaitEnabled, setAutoWaitEnabled] = useState(false);
+  const [autoWaitHours, setAutoWaitHours] = useState(6);
+  const [autoAction, setAutoAction] = useState<
+    'move_to_board' | 'notify_webhook' | 'archive_row' | 'cleanup_inactive_rows' | 'post_system_comment'
+  >('move_to_board');
+  const [autoTargetBoard, setAutoTargetBoard] = useState('ci-and-blockers');
+  const [autoWebhookUrl, setAutoWebhookUrl] = useState('');
+  const [autoCommentBody, setAutoCommentBody] = useState(
+    'Automated rule triggered on {{thread.title}}.'
+  );
+  const [autoNotice, setAutoNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [autoBusy, setAutoBusy] = useState(false);
+  const [autoTestingId, setAutoTestingId] = useState<string | null>(null);
 
   // New OAuth Client form
-  const [providerType, setProviderType] = useState<OAuthProviderType>('claude');
-  const [clientName, setClientName] = useState('Claude Desktop MCP');
+  const [providerType, setProviderType] = useState<OAuthProviderType>('gemini_antigravity');
+  const [clientName, setClientName] = useState('Gemini Antigravity Agent');
+  const [maxWritesPerHour, setMaxWritesPerHour] = useState<number>(120);
+  const [requireApproval, setRequireApproval] = useState<boolean>(true);
+  const [rotatingKey, setRotatingKey] = useState<boolean>(false);
+  const [rotateFeedback, setRotateFeedback] = useState<string>('');
   const [selectedScopes, setSelectedScopes] = useState<string[]>([
     'pages:read',
     'pages:write',
@@ -166,12 +220,15 @@ export function SettingsModal({
 
   const loadBackendData = useCallback(async () => {
     try {
-      const [cRes, rRes, aRes, sRes, aiRes] = await Promise.all([
+      const [cRes, rRes, aRes, sRes, aiRes, trRes, chRes, agRes] = await Promise.all([
         fetch('/api/oauth/clients'),
         fetch('/api/custom-routes'),
         fetch('/api/audit-logs'),
         fetch('/api/sync/inspect'),
         fetch('/api/ai/providers'),
+        fetch('/api/triggers'),
+        fetch('/api/agents/channels'),
+        fetch('/api/antigravity/oauth/status'),
       ]);
       if (cRes.ok) setClients((await cRes.json()).clients ?? []);
       if (rRes.ok) setRoutes((await rRes.json()).routes ?? []);
@@ -182,10 +239,160 @@ export function SettingsModal({
         setAiProviders(aiData.providers ?? []);
         setAiRoutes(aiData.routes ?? []);
       }
+      if (trRes.ok) {
+        const trData = await trRes.json();
+        setAutomationRules(trData.rules ?? []);
+      }
+      if (chRes.ok) {
+        const chData = await chRes.json();
+        const chList = (chData.channels ?? []) as AgentChannelRecord[];
+        setBoardChannels(chList);
+        if (chList.length > 0 && !chList.some((c) => c.slug === autoTargetBoard)) {
+          setAutoTargetBoard(chList[0].slug);
+        }
+      }
+      if (agRes.ok) {
+        const agJson = await agRes.json();
+        setAntigravityStatus((agJson?.status ?? agJson) as AntigravityOAuthStatus);
+      }
     } catch {
       // Offline mode
     }
-  }, []);
+  }, [autoTargetBoard]);
+
+  const handleCreateAutomation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAutoNotice(null);
+    const trimmedName = autoName.trim();
+    if (trimmedName.length < 2) {
+      setAutoNotice({ kind: 'err', text: 'Enter a name for this automation rule.' });
+      return;
+    }
+
+    const conditions: TriggerCondition[] = [];
+    if (autoTrigger === 'status.changed') {
+      conditions.push({ field: 'thread.status', operator: 'eq', value: autoTargetStatus });
+    } else if (autoTrigger === 'block.tagged') {
+      const tag = autoBlockTag.trim() || 'urgent';
+      conditions.push({ field: 'block.tag', operator: 'eq', value: tag });
+    }
+
+    const actions: TriggerActionSpec[] = [];
+    if (autoWaitEnabled) {
+      actions.push({
+        type: 'wait_duration',
+        params: { hours: Math.max(1, autoWaitHours), respectCooldownMinutes: 30 },
+      });
+    }
+
+    if (autoAction === 'move_to_board') {
+      actions.push({
+        type: 'move_to_board',
+        params: { targetChannelSlug: autoTargetBoard || 'ci-and-blockers' },
+      });
+    } else if (autoAction === 'notify_webhook') {
+      actions.push({
+        type: 'notify_webhook',
+        params: {
+          url: autoWebhookUrl.trim(),
+          message: `Automation "${trimmedName}" triggered for {{thread.title}}`,
+        },
+      });
+    } else if (autoAction === 'archive_row') {
+      actions.push({
+        type: 'archive_row',
+        params: { requireVerbatimArchive: true, protectStanding: true },
+      });
+    } else if (autoAction === 'cleanup_inactive_rows') {
+      actions.push({
+        type: 'cleanup_inactive_rows',
+        params: { mode: 'dry_run', activeCap: 20, maxDetailsChars: 300 },
+      });
+    } else {
+      actions.push({
+        type: 'post_system_comment',
+        params: { body: autoCommentBody.trim() || 'Automated rule fired.' },
+      });
+    }
+
+    const triggerSummary =
+      autoTrigger === 'status.changed'
+        ? `When status changes to ${autoTargetStatus}`
+        : autoTrigger === 'block.tagged'
+          ? `When block added with tag #${autoBlockTag.trim() || 'urgent'}`
+          : autoTrigger === 'schedule.interval'
+            ? `Every ${autoIntervalMins}m`
+            : autoTrigger;
+
+    setAutoBusy(true);
+    try {
+      const res = await fetch('/api/triggers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: trimmedName,
+          description: `${triggerSummary} -> ${autoAction.replace(/_/g, ' ')}`,
+          eventType: autoTrigger as TriggerEventType,
+          conditions,
+          actions,
+          enabled: true,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAutoNotice({ kind: 'err', text: data.error || 'Could not create automation rule.' });
+        return;
+      }
+      setAutoName('');
+      setAutoNotice({ kind: 'ok', text: `Created automation "${trimmedName}" in SQLite.` });
+      await loadBackendData();
+    } finally {
+      setAutoBusy(false);
+    }
+  };
+
+  const handleToggleAutomation = async (rule: AutomationTriggerRuleRecord) => {
+    const res = await fetch(`/api/triggers/${rule.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: !rule.enabled }),
+    });
+    if (res.ok) {
+      setAutoNotice({
+        kind: 'ok',
+        text: `${rule.name} ${rule.enabled ? 'paused' : 'activated'}.`,
+      });
+      await loadBackendData();
+    }
+  };
+
+  const handleTestAutomation = async (ruleId: string) => {
+    setAutoTestingId(ruleId);
+    setAutoNotice(null);
+    try {
+      const res = await fetch(`/api/triggers/${ruleId}/test`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        setAutoNotice({ kind: 'err', text: data.error || 'Test execution failed.' });
+        return;
+      }
+      setAutoNotice({
+        kind: 'ok',
+        text: data.execution?.summary || 'Automation tested successfully.',
+      });
+      await loadBackendData();
+    } finally {
+      setAutoTestingId(null);
+    }
+  };
+
+  const handleDeleteAutomation = async (ruleId: string) => {
+    const res = await fetch(`/api/triggers/${ruleId}`, { method: 'DELETE' });
+    if (res.ok) {
+      setAutoNotice({ kind: 'ok', text: 'Automation deleted.' });
+      await loadBackendData();
+    }
+  };
 
   const handleSaveAiRouteRule = async (rule: AiRouteRuleRecord) => {
     setAiSaveNotice('');
@@ -215,6 +422,92 @@ export function SettingsModal({
     }
   }, [isOpen, loadBackendData]);
 
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; email?: string; error?: string } | null;
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'ANTIGRAVITY_OAUTH_SUCCESS') {
+        setAntigravityNotice({
+          kind: 'ok',
+          text: `Connected Google Gemini Antigravity account${data.email ? ` (${data.email})` : ''}. Tokens encrypted in SQLite.`,
+        });
+        setAntigravityBusy(false);
+        void loadBackendData();
+      } else if (data.type === 'ANTIGRAVITY_OAUTH_ERROR') {
+        setAntigravityNotice({
+          kind: 'err',
+          text: data.error || 'Google Gemini Antigravity OAuth authorization did not complete.',
+        });
+        setAntigravityBusy(false);
+      }
+    };
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [loadBackendData]);
+
+  const handleConnectAntigravityOAuth = async () => {
+    setAntigravityBusy(true);
+    setAntigravityNotice(null);
+    try {
+      const res = await fetch('/api/antigravity/oauth/url');
+      const data = await res.json();
+      if (!res.ok || !data.url) {
+        setAntigravityNotice({
+          kind: 'err',
+          text:
+            data.error ||
+            'Set GOOGLE_ANTIGRAVITY_CLIENT_ID and GOOGLE_ANTIGRAVITY_CLIENT_SECRET in server environment secrets first.',
+        });
+        setAntigravityBusy(false);
+        return;
+      }
+      const popup = window.open(
+        data.url,
+        'folio_antigravity_oauth',
+        'width=560,height=700,menubar=no,toolbar=no,status=no'
+      );
+      if (!popup) {
+        setAntigravityNotice({
+          kind: 'err',
+          text: 'Popup was blocked by your browser. Allow popups for this site and try again.',
+        });
+        setAntigravityBusy(false);
+        return;
+      }
+      // Clear busy state if user closes popup without completing
+      const timer = window.setInterval(() => {
+        if (popup.closed) {
+          window.clearInterval(timer);
+          setAntigravityBusy(false);
+          void loadBackendData();
+        }
+      }, 600);
+    } catch {
+      setAntigravityNotice({
+        kind: 'err',
+        text: 'Could not reach Folio server to initialize Google Gemini Antigravity OAuth.',
+      });
+      setAntigravityBusy(false);
+    }
+  };
+
+  const handleDisconnectAntigravityOAuth = async () => {
+    setAntigravityBusy(true);
+    setAntigravityNotice(null);
+    try {
+      const res = await fetch('/api/antigravity/oauth/connection', { method: 'DELETE' });
+      if (res.ok) {
+        setAntigravityNotice({
+          kind: 'ok',
+          text: 'Disconnected Google Gemini Antigravity account and wiped encrypted tokens.',
+        });
+        await loadBackendData();
+      }
+    } finally {
+      setAntigravityBusy(false);
+    }
+  };
+
   if (!isOpen) return null;
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
@@ -235,6 +528,8 @@ export function SettingsModal({
         providerType,
         scopes: selectedScopes.length > 0 ? selectedScopes : ['pages:read', 'mcp:execute'],
         redirectUris: [`${origin}/oauth/callback`],
+        maxWritesPerHour: Math.max(1, Math.min(5000, maxWritesPerHour || 120)),
+        requireApprovalForDestructive: requireApproval,
         issueImmediateToken: true,
       }),
     });
@@ -373,6 +668,13 @@ export function SettingsModal({
     {
       mcpServers: {
         folio: {
+          ...(providerType === 'gemini_antigravity' || issuedCreds?.providerType === 'gemini_antigravity'
+            ? {
+                provider: 'google-gemini-antigravity',
+                oauthDiscovery: `${origin}/.well-known/oauth-authorization-server`,
+                registryLlmsTxt: `${origin}/api/registry/llms.txt`,
+              }
+            : {}),
           url: `${origin}/api/mcp`,
           headers: {
             Authorization: `Bearer ${issuedCreds?.accessToken || activeTestToken || '<YOUR_OAUTH_BEARER_TOKEN>'}`,
@@ -442,6 +744,20 @@ export function SettingsModal({
 
           <button
             type="button"
+            data-testid="settings-tab-automations"
+            onClick={() => setTab('automations')}
+            className={`flex items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium whitespace-nowrap transition-colors ${
+              tab === 'automations'
+                ? 'bg-black/[0.08] text-[#37352F] dark:bg-white/[0.1] dark:text-white'
+                : 'text-[#5A5852] hover:bg-black/[0.04] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06]'
+            }`}
+          >
+            <Zap className="h-4 w-4 shrink-0" />
+            Automations
+          </button>
+
+          <button
+            type="button"
             onClick={() => setTab('vault')}
             className={`flex items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs font-medium whitespace-nowrap transition-colors ${
               tab === 'vault'
@@ -460,12 +776,14 @@ export function SettingsModal({
             <div>
               <h2 className="text-base font-semibold text-[#37352F] dark:text-white">
                 {tab === 'mcp'
-                  ? 'MCP & API OAuth (Codex, ChatGPT, Claude)'
+                  ? 'MCP & API OAuth (Antigravity, Claude, Codex, ChatGPT)'
                   : tab === 'routes'
                     ? 'Custom HTTP & Webhook Routing'
                     : tab === 'ai'
                       ? 'Privacy-First AI Provider Routing'
-                      : 'End-to-End Encryption, CRDT & SQLite Sync'}
+                      : tab === 'automations'
+                        ? 'Low-Code Workspace Automations'
+                        : 'End-to-End Encryption, CRDT & SQLite Sync'}
               </h2>
               <p className="text-xs text-[#787774] dark:text-[#9B9A97]">
                 {tab === 'mcp'
@@ -474,7 +792,9 @@ export function SettingsModal({
                     ? 'Expose programmable endpoints at /api/custom/:slug for automation scripts and AI agents.'
                     : tab === 'ai'
                       ? 'Route generate, summarize, rephrase, grammar, and SWE handoff triage to Codex, ChatGPT, Claude, or custom endpoints with client-side E2EE redaction.'
-                      : 'AES-256-GCM client-side encryption paired with offline-first CRDT delta sync to Prisma SQLite.'}
+                      : tab === 'automations'
+                        ? 'Define low-code IF / THEN triggers (status changes, block tags, schedules) and actions (move to board, Slack/webhook, archive row) without writing scripts.'
+                        : 'AES-256-GCM client-side encryption paired with offline-first CRDT delta sync to Prisma SQLite.'}
               </p>
             </div>
             <button
@@ -491,11 +811,169 @@ export function SettingsModal({
             {/* TAB 1: MCP & OAUTH */}
             {tab === 'mcp' && (
               <>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                {/* Google Gemini Antigravity Direct Account OAuth 2.0 PKCE Card */}
+                <div
+                  data-testid="antigravity-oauth-card"
+                  className="rounded-lg border border-black/[0.09] bg-[#FBFBFA] p-4 dark:border-white/[0.12] dark:bg-[#222222]"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Sparkles className="h-4 w-4 text-[#2383E2]" />
+                        <h3 className="text-xs font-semibold text-[#37352F] dark:text-white">
+                          Google Gemini Antigravity — Direct Account OAuth (PKCE S256)
+                        </h3>
+                        <span
+                          data-testid="antigravity-oauth-status"
+                          className={`font-mono text-[11px] font-medium ${
+                            antigravityStatus?.connected
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : antigravityStatus?.configured
+                                ? 'text-[#2383E2]'
+                                : 'text-amber-700 dark:text-amber-400'
+                          }`}
+                        >
+                          {antigravityStatus?.connected
+                            ? '· Connected'
+                            : antigravityStatus?.configured
+                              ? '· Ready to authorize'
+                              : '· Awaiting Google OAuth Client ID'}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs leading-relaxed text-[#5A5852] dark:text-[#A5A4A0]">
+                        Authenticate your Google Gemini account directly so Folio can route AI writing, triage, and
+                        Antigravity agent actions using encrypted OAuth access &amp; refresh tokens stored in SQLite.
+                      </p>
+                    </div>
+
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      {antigravityStatus?.connected ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={handleConnectAntigravityOAuth}
+                            disabled={antigravityBusy}
+                            className="flex h-8 items-center gap-1.5 rounded-md border border-black/[0.12] px-2.5 text-xs font-medium text-[#37352F] hover:bg-black/[0.04] disabled:opacity-50 dark:border-white/[0.14] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+                          >
+                            <RefreshCw className={`h-3.5 w-3.5 ${antigravityBusy ? 'animate-spin' : ''}`} />
+                            Re-authorize
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="antigravity-disconnect-btn"
+                            onClick={handleDisconnectAntigravityOAuth}
+                            disabled={antigravityBusy}
+                            className="flex h-8 items-center gap-1.5 rounded-md border border-red-600/25 px-2.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-500/30 dark:text-red-400 dark:hover:bg-red-950/40"
+                          >
+                            <LogOut className="h-3.5 w-3.5" />
+                            Disconnect
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          data-testid="antigravity-connect-btn"
+                          onClick={handleConnectAntigravityOAuth}
+                          disabled={antigravityBusy}
+                          className="flex h-8 items-center gap-1.5 rounded-md bg-[#2383E2] px-3 text-xs font-medium text-white hover:bg-[#1A73CC] disabled:opacity-50"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          {antigravityBusy ? 'Waiting for Google…' : 'Connect Google Gemini Account'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {antigravityStatus?.connected ? (
+                    <div className="mt-3 grid grid-cols-1 gap-2 border-t border-black/[0.07] pt-3 text-xs sm:grid-cols-3 dark:border-white/[0.08]">
+                      <div>
+                        <div className="text-[11px] text-[#787774]">Authenticated Account</div>
+                        <div className="mt-0.5 flex items-center gap-1.5 font-medium text-[#37352F] dark:text-white">
+                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                          <span className="truncate">{antigravityStatus.email || antigravityStatus.name}</span>
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-[#787774]">Token Storage &amp; Refresh</div>
+                        <div className="mt-0.5 font-mono text-[11px] text-[#37352F] dark:text-[#E6E5E1]">
+                          AES-256-GCM · {antigravityStatus.hasRefreshToken ? 'Auto-refresh active' : 'Session token'}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-[#787774]">Granted Scopes</div>
+                        <div className="mt-0.5 truncate font-mono text-[11px] text-[#5A5852] dark:text-[#A5A4A0]">
+                          {antigravityStatus.scopes.length} scope(s) · AI Routing ready
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="mt-3 space-y-2 border-t border-black/[0.07] pt-3 text-xs dark:border-white/[0.08]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] text-[#787774]">
+                          Authorized Redirect URI (add to your Google Cloud OAuth 2.0 Web Client):
+                        </span>
+                        <button
+                          type="button"
+                          data-testid="antigravity-copy-callback-btn"
+                          onClick={() =>
+                            copyText(
+                              'ag_callback',
+                              antigravityStatus?.callbackUrl || `${origin}/api/oauth/antigravity/callback`
+                            )
+                          }
+                          className="flex items-center gap-1 rounded border border-black/[0.1] px-2 py-0.5 text-[11px] font-medium text-[#37352F] hover:bg-black/[0.04] dark:border-white/[0.12] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+                        >
+                          {copiedId === 'ag_callback' ? (
+                            <Check className="h-3 w-3 text-emerald-600" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          Copy Callback URL
+                        </button>
+                      </div>
+                      <div
+                        data-testid="antigravity-callback-url"
+                        className="overflow-x-auto rounded border border-black/[0.07] bg-white px-2.5 py-1.5 font-mono text-[11px] text-[#37352F] dark:border-white/[0.08] dark:bg-[#191919] dark:text-[#E6E5E1]"
+                      >
+                        {antigravityStatus?.callbackUrl || `${origin}/api/oauth/antigravity/callback`}
+                      </div>
+                      {!antigravityStatus?.configured && (
+                        <p className="text-[11px] leading-relaxed text-[#787774] dark:text-[#9B9A97]">
+                          Configure{' '}
+                          <code className="font-mono text-[#37352F] dark:text-[#E6E5E1]">
+                            GOOGLE_ANTIGRAVITY_CLIENT_ID
+                          </code>{' '}
+                          and{' '}
+                          <code className="font-mono text-[#37352F] dark:text-[#E6E5E1]">
+                            GOOGLE_ANTIGRAVITY_CLIENT_SECRET
+                          </code>{' '}
+                          in your server environment to enable the live Google consent popup. You can still issue
+                          inbound MCP tokens for Antigravity agents below right now.
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {antigravityNotice && (
+                    <div
+                      data-testid="antigravity-oauth-notice"
+                      className={`mt-3 rounded border px-3 py-2 text-xs ${
+                        antigravityNotice.kind === 'ok'
+                          ? 'border-emerald-600/25 bg-emerald-50/70 text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-950/30 dark:text-emerald-300'
+                          : 'border-amber-600/25 bg-amber-50/70 text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-300'
+                      }`}
+                    >
+                      {antigravityNotice.text}
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
                   {PROVIDER_PRESETS.map((preset) => (
                     <button
                       key={preset.type}
                       type="button"
+                      data-testid={`oauth-preset-${preset.type}`}
                       onClick={() => {
                         setProviderType(preset.type);
                         setClientName(preset.defaultName);
@@ -522,7 +1000,7 @@ export function SettingsModal({
                   className="rounded-lg border border-black/[0.08] p-4 dark:border-white/[0.1]"
                 >
                   <div className="mb-3 text-xs font-semibold text-[#37352F] dark:text-white">
-                    Register OAuth 2.0 Client &amp; Issue Scoped Bearer Token
+                    Register OAuth 2.0 Client, MCP Guardrails &amp; Scoped Bearer Token
                   </div>
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div>
@@ -555,6 +1033,28 @@ export function SettingsModal({
                         ))}
                       </div>
                     </div>
+                  </div>
+                  <div className="mt-3 grid grid-cols-1 gap-3 border-t border-black/[0.06] pt-3 sm:grid-cols-2 dark:border-white/[0.08]">
+                    <div className="flex items-center gap-2">
+                      <label className="text-xs text-[#787774]">Max MCP writes / hour:</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={5000}
+                        value={maxWritesPerHour}
+                        onChange={(e) => setMaxWritesPerHour(Number(e.target.value) || 120)}
+                        className="h-7 w-20 rounded border border-black/[0.12] bg-transparent px-2 font-mono text-xs dark:border-white/[0.14]"
+                      />
+                    </div>
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-[#5A5852] dark:text-[#C4C3BE]">
+                      <input
+                        type="checkbox"
+                        checked={requireApproval}
+                        onChange={(e) => setRequireApproval(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-[#2383E2]"
+                      />
+                      <span>Require human approval for destructive MCP ops</span>
+                    </label>
                   </div>
                   <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
                     <span className="font-mono text-[11px] text-[#787774]">
@@ -623,7 +1123,8 @@ export function SettingsModal({
                               </span>
                             </div>
                             <div className="mt-0.5 font-mono text-[11px] text-[#787774]">
-                              {c.clientId} · {c.scopes.join(', ')}
+                              {c.clientId} · {c.scopes.join(', ')} · cap {c.maxWritesPerHour || 120}/hr
+                              {c.requireApprovalForDestructive !== false ? ' · approval-gated' : ''}
                             </div>
                           </div>
                           <div className="flex items-center gap-2">
@@ -957,6 +1458,7 @@ export function SettingsModal({
                               className="h-8 w-full rounded border border-black/[0.12] bg-white px-2 text-xs outline-none dark:border-white/[0.14] dark:bg-[#191919]"
                             >
                               <option value="auto">Auto (First Ready)</option>
+                              <option value="antigravity">Google Gemini Antigravity (OAuth)</option>
                               <option value="claude">Claude (Anthropic)</option>
                               <option value="codex">Codex (OpenAI)</option>
                               <option value="chatgpt">ChatGPT (OpenAI)</option>
@@ -1148,7 +1650,35 @@ export function SettingsModal({
                           <Lock className="h-3.5 w-3.5" /> Lock Vault
                         </button>
                       )}
+                      {onRotateVaultKey && (
+                        <button
+                          type="button"
+                          disabled={rotatingKey}
+                          onClick={async () => {
+                            setRotatingKey(true);
+                            setRotateFeedback('');
+                            const res = await onRotateVaultKey();
+                            setRotatingKey(false);
+                            if (res.ok) {
+                              setShowRecoveryKey(true);
+                              setRotateFeedback(
+                                `Rotated to Vault Key v${res.keyVersion} & re-encrypted all pages. Save your new Recovery Key!`
+                              );
+                              await loadBackendData();
+                            } else {
+                              setRotateFeedback(res.error || 'Key rotation failed.');
+                            }
+                          }}
+                          className="flex h-8 items-center gap-1 rounded-md border border-black/[0.12] px-2.5 text-xs font-medium hover:bg-black/[0.04] disabled:opacity-50 dark:border-white/[0.14] dark:hover:bg-white/[0.06]"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                          {rotatingKey ? 'Rotating...' : 'Rotate Master Key'}
+                        </button>
+                      )}
                     </div>
+                    {rotateFeedback && (
+                      <div className="mt-2 text-[11px] text-[#0F7B6C] dark:text-[#4DAA95]">{rotateFeedback}</div>
+                    )}
                   </div>
                 </div>
 
@@ -1260,6 +1790,375 @@ export function SettingsModal({
                   </div>
                 </div>
               </>
+            )}
+
+            {/* TAB 4: LOW-CODE AUTOMATIONS */}
+            {tab === 'automations' && (
+              <div className="space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-black/[0.08] bg-[#FBFBFA] p-4 dark:border-white/[0.1] dark:bg-[#242424]">
+                  <div>
+                    <div className="text-xs font-semibold text-[#37352F] dark:text-white">
+                      Need multi-step chains with wait gates and drag-and-drop?
+                    </div>
+                    <p className="mt-0.5 text-[11.5px] text-[#787774] dark:text-[#9B9A97]">
+                      All rules created here sync directly with the visual Workflow Builder and Board Clerk engine.
+                    </p>
+                  </div>
+                  {onOpenWorkflowBuilder && (
+                    <button
+                      type="button"
+                      data-testid="settings-open-builder-btn"
+                      onClick={onOpenWorkflowBuilder}
+                      className="flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-black/[0.12] bg-white px-3 text-xs font-medium whitespace-nowrap text-[#37352F] hover:bg-black/[0.04] dark:border-white/[0.14] dark:bg-[#1E1E1E] dark:text-white"
+                    >
+                      <Workflow className="h-3.5 w-3.5 text-[#2383E2]" />
+                      Open Visual Workflow Builder
+                    </button>
+                  )}
+                </div>
+
+                {autoNotice && (
+                  <div
+                    data-testid="settings-auto-notice"
+                    className={`rounded-md border px-3.5 py-2 text-xs ${
+                      autoNotice.kind === 'ok'
+                        ? 'border-emerald-500/30 bg-emerald-500/[0.07] text-emerald-800 dark:text-emerald-300'
+                        : 'border-red-500/30 bg-red-500/[0.07] text-red-700 dark:text-red-300'
+                    }`}
+                  >
+                    {autoNotice.text}
+                  </div>
+                )}
+
+                {/* Low-Code IF / THEN Creator */}
+                <form
+                  onSubmit={handleCreateAutomation}
+                  className="space-y-4 rounded-lg border border-black/[0.09] bg-white p-4 dark:border-white/[0.1] dark:bg-[#202020]"
+                >
+                  <div className="flex items-center justify-between border-b border-black/[0.06] pb-2.5 dark:border-white/[0.08]">
+                    <h3 className="text-xs font-semibold text-[#37352F] dark:text-white">
+                      Create Low-Code Automation Rule
+                    </h3>
+                    <span className="font-mono text-[10.5px] text-[#787774]">
+                      IF Trigger → THEN Action
+                    </span>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-[#787774]">
+                      Rule Name
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      data-testid="settings-auto-name"
+                      value={autoName}
+                      onChange={(e) => setAutoName(e.target.value)}
+                      placeholder="e.g. Route #urgent blocks to CI & Blockers"
+                      className="h-8 w-full rounded-md border border-black/[0.12] bg-white px-2.5 text-xs dark:border-white/[0.14] dark:bg-[#191919]"
+                    />
+                  </div>
+
+                  {/* WHEN (Trigger) */}
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-[#2383E2]">
+                        WHEN (Trigger Event)
+                      </label>
+                      <select
+                        data-testid="settings-auto-trigger"
+                        value={autoTrigger}
+                        onChange={(e) =>
+                          setAutoTrigger(
+                            e.target.value as
+                              | 'status.changed'
+                              | 'block.tagged'
+                              | 'schedule.interval'
+                              | 'thread.blocked'
+                              | 'github.pr_merged'
+                          )
+                        }
+                        className="h-8 w-full rounded-md border border-black/[0.12] bg-white px-2.5 text-xs dark:border-white/[0.14] dark:bg-[#191919]"
+                      >
+                        <option value="status.changed">When status changes to...</option>
+                        <option value="block.tagged">When block added with tag...</option>
+                        <option value="schedule.interval">Scheduled inactivity check...</option>
+                        <option value="thread.blocked">When agent thread is blocked</option>
+                        <option value="github.pr_merged">When GitHub PR is merged</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      {autoTrigger === 'status.changed' && (
+                        <>
+                          <label className="mb-1 block text-[11px] font-medium text-[#787774]">
+                            Target Status (X)
+                          </label>
+                          <select
+                            data-testid="settings-auto-status"
+                            value={autoTargetStatus}
+                            onChange={(e) => setAutoTargetStatus(e.target.value)}
+                            className="h-8 w-full rounded-md border border-black/[0.12] bg-white px-2.5 text-xs dark:border-white/[0.14] dark:bg-[#191919]"
+                          >
+                            <option value="open">Open</option>
+                            <option value="claimed">Claimed</option>
+                            <option value="blocked">Blocked</option>
+                            <option value="resolved">Resolved</option>
+                          </select>
+                        </>
+                      )}
+
+                      {autoTrigger === 'block.tagged' && (
+                        <>
+                          <label className="mb-1 block text-[11px] font-medium text-[#787774]">
+                            Block Tag (Y)
+                          </label>
+                          <input
+                            type="text"
+                            data-testid="settings-auto-tag"
+                            value={autoBlockTag}
+                            onChange={(e) => setAutoBlockTag(e.target.value)}
+                            placeholder="urgent"
+                            className="h-8 w-full rounded-md border border-black/[0.12] bg-white px-2.5 text-xs dark:border-white/[0.14] dark:bg-[#191919]"
+                          />
+                        </>
+                      )}
+
+                      {autoTrigger === 'schedule.interval' && (
+                        <>
+                          <label className="mb-1 block text-[11px] font-medium text-[#787774]">
+                            Interval (minutes)
+                          </label>
+                          <input
+                            type="number"
+                            min={5}
+                            max={1440}
+                            value={autoIntervalMins}
+                            onChange={(e) =>
+                              setAutoIntervalMins(Math.max(5, Number(e.target.value) || 60))
+                            }
+                            className="h-8 w-full rounded-md border border-black/[0.12] bg-white px-2.5 font-mono text-xs tabular-nums dark:border-white/[0.14] dark:bg-[#191919]"
+                          />
+                        </>
+                      )}
+
+                      {(autoTrigger === 'thread.blocked' || autoTrigger === 'github.pr_merged') && (
+                        <div className="flex h-full items-end pb-1.5 text-[11px] text-[#787774]">
+                          Fires immediately on matching workspace event.
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* THEN (Action) */}
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                        THEN (Action)
+                      </label>
+                      <select
+                        data-testid="settings-auto-action"
+                        value={autoAction}
+                        onChange={(e) =>
+                          setAutoAction(
+                            e.target.value as
+                              | 'move_to_board'
+                              | 'notify_webhook'
+                              | 'archive_row'
+                              | 'cleanup_inactive_rows'
+                              | 'post_system_comment'
+                          )
+                        }
+                        className="h-8 w-full rounded-md border border-black/[0.12] bg-white px-2.5 text-xs dark:border-white/[0.14] dark:bg-[#191919]"
+                      >
+                        <option value="move_to_board">Move to board / channel</option>
+                        <option value="notify_webhook">Notify Slack / Webhook</option>
+                        <option value="archive_row">Archive row (verbatim backup)</option>
+                        <option value="cleanup_inactive_rows">Cleanup inactive rows (Clerk)</option>
+                        <option value="post_system_comment">Post automated note</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      {autoAction === 'move_to_board' && (
+                        <>
+                          <label className="mb-1 block text-[11px] font-medium text-[#787774]">
+                            Destination Board
+                          </label>
+                          <select
+                            data-testid="settings-auto-board"
+                            value={autoTargetBoard}
+                            onChange={(e) => setAutoTargetBoard(e.target.value)}
+                            className="h-8 w-full rounded-md border border-black/[0.12] bg-white px-2.5 text-xs dark:border-white/[0.14] dark:bg-[#191919]"
+                          >
+                            {boardChannels.length > 0 ? (
+                              boardChannels.map((ch) => (
+                                <option key={ch.id} value={ch.slug}>
+                                  #{ch.slug} ({ch.name})
+                                </option>
+                              ))
+                            ) : (
+                              <>
+                                <option value="ci-and-blockers">#ci-and-blockers</option>
+                                <option value="handoffs">#handoffs</option>
+                              </>
+                            )}
+                          </select>
+                        </>
+                      )}
+
+                      {autoAction === 'notify_webhook' && (
+                        <>
+                          <label className="mb-1 block text-[11px] font-medium text-[#787774]">
+                            Slack / Webhook HTTPS URL
+                          </label>
+                          <input
+                            type="url"
+                            data-testid="settings-auto-webhook"
+                            value={autoWebhookUrl}
+                            onChange={(e) => setAutoWebhookUrl(e.target.value)}
+                            placeholder="https://hooks.slack.com/services/..."
+                            className="h-8 w-full rounded-md border border-black/[0.12] bg-white px-2.5 font-mono text-xs dark:border-white/[0.14] dark:bg-[#191919]"
+                          />
+                        </>
+                      )}
+
+                      {autoAction === 'post_system_comment' && (
+                        <>
+                          <label className="mb-1 block text-[11px] font-medium text-[#787774]">
+                            Automated Note Text
+                          </label>
+                          <input
+                            type="text"
+                            value={autoCommentBody}
+                            onChange={(e) => setAutoCommentBody(e.target.value)}
+                            className="h-8 w-full rounded-md border border-black/[0.12] bg-white px-2.5 text-xs dark:border-white/[0.14] dark:bg-[#191919]"
+                          />
+                        </>
+                      )}
+
+                      {(autoAction === 'archive_row' || autoAction === 'cleanup_inactive_rows') && (
+                        <div className="flex h-full items-end pb-1.5 text-[11px] text-[#787774]">
+                          Standing contracts protected · SHA-256 verbatim backup first.
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Optional Hold Gate */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/[0.06] pt-3 dark:border-white/[0.08]">
+                    <label className="flex items-center gap-2 text-xs text-[#37352F] dark:text-[#E6E5E1]">
+                      <input
+                        type="checkbox"
+                        checked={autoWaitEnabled}
+                        onChange={(e) => setAutoWaitEnabled(e.target.checked)}
+                      />
+                      <span>Hold before running action:</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={168}
+                        disabled={!autoWaitEnabled}
+                        value={autoWaitHours}
+                        onChange={(e) =>
+                          setAutoWaitHours(Math.max(1, Number(e.target.value) || 6))
+                        }
+                        className="h-7 w-16 rounded border border-black/[0.12] bg-white px-2 font-mono text-xs tabular-nums disabled:opacity-40 dark:border-white/[0.14] dark:bg-[#191919]"
+                      />
+                      <span className="text-[#787774]">hours (30m edit cooldown)</span>
+                    </label>
+
+                    <button
+                      type="submit"
+                      data-testid="settings-add-automation-btn"
+                      disabled={autoBusy}
+                      className="flex h-8 items-center gap-1.5 rounded-md bg-[#2383E2] px-3.5 text-xs font-medium whitespace-nowrap text-white hover:bg-[#1A73CC] disabled:opacity-50"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Create Automation
+                    </button>
+                  </div>
+                </form>
+
+                {/* Active Workspace Automations List */}
+                <div className="rounded-lg border border-black/[0.08] bg-white dark:border-white/[0.1] dark:bg-[#202020]">
+                  <div className="flex items-center justify-between border-b border-black/[0.07] px-4 py-2.5 dark:border-white/[0.08]">
+                    <span className="text-xs font-semibold text-[#37352F] dark:text-white">
+                      Active Workspace Automations ({automationRules.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void loadBackendData()}
+                      className="text-xs text-[#2383E2] hover:underline"
+                    >
+                      Refresh
+                    </button>
+                  </div>
+
+                  {automationRules.length === 0 ? (
+                    <div className="px-4 py-6 text-center text-xs text-[#787774]">
+                      No automation rules yet. Create one above or open the Visual Workflow Builder.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-black/[0.06] dark:divide-white/[0.07]">
+                      {automationRules.map((rule) => (
+                        <div
+                          key={rule.id}
+                          data-testid={`settings-auto-row-${rule.id}`}
+                          className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate font-semibold text-[#37352F] dark:text-white">
+                              {rule.name}
+                            </div>
+                            <div className="mt-0.5 truncate font-mono text-[10.5px] text-[#787774]">
+                              {rule.eventType} · {rule.actions.map((a) => a.type).join(' → ')} ·{' '}
+                              <span className="tabular-nums">{rule.runCount} runs</span>
+                            </div>
+                            {rule.description && (
+                              <p className="mt-0.5 truncate text-[11px] text-[#787774] dark:text-[#9B9A97]">
+                                {rule.description}
+                              </p>
+                            )}
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleAutomation(rule)}
+                              className={`rounded-md border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap ${
+                                rule.enabled
+                                  ? 'border-emerald-500/30 text-emerald-700 hover:bg-emerald-500/[0.06] dark:text-emerald-400'
+                                  : 'border-black/[0.12] text-[#787774] hover:bg-black/[0.04] dark:border-white/[0.14]'
+                              }`}
+                            >
+                              {rule.enabled ? 'Active' : 'Paused'}
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`settings-auto-test-${rule.id}`}
+                              disabled={autoTestingId === rule.id}
+                              onClick={() => void handleTestAutomation(rule.id)}
+                              className="flex items-center gap-1 rounded-md border border-black/[0.12] px-2.5 py-1 text-[11px] font-medium whitespace-nowrap text-[#37352F] hover:bg-black/[0.04] disabled:opacity-50 dark:border-white/[0.14] dark:text-[#E6E5E1]"
+                            >
+                              <Play className="h-3 w-3 text-[#2383E2]" />
+                              Test
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Delete ${rule.name}`}
+                              onClick={() => void handleDeleteAutomation(rule.id)}
+                              className="rounded p-1 text-[#787774] hover:bg-red-500/10 hover:text-red-600"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
             )}
           </div>
         </div>

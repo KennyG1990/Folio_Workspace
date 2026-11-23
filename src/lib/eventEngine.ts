@@ -19,6 +19,7 @@ export function readPayloadPath(payload: Record<string, unknown>, dotPath: strin
 
 /**
  * Evaluates a list of declarative trigger conditions (logical AND) with zero eval().
+ * Supports template variables inside condition values (e.g. thread.toAgent eq {author.name}).
  */
 export function evaluateTriggerConditions(
   conditions: TriggerCondition[],
@@ -26,24 +27,29 @@ export function evaluateTriggerConditions(
 ): boolean {
   for (const cond of conditions) {
     const actual = readPayloadPath(payload, cond.field);
+    const resolvedValue =
+      typeof cond.value === 'string' && cond.value.includes('{')
+        ? renderActionTemplate(cond.value, payload)
+        : cond.value;
+
     if (cond.operator === 'eq') {
-      if (String(actual ?? '').toLowerCase() !== String(cond.value).toLowerCase()) return false;
+      if (String(actual ?? '').toLowerCase() !== String(resolvedValue).toLowerCase()) return false;
     } else if (cond.operator === 'neq') {
-      if (String(actual ?? '').toLowerCase() === String(cond.value).toLowerCase()) return false;
+      if (String(actual ?? '').toLowerCase() === String(resolvedValue).toLowerCase()) return false;
     } else if (cond.operator === 'contains') {
-      if (!String(actual ?? '').toLowerCase().includes(String(cond.value).toLowerCase())) {
+      if (!String(actual ?? '').toLowerCase().includes(String(resolvedValue).toLowerCase())) {
         return false;
       }
     } else if (cond.operator === 'gt') {
       const n = Number(actual);
-      if (!Number.isFinite(n) || n <= Number(cond.value)) return false;
+      if (!Number.isFinite(n) || n <= Number(resolvedValue)) return false;
     } else if (cond.operator === 'lt') {
       const n = Number(actual);
-      if (!Number.isFinite(n) || n >= Number(cond.value)) return false;
+      if (!Number.isFinite(n) || n >= Number(resolvedValue)) return false;
     } else if (cond.operator === 'in') {
-      const list = Array.isArray(cond.value)
-        ? cond.value.map((v) => String(v).toLowerCase())
-        : String(cond.value)
+      const list = Array.isArray(resolvedValue)
+        ? resolvedValue.map((v) => String(v).toLowerCase())
+        : String(resolvedValue)
             .split(',')
             .map((v) => v.trim().toLowerCase());
       if (!list.includes(String(actual ?? '').toLowerCase())) return false;
@@ -53,16 +59,20 @@ export function evaluateTriggerConditions(
 }
 
 /**
- * Safe template substitution for action string params using {{path.to.field}} syntax.
+ * Safe template substitution for trigger and action string params using either {path.to.field} or {{path.to.field}} syntax.
  */
 export function renderActionTemplate(
   template: string,
   payload: Record<string, unknown>
 ): string {
-  return template.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (_match, pathKey: string) => {
-    const value = readPayloadPath(payload, pathKey);
-    return value === undefined || value === null ? '' : String(value);
-  });
+  return template.replace(
+    /\{\{\s*([a-zA-Z_][a-zA-Z0-9_.-]*)\s*\}\}|\{\s*([a-zA-Z_][a-zA-Z0-9_.-]*)\s*\}/g,
+    (_match, doublePath: string | undefined, singlePath: string | undefined) => {
+      const pathKey = doublePath || singlePath || '';
+      const value = readPayloadPath(payload, pathKey);
+      return value === undefined || value === null ? '' : String(value);
+    }
+  );
 }
 
 export interface BuiltinAutomationTemplate {

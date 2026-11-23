@@ -1,18 +1,22 @@
 import React, { useRef, useState } from 'react';
 import {
+  BookOpen,
   Bot,
   Copy,
   Download,
   FileCode2,
   GitBranch,
+  History,
   Moon,
   MoreHorizontal,
+  Network,
   PanelLeft,
   Shield,
   Sliders,
   Sparkles,
   Star,
   Sun,
+  Terminal,
   Trash2,
   Upload,
   Users,
@@ -23,7 +27,15 @@ import { pageToMarkdown } from '../lib/markdown';
 interface TopBarProps {
   page: NotionPage | null;
   pages: Record<string, NotionPage>;
-  activeView: 'page' | 'agent-board' | 'github-hub' | 'enterprise-hub';
+  activeView:
+    | 'page'
+    | 'agent-board'
+    | 'github-hub'
+    | 'enterprise-hub'
+    | 'external-databases'
+    | 'guide'
+    | 'discord-bots'
+    | 'api-registry';
   sidebarOpen: boolean;
   editorMode: 'blocks' | 'markdown';
   darkMode: boolean;
@@ -36,6 +48,7 @@ interface TopBarProps {
   onSelectPage: (id: string) => void;
   onSetEditorMode: (mode: 'blocks' | 'markdown') => void;
   onOpenAiAssist: () => void;
+  onOpenHistory: () => void;
   onToggleFavorite: () => void;
   onUpdateStyle: (style: PageStyle) => void;
   onToggleMcpExposed: () => void;
@@ -61,6 +74,7 @@ export function TopBar({
   onSelectPage,
   onSetEditorMode,
   onOpenAiAssist,
+  onOpenHistory,
   onToggleFavorite,
   onUpdateStyle,
   onToggleMcpExposed,
@@ -136,6 +150,26 @@ export function TopBar({
           <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
             <Sliders className="h-4 w-4 text-amber-600 dark:text-amber-400" />
             <span>Automations &amp; Storage</span>
+          </div>
+        ) : activeView === 'external-databases' ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <Network className="h-4 w-4 text-[#0F7B6C] dark:text-[#4DAB9A]" />
+            <span>External Databases</span>
+          </div>
+        ) : activeView === 'guide' ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <BookOpen className="h-4 w-4 text-[#2383E2]" />
+            <span>Guide &amp; Handbook</span>
+          </div>
+        ) : activeView === 'discord-bots' ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <Bot className="h-4 w-4 text-[#5865F2]" />
+            <span>Discord Bots</span>
+          </div>
+        ) : activeView === 'api-registry' ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <Terminal className="h-4 w-4 text-[#D9730D]" />
+            <span>API &amp; MCP Registry</span>
           </div>
         ) : (
           <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1 text-[13.5px]">
@@ -269,6 +303,18 @@ export function TopBar({
             >
               <Sparkles className="h-3.5 w-3.5 text-[#2383E2]" />
               <span className="hidden sm:inline">Ask AI</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="topbar-history-btn"
+              onClick={onOpenHistory}
+              aria-label="Page version history"
+              title="Page Version History & Diffs"
+              className="flex h-7 items-center gap-1 rounded-md border border-black/[0.09] px-2 text-xs font-medium text-[#5A5852] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:border-white/[0.12] dark:text-[#B4B3AE] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]"
+            >
+              <History className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">History</span>
             </button>
 
             <div

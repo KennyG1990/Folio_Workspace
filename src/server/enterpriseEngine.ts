@@ -1000,24 +1000,33 @@ export async function listTriggerRules(
 }
 
 export async function listTriggerExecutions(
-  prisma: PrismaClient
+  prisma: PrismaClient,
+  take = 150
 ): Promise<AutomationTriggerExecutionRecord[]> {
   const rows = await prisma.automationTriggerExecution.findMany({
     orderBy: { createdAt: 'desc' },
-    take: 30,
+    take: Math.min(250, Math.max(1, take)),
     include: { rule: { select: { name: true } } },
   });
-  return rows.map((e) => ({
-    id: e.id,
-    ruleId: e.ruleId,
-    ruleName: e.rule.name,
-    eventType: e.eventType,
-    matched: e.matched,
-    status: e.status as AutomationTriggerExecutionRecord['status'],
-    summary: e.summary,
-    durationMs: e.durationMs,
-    createdAt: e.createdAt.toISOString(),
-  }));
+  return rows.map((e) => {
+    const parsedOut = safeJsonParse<{
+      logs?: string[];
+      payloadSnapshot?: Record<string, unknown>;
+    }>(e.outputJson, {});
+    return {
+      id: e.id,
+      ruleId: e.ruleId,
+      ruleName: e.rule.name,
+      eventType: e.eventType,
+      matched: e.matched,
+      status: e.status as AutomationTriggerExecutionRecord['status'],
+      summary: e.summary,
+      logs: Array.isArray(parsedOut.logs) ? parsedOut.logs : [],
+      payloadSnapshot: parsedOut.payloadSnapshot,
+      durationMs: e.durationMs,
+      createdAt: e.createdAt.toISOString(),
+    };
+  });
 }
 
 export async function emitFolioEvent(
@@ -1056,12 +1065,179 @@ export async function emitFolioEvent(
       const threadId = typeof threadObj?.id === 'string' ? threadObj.id : undefined;
 
       for (const action of actions) {
-        if (action.type === 'update_thread_fields' && threadId) {
+        if (action.type === 'wait_duration') {
+          const holdHours = Math.max(0.25, Number(action.params.hours ?? 6));
+          const cooldownMins = Math.max(0, Number(action.params.respectCooldownMinutes ?? 30));
+          if (threadId) {
+            const fresh = await prisma.agentThread.findUnique({ where: { id: threadId } });
+            if (fresh) {
+              const ageHours = (Date.now() - fresh.updatedAt.getTime()) / (1000 * 60 * 60);
+              const inCooldown = isWithinEditCooldown(
+                { updatedAt: fresh.updatedAt, latestMessageAt: null },
+                Date.now(),
+                cooldownMins
+              );
+              if (inCooldown && !input.ruleIdOverride) {
+                logs.push(
+                  `Hold gate paused: thread edited within ${cooldownMins}m cooldown (${ageHours.toFixed(2)}h old).`
+                );
+                break;
+              }
+              if (ageHours < holdHours && !input.ruleIdOverride) {
+                const remainingMs = Math.max(60_000, Math.round((holdHours - ageHours) * 60 * 60 * 1000));
+                const runAt = new Date(Date.now() + remainingMs);
+                await prisma.scheduledWorkflowJob
+                  .create({
+                    data: {
+                      ruleId: rule.id,
+                      ruleName: rule.name,
+                      jobType: 'wait_hold',
+                      payloadJson: JSON.stringify(input.payload),
+                      runAt,
+                      status: 'queued',
+                      resultSummary: `Holding ${holdHours}h before next step (scheduled for ${runAt.toISOString()}).`,
+                    },
+                  })
+                  .catch(() => null);
+                logs.push(
+                  `Hold gate queued in background scheduler: ${ageHours.toFixed(1)}h elapsed of ${holdHours}h wait (resume at ${runAt.toISOString().slice(11, 16)} UTC).`
+                );
+                break;
+              }
+              logs.push(
+                input.ruleIdOverride
+                  ? `Hold gate verified (${holdHours}h wait, ${cooldownMins}m edit cooldown; bypassed in live test)`
+                  : `Hold gate satisfied (${ageHours.toFixed(1)}h >= ${holdHours}h, outside ${cooldownMins}m cooldown)`
+              );
+            } else {
+              logs.push(`Hold gate configured (${holdHours}h wait, ${cooldownMins}m edit cooldown).`);
+            }
+          } else {
+            logs.push(`Hold gate configured (${holdHours}h wait, ${cooldownMins}m edit cooldown).`);
+          }
+        } else if (action.type === 'move_to_board') {
+          const targetSlug = String(action.params.targetChannelSlug || 'ci-and-blockers').trim();
+          const channel =
+            (await prisma.agentChannel.findFirst({
+              where: {
+                OR: [{ slug: targetSlug }, { name: targetSlug }],
+              },
+            })) || (await prisma.agentChannel.findFirst({ orderBy: { createdAt: 'asc' } }));
+
+          if (threadId && channel) {
+            const patch: Record<string, unknown> = { channelId: channel.id };
+            const rawAgent = String(
+              action.params.targetAgent || action.params.toAgent || ''
+            ).trim();
+            const targetAgent = rawAgent ? renderActionTemplate(rawAgent, input.payload).trim() : '';
+            if (targetAgent) patch.toAgent = targetAgent;
+            await prisma.agentThread.update({
+              where: { id: threadId },
+              data: patch,
+            });
+            logs.push(
+              `Moved thread ${threadId} to board #${channel.slug}${targetAgent ? ` (assigned to ${targetAgent})` : ''}`
+            );
+            input.onBoardEvent?.({ action: 'thread:updated', threadId });
+          } else {
+            logs.push(`Move to board #${targetSlug} ready (no target thread in payload).`);
+          }
+        } else if (action.type === 'update_page') {
+          const resolvedTitle = renderActionTemplate(
+            String(action.params.targetPageTitle || '{page.title}'),
+            input.payload
+          ).trim();
+          const resolvedMarkdown = renderActionTemplate(
+            String(action.params.appendMarkdown || 'Automated update recorded at {timestamp}.'),
+            input.payload
+          ).trim();
+          const pageObj = input.payload.page as Record<string, unknown> | undefined;
+          const targetDoc =
+            (typeof pageObj?.id === 'string'
+              ? await prisma.agentDocumentIndex.findUnique({ where: { id: pageObj.id } })
+              : null) ||
+            (resolvedTitle
+              ? await prisma.agentDocumentIndex.findFirst({ where: { title: resolvedTitle } })
+              : null) ||
+            (await prisma.agentDocumentIndex.findFirst({ orderBy: { updatedAt: 'desc' } }));
+
+          if (targetDoc) {
+            if (!input.ruleIdOverride) {
+              const nextMarkdown = `${targetDoc.markdown}\n\n${resolvedMarkdown}`.trim();
+              await prisma.agentDocumentIndex.update({
+                where: { id: targetDoc.id },
+                data: { markdown: nextMarkdown },
+              });
+              logs.push(
+                `Updated page "${targetDoc.title}" with dynamic note: "${resolvedMarkdown.slice(0, 140)}"`
+              );
+            } else {
+              logs.push(
+                `Page update rendered for "${resolvedTitle || targetDoc.title}": "${resolvedMarkdown.slice(0, 140)}"`
+              );
+            }
+          } else {
+            logs.push(
+              `Page update rendered for "${resolvedTitle || 'Untitled Page'}": "${resolvedMarkdown.slice(0, 140)}"`
+            );
+          }
+        } else if (action.type === 'archive_row') {
+          const requireVerbatim =
+            action.params.preserveVerbatimCopy !== false &&
+            action.params.requireVerbatimArchive !== false;
+          const protectStanding =
+            action.params.protectStandingRows !== false &&
+            action.params.protectStanding !== false;
+          if (threadId) {
+            const fresh = await prisma.agentThread.findUnique({ where: { id: threadId } });
+            if (!fresh) {
+              logs.push(`Skipped archive: thread ${threadId} not found.`);
+            } else if (protectStanding && (fresh.isProtected || fresh.isStandingChannel)) {
+              logs.push(`Protected standing row "${fresh.title}" skipped by safety policy.`);
+            } else {
+              let archiveNote = 'verbatim backup disabled';
+              if (requireVerbatim) {
+                const copy = await createVerifiedArchiveCopy(prisma, {
+                  sourceType: 'workflow_archive_row',
+                  sourceId: fresh.id,
+                  sourceTitle: fresh.title,
+                  ownerAgent: fresh.toAgent || 'unassigned',
+                  verbatimText: `${fresh.title}\n\n${fresh.summary || ''}`.trim(),
+                  metadata: { ruleSlug: rule.slug, status: fresh.status, verdict: fresh.verdict },
+                });
+                archiveNote = `SHA-256 copy ${copy.id.slice(0, 8)} verified=${copy.verifiedMatch}`;
+              }
+              if (input.ruleIdOverride) {
+                logs.push(
+                  `Archive step verified (${archiveNote}); live row "${fresh.title}" kept active during test.`
+                );
+              } else {
+                await prisma.agentThread.update({
+                  where: { id: fresh.id },
+                  data: { archivedAt: new Date() },
+                });
+                logs.push(`Archived row "${fresh.title}" (${archiveNote}).`);
+                input.onBoardEvent?.({ action: 'thread:updated', threadId: fresh.id });
+              }
+            }
+          } else {
+            logs.push('Archive row step verified (no target thread in payload).');
+          }
+        } else if (action.type === 'cleanup_inactive_rows') {
+          const requestedMode = action.params.mode === 'execute' ? 'execute' : 'dry_run';
+          const effectiveMode = input.ruleIdOverride ? 'dry_run' : requestedMode;
+          const run = await runBoardClerk(prisma, {
+            mode: effectiveMode,
+            triggeredBy: `workflow:${rule.slug}`,
+            onBoardEvent: input.onBoardEvent,
+          });
+          logs.push(`Cleanup inactive rows (${effectiveMode}): ${run.summaryLine}`);
+        } else if (action.type === 'update_thread_fields' && threadId) {
           const patch: Record<string, unknown> = {};
           if (typeof action.params.status === 'string') patch.status = action.params.status;
           if (typeof action.params.verdict === 'string') patch.verdict = action.params.verdict;
           if (typeof action.params.awaitingActor === 'string') {
-            patch.awaitingActor = action.params.awaitingActor;
+            patch.awaitingActor = renderActionTemplate(action.params.awaitingActor, input.payload);
           }
           if (typeof action.params.priority === 'string') patch.priority = action.params.priority;
 
@@ -1088,7 +1264,7 @@ export async function emitFolioEvent(
               artifactsJson: '[]',
             },
           });
-          logs.push(`Posted automation comment to thread ${threadId}`);
+          logs.push(`Posted note to thread ${threadId}: "${body.slice(0, 140)}"`);
           input.onBoardEvent?.({ action: 'message:created', threadId });
         } else if (action.type === 'add_clerk_flag' && threadId) {
           const fresh = await prisma.agentThread.findUnique({ where: { id: threadId } });
@@ -1129,15 +1305,26 @@ export async function emitFolioEvent(
           }
         } else if (action.type === 'notify_webhook') {
           const url = renderActionTemplate(String(action.params.url || ''), input.payload);
+          const message = renderActionTemplate(
+            String(action.params.message || `Event ${input.eventType} fired`),
+            input.payload
+          );
           if (!url || !isSafeAiEndpointUrl(url)) {
-            logs.push('Skipped webhook: missing or non-public URL blocked by SSRF guard.');
+            logs.push(
+              `Skipped webhook (SSRF guard / unconfigured URL). Rendered message: "${message.slice(0, 140)}"`
+            );
           } else {
             const resp = await fetch(url, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ event: input.eventType, rule: rule.slug, payload: input.payload }),
+              body: JSON.stringify({
+                text: message,
+                event: input.eventType,
+                rule: rule.slug,
+                payload: input.payload,
+              }),
             });
-            logs.push(`POST webhook -> HTTP ${resp.status}`);
+            logs.push(`POST webhook -> HTTP ${resp.status} ("${message.slice(0, 100)}")`);
           }
         } else {
           logs.push(`Simulated action ${action.type} (no target thread in payload).`);
@@ -1149,7 +1336,12 @@ export async function emitFolioEvent(
     }
 
     const durationMs = Math.max(1, Date.now() - startMs);
+    const redactedLogs = logs.map((line) => redactSecrets(line, secretMap.values));
     const summary = redactSecrets(logs.join(' | ') || `Matched ${input.eventType}`, secretMap.values);
+    const payloadSnapshot = safeJsonParse<Record<string, unknown>>(
+      redactSecrets(JSON.stringify(input.payload), secretMap.values),
+      {}
+    );
 
     await prisma.automationTriggerRule.update({
       where: { id: rule.id },
@@ -1163,7 +1355,7 @@ export async function emitFolioEvent(
         matched: true,
         status,
         summary: summary.slice(0, 500),
-        outputJson: JSON.stringify({ logs }),
+        outputJson: JSON.stringify({ logs: redactedLogs, payloadSnapshot }),
         durationMs,
       },
     });
@@ -1176,6 +1368,8 @@ export async function emitFolioEvent(
       matched: execRow.matched,
       status: execRow.status as AutomationTriggerExecutionRecord['status'],
       summary: execRow.summary,
+      logs: redactedLogs,
+      payloadSnapshot,
       durationMs: execRow.durationMs,
       createdAt: execRow.createdAt.toISOString(),
     });

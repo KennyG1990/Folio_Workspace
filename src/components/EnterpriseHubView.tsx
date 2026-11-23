@@ -5,10 +5,12 @@ import {
   Bot,
   Check,
   CheckCircle2,
+  Clock,
   Cloud,
   Database,
   Download,
   HardDrive,
+  History,
   KeyRound,
   Loader2,
   Lock,
@@ -23,6 +25,7 @@ import {
   Trash2,
   Unlock,
   Upload,
+  Workflow,
   Zap,
 } from 'lucide-react';
 import type {
@@ -50,13 +53,26 @@ import {
   uploadEncryptedBundleToDrive,
   type DriveFileMeta,
 } from '../lib/googleDriveAuth';
+import { WorkflowBuilderCanvas } from './WorkflowBuilderCanvas';
+import { WorkflowExecutionLogs } from './WorkflowExecutionLogs';
+import { EnterpriseQueuePanel } from './EnterpriseQueuePanel';
+import { AgentAuditTrailPanel } from './AgentAuditTrailPanel';
+
+export type EnterpriseTab =
+  | 'storage'
+  | 'clerk'
+  | 'builder'
+  | 'logs'
+  | 'queue'
+  | 'triggers'
+  | 'audit'
+  | 'security';
 
 interface EnterpriseHubViewProps {
   displayName: string;
+  initialTab?: EnterpriseTab;
   onBoardChanged?: () => void;
 }
-
-type EnterpriseTab = 'storage' | 'clerk' | 'triggers' | 'security';
 
 interface PendingDriveConfirm {
   kind: 'overwrite' | 'delete' | 'restore';
@@ -86,8 +102,19 @@ const ACTION_TYPE_OPTIONS: Array<{ value: TriggerActionSpec['type']; label: stri
   { value: 'notify_webhook', label: 'Send Signed Outbound Webhook' },
 ];
 
-export function EnterpriseHubView({ displayName, onBoardChanged }: EnterpriseHubViewProps) {
-  const [activeTab, setActiveTab] = useState<EnterpriseTab>('storage');
+export function EnterpriseHubView({
+  displayName,
+  initialTab,
+  onBoardChanged,
+}: EnterpriseHubViewProps) {
+  const [activeTab, setActiveTab] = useState<EnterpriseTab>(initialTab || 'storage');
+  const [builderRuleId, setBuilderRuleId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab]);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
@@ -750,22 +777,43 @@ export function EnterpriseHubView({ displayName, onBoardChanged }: EnterpriseHub
   const latestRun = clerkRuns[0] ?? null;
 
   const tabs: Array<{ id: EnterpriseTab; label: string; icon: React.ReactNode; count?: number }> = [
-    { id: 'storage', label: 'Database & Cloud Storage', icon: <Cloud className="h-3.5 w-3.5" /> },
+    { id: 'storage', label: 'Cloud Storage', icon: <Cloud className="h-3.5 w-3.5" /> },
     {
       id: 'clerk',
-      label: 'Board Clerk (Zero-LLM)',
+      label: 'Board Clerk',
       icon: <Bot className="h-3.5 w-3.5" />,
       count: latestRun?.report?.pendingRetirementBatch?.length || undefined,
     },
     {
+      id: 'builder',
+      label: 'Workflow Builder',
+      icon: <Workflow className="h-3.5 w-3.5" />,
+    },
+    {
+      id: 'logs',
+      label: 'Execution Logs',
+      icon: <History className="h-3.5 w-3.5" />,
+      count: triggerExecutions.length || undefined,
+    },
+    {
+      id: 'queue',
+      label: 'Queue & Approvals',
+      icon: <Clock className="h-3.5 w-3.5" />,
+    },
+    {
       id: 'triggers',
-      label: 'Events & Triggers',
+      label: 'Triggers',
       icon: <Zap className="h-3.5 w-3.5" />,
       count: triggerRules.filter((r) => r.enabled).length,
     },
     {
+      id: 'audit',
+      label: 'Agent Audit Trail',
+      icon: <Shield className="h-3.5 w-3.5" />,
+    },
+    {
       id: 'security',
-      label: 'Enterprise Security',
+      label: 'Security',
       icon: <ShieldCheck className="h-3.5 w-3.5" />,
     },
   ];
@@ -1707,6 +1755,44 @@ export function EnterpriseHubView({ displayName, onBoardChanged }: EnterpriseHub
             )}
 
             {/* =================================================================
+                TAB 2B: VISUAL DRAG-AND-DROP WORKFLOW BUILDER
+               ================================================================= */}
+            {activeTab === 'builder' && (
+              <WorkflowBuilderCanvas
+                triggerRules={triggerRules}
+                displayName={displayName}
+                initialRuleId={builderRuleId}
+                authHeaders={authHeaders}
+                onSavedOrTested={loadAll}
+                onBoardChanged={onBoardChanged}
+                flash={flash}
+              />
+            )}
+
+            {/* =================================================================
+                TAB 2C: WORKFLOW EXECUTION LOGS
+               ================================================================= */}
+            {activeTab === 'logs' && (
+              <WorkflowExecutionLogs
+                executions={triggerExecutions}
+                rules={triggerRules}
+                authHeaders={authHeaders}
+                onRefresh={loadAll}
+                onEditRuleInBuilder={(ruleId) => {
+                  setBuilderRuleId(ruleId);
+                  setActiveTab('builder');
+                }}
+                flash={flash}
+              />
+            )}
+
+            {activeTab === 'queue' && (
+              <div className="mx-auto max-w-5xl">
+                <EnterpriseQueuePanel displayName={displayName} onBoardChanged={onBoardChanged} />
+              </div>
+            )}
+
+            {/* =================================================================
                 TAB 3: SCRIPTABLE EVENTS & TRIGGERS
                ================================================================= */}
             {activeTab === 'triggers' && (
@@ -1961,6 +2047,15 @@ export function EnterpriseHubView({ displayName, onBoardChanged }: EnterpriseHub
                     </div>
                   )}
                 </section>
+              </div>
+            )}
+
+            {/* =================================================================
+                TAB: APPEND-ONLY AGENT AUDIT TRAIL
+               ================================================================= */}
+            {activeTab === 'audit' && (
+              <div className="mx-auto max-w-6xl">
+                <AgentAuditTrailPanel />
               </div>
             )}
 

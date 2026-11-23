@@ -646,6 +646,7 @@ export function useWorkspaceEngine() {
       pageType?: 'page' | 'database';
       cover?: string | null;
       blocks?: Array<Omit<NotionBlock, 'id' | 'order' | 'hlc'>>;
+      database?: NotionDatabase;
     }) => {
       const hlc = nextHlc();
       const id = `page_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -676,7 +677,13 @@ export function useWorkspaceEngine() {
         });
 
         let database: NotionDatabase | undefined;
-        if (pageType === 'database') {
+        if (options?.database) {
+          database = {
+            ...options.database,
+            id: options.database.id || `db_${id}`,
+            hlc,
+          };
+        } else if (pageType === 'database') {
           const rowKeys = generateSequentialOrderKeys(2);
           database = {
             id: `db_${id}`,
@@ -1348,6 +1355,86 @@ export function useWorkspaceEngine() {
     [flushOutboxAndPull, vaultState.hasPassphrase, vaultState.salt, workspace]
   );
 
+  const rotateVaultMasterKey = useCallback(async (): Promise<{
+    ok: boolean;
+    keyVersion?: number;
+    recoveryKey?: string;
+    error?: string;
+  }> => {
+    try {
+      const salt = generateSaltBase64();
+      const generated = await generateVaultKey();
+      const verifier = await createVaultVerifier(generated.key);
+
+      let nextVersion = vaultState.keyVersion + 1;
+      try {
+        const res = await fetch('/api/vault/rotate-key', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            salt,
+            keyFingerprint: generated.fingerprint,
+            verifierIv: verifier.iv,
+            verifierCipher: verifier.ciphertext,
+          }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (typeof data.vault?.keyVersion === 'number') {
+            nextVersion = data.vault.keyVersion;
+          }
+        }
+      } catch {
+        // Offline safe
+      }
+
+      vaultKeyRef.current = generated.key;
+      await saveStoredVaultMaterial({
+        rawKeyBase64: bytesToBase64(generated.rawBytes),
+        saltBase64: salt,
+        passphraseProtected: false,
+      });
+
+      setVaultState({
+        ready: true,
+        locked: false,
+        hasPassphrase: false,
+        fingerprint: generated.fingerprint,
+        recoveryKey: generated.recoveryKey,
+        salt,
+        keyVersion: nextVersion,
+      });
+
+      const reEncrypted: EncryptedEnvelope[] = [];
+      for (const page of Object.values(workspace.pages)) {
+        const { iv, ciphertext } = await encryptJson(generated.key, page);
+        reEncrypted.push({
+          id: `rec_${page.id}`,
+          opId: `${page.id}:${nextHlc()}`,
+          entityType: 'page',
+          entityId: page.id,
+          hlc: page.hlc,
+          deviceId: deviceIdRef.current,
+          keyVersion: nextVersion,
+          iv,
+          ciphertext,
+          deleted: page.isTrashed,
+        });
+      }
+      outboxRef.current = reEncrypted;
+      setPendingCount(reEncrypted.length);
+      await savePendingOutbox(reEncrypted);
+      await flushOutboxAndPull(workspace);
+
+      return { ok: true, keyVersion: nextVersion, recoveryKey: generated.recoveryKey };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Vault key rotation failed.',
+      };
+    }
+  }, [flushOutboxAndPull, nextHlc, vaultState.keyVersion, workspace]);
+
   return {
     workspace,
     activePageId,
@@ -1389,5 +1476,6 @@ export function useWorkspaceEngine() {
     lockVault,
     unlockVaultWithPassphrase,
     importRecoveryKeyAndSync,
+    rotateVaultMasterKey,
   };
 }
