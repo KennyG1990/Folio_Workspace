@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  CanvasEdge,
+  CanvasViewport,
   CollaboratorPresence,
   DatabaseProperty,
   DatabaseRow,
@@ -8,6 +10,7 @@ import type {
   NotionDatabase,
   NotionPage,
   PropertyValue,
+  SpatialBox,
   SyncStatus,
   WorkspaceState,
 } from '../types/notion';
@@ -39,7 +42,7 @@ import {
   verifyVaultKey,
 } from '../lib/crypto';
 import { markdownToBlocks, pageToMarkdown } from '../lib/markdown';
-import { autoLinkTermInText } from '../lib/notionFeatures';
+import { autoLinkTermInText, parseCsvToDatabase } from '../lib/notionFeatures';
 import {
   planBatchMoveOrders,
   planBatchStylePatch,
@@ -47,6 +50,7 @@ import {
   type BatchStyleAction,
 } from '../lib/blockSelection';
 import { getValidMoveTargets } from '../lib/commandActions';
+import { clampSpatialBox, clampViewport } from '../lib/spatialCanvas';
 import type { ImportedPagePayload } from '../lib/notionFeatures';
 import { createInitialWorkspace, type PageTemplate } from '../lib/seedData';
 import {
@@ -795,6 +799,7 @@ export function useWorkspaceEngine() {
       cover?: string | null;
       blocks?: Array<Omit<NotionBlock, 'id' | 'order' | 'hlc'>>;
       database?: NotionDatabase;
+      mcpExposed?: boolean;
     }) => {
       const hlc = nextHlc();
       const id = `page_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -897,7 +902,7 @@ export function useWorkspaceEngine() {
           pageType,
           isFavorite: false,
           isTrashed: false,
-          mcpExposed: true,
+          mcpExposed: options?.mcpExposed ?? true,
           tags: [],
           style: { font: 'sans', smallText: false, fullWidth: pageType === 'database' },
           blocks: blocksRecord,
@@ -933,15 +938,18 @@ export function useWorkspaceEngine() {
 
   const createFromTemplate = useCallback(
     (tpl: PageTemplate) => {
+      const customDb = tpl.buildDatabase ? tpl.buildDatabase(nextHlc()) : undefined;
       return createPage({
         title: tpl.name,
         icon: tpl.icon,
         pageType: tpl.pageType,
         cover: tpl.cover ?? null,
         blocks: tpl.blocks,
+        database: customDb,
+        mcpExposed: tpl.mcpExposed ?? true,
       });
     },
-    [createPage]
+    [createPage, nextHlc]
   );
 
   const duplicatePage = useCallback(
@@ -1443,6 +1451,287 @@ export function useWorkspaceEngine() {
           hlc,
         };
       });
+    },
+    [mutatePage]
+  );
+
+  const updateDatabaseMeta = useCallback(
+    (
+      pageId: string,
+      patch: Partial<Pick<NotionDatabase, 'defaultView' | 'canvasConfig' | 'snapshots' | 'title' | 'description'>>
+    ) => {
+      mutatePage(pageId, (page, hlc) => {
+        if (!page.database) return page;
+        return {
+          ...page,
+          database: {
+            ...page.database,
+            ...patch,
+            hlc,
+          },
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  // Spatial Canvas persistence mutations (coordinates, dimensions, viewport, connections)
+  const setPageCanvasMode = useCallback(
+    (pageId: string, mode: 'document' | 'canvas') => {
+      mutatePage(pageId, (page, hlc) => ({
+        ...page,
+        canvasMode: mode,
+        updatedAt: Date.now(),
+        hlc,
+      }));
+    },
+    [mutatePage]
+  );
+
+  const updateBlockSpatial = useCallback(
+    (pageId: string, blockId: string, spatial: SpatialBox) => {
+      const clamped = clampSpatialBox(spatial, false);
+      mutatePage(pageId, (page, hlc) => {
+        const blk = page.blocks[blockId];
+        if (!blk) return page;
+        return {
+          ...page,
+          blocks: {
+            ...page.blocks,
+            [blockId]: {
+              ...blk,
+              canvas: clamped,
+              hlc,
+            },
+          },
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const batchUpdateBlocksSpatial = useCallback(
+    (pageId: string, updates: Record<string, SpatialBox>) => {
+      const entries = Object.entries(updates);
+      if (entries.length === 0) return;
+      mutatePage(pageId, (page, hlc) => {
+        const nextBlocks = { ...page.blocks };
+        let changed = false;
+        for (const [blockId, box] of entries) {
+          const blk = nextBlocks[blockId];
+          if (!blk) continue;
+          nextBlocks[blockId] = {
+            ...blk,
+            canvas: clampSpatialBox(box, false),
+            hlc,
+          };
+          changed = true;
+        }
+        if (!changed) return page;
+        return {
+          ...page,
+          blocks: nextBlocks,
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const updateDatabaseRowSpatial = useCallback(
+    (pageId: string, rowId: string, spatial: SpatialBox) => {
+      const clamped = clampSpatialBox(spatial, false);
+      mutatePage(pageId, (page, hlc) => {
+        if (!page.database) return page;
+        const row = page.database.rows[rowId];
+        if (!row) return page;
+        return {
+          ...page,
+          database: {
+            ...page.database,
+            rows: {
+              ...page.database.rows,
+              [rowId]: {
+                ...row,
+                canvas: clamped,
+                hlc,
+              },
+            },
+            hlc,
+          },
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const batchUpdateRowsSpatial = useCallback(
+    (pageId: string, updates: Record<string, SpatialBox>) => {
+      const entries = Object.entries(updates);
+      if (entries.length === 0) return;
+      mutatePage(pageId, (page, hlc) => {
+        if (!page.database) return page;
+        const nextRows = { ...page.database.rows };
+        let changed = false;
+        for (const [rowId, box] of entries) {
+          const row = nextRows[rowId];
+          if (!row) continue;
+          nextRows[rowId] = {
+            ...row,
+            canvas: clampSpatialBox(box, false),
+            hlc,
+          };
+          changed = true;
+        }
+        if (!changed) return page;
+        return {
+          ...page,
+          database: {
+            ...page.database,
+            rows: nextRows,
+            hlc,
+          },
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const updatePageCanvasViewport = useCallback(
+    (pageId: string, viewport: CanvasViewport) => {
+      const clamped = clampViewport(viewport);
+      mutatePage(pageId, (page, hlc) => ({
+        ...page,
+        canvasViewport: clamped,
+        updatedAt: Date.now(),
+        hlc,
+      }));
+    },
+    [mutatePage]
+  );
+
+  const addCanvasEdge = useCallback(
+    (pageId: string, fromId: string, toId: string, label?: string) => {
+      if (!fromId || !toId || fromId === toId) return;
+      mutatePage(pageId, (page, hlc) => {
+        const existing = page.canvasEdges ?? [];
+        if (existing.some((e) => e.fromId === fromId && e.toId === toId)) return page;
+        const edge: CanvasEdge = {
+          id: `edge_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+          fromId,
+          toId,
+          label: label?.trim() || undefined,
+        };
+        return {
+          ...page,
+          canvasEdges: [...existing, edge],
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const removeCanvasEdge = useCallback(
+    (pageId: string, edgeId: string) => {
+      mutatePage(pageId, (page, hlc) => {
+        const existing = page.canvasEdges ?? [];
+        const next = existing.filter((e) => e.id !== edgeId);
+        if (next.length === existing.length) return page;
+        return {
+          ...page,
+          canvasEdges: next,
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const importCsvIntoDatabase = useCallback(
+    (pageId: string, csvText: string): number => {
+      let importedCount = 0;
+      mutatePage(pageId, (page, hlc) => {
+        if (!page.database) return page;
+        const parsed = parseCsvToDatabase(page.database.title, csvText, hlc);
+        const importedRows = getOrderedRows(parsed);
+        if (importedRows.length === 0) return page;
+
+        const existingProps = [...page.database.properties];
+        const propByLower = new Map(existingProps.map((p) => [p.name.toLowerCase(), p]));
+        const colMapping = new Map<string, DatabaseProperty>();
+
+        parsed.properties.forEach((p, idx) => {
+          const match =
+            propByLower.get(p.name.toLowerCase()) ??
+            (idx === 0 ? existingProps.find((ep) => ep.type === 'title') : undefined);
+          if (match) {
+            colMapping.set(p.id, match);
+          } else {
+            const addedProp: DatabaseProperty = {
+              ...p,
+              id: `prop_csv_${Date.now().toString(36)}_${idx}`,
+            };
+            existingProps.push(addedProp);
+            propByLower.set(addedProp.name.toLowerCase(), addedProp);
+            colMapping.set(p.id, addedProp);
+          }
+        });
+
+        const existingRows = getOrderedRows(page.database);
+        let lastOrder = existingRows.length > 0 ? existingRows[existingRows.length - 1].order : null;
+        const nextRows = { ...page.database.rows };
+
+        importedRows.forEach((srcRow, idx) => {
+          const rowId = `row_csv_${Date.now().toString(36)}_${idx}`;
+          const order = generateOrderKey(lastOrder, null);
+          lastOrder = order;
+          const mappedProps: Record<string, PropertyValue> = {};
+          for (const [srcPropId, rawVal] of Object.entries(srcRow.properties)) {
+            const targetProp = colMapping.get(srcPropId);
+            if (!targetProp || targetProp.type === 'formula') continue;
+            if (targetProp.type === 'number') {
+              const cleaned = Number(String(rawVal).replace(/[$,%\s,]/g, ''));
+              mappedProps[targetProp.id] = Number.isFinite(cleaned) ? cleaned : 0;
+            } else if (targetProp.type === 'checkbox') {
+              mappedProps[targetProp.id] = Boolean(rawVal);
+            } else {
+              mappedProps[targetProp.id] = rawVal;
+            }
+          }
+          nextRows[rowId] = {
+            id: rowId,
+            order,
+            hlc,
+            properties: mappedProps,
+          };
+          importedCount += 1;
+        });
+
+        return {
+          ...page,
+          database: {
+            ...page.database,
+            properties: existingProps,
+            rows: nextRows,
+            hlc,
+          },
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+      return importedCount;
     },
     [mutatePage]
   );
@@ -2159,6 +2448,16 @@ export function useWorkspaceEngine() {
     updateDatabaseRow,
     deleteDatabaseRow,
     addDatabaseProperty,
+    updateDatabaseMeta,
+    importCsvIntoDatabase,
+    setPageCanvasMode,
+    updateBlockSpatial,
+    batchUpdateBlocksSpatial,
+    updateDatabaseRowSpatial,
+    batchUpdateRowsSpatial,
+    updatePageCanvasViewport,
+    addCanvasEdge,
+    removeCanvasEdge,
     attachInlineDatabase,
     movePageToParent,
     convertPageToDatabase,

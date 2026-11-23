@@ -1,27 +1,35 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpDown,
+  BarChart3,
   Calculator,
   CalendarRange,
+  Columns2,
   Columns3,
   LayoutGrid,
   List as ListIcon,
   Maximize2,
   Plus,
   Search,
+  Sparkles,
   Table2,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import type {
+  DatabaseCanvasConfig,
   DatabaseProperty,
   DatabaseRow,
+  DatabaseSnapshotRecord,
   DatabaseViewType,
   NotionDatabase,
   PropertyValue,
 } from '../types/notion';
 import { getOrderedRows } from '../lib/crdt';
 import { computeDatabaseRollups, evaluateDatabaseFormula } from '../lib/notionFeatures';
+import { formatCanvasValue, generateDefaultCanvasConfig } from '../lib/dataCanvas';
+import { DatabaseCanvasView } from './DatabaseCanvasView';
 
 interface DatabaseViewProps {
   database: NotionDatabase;
@@ -29,6 +37,10 @@ interface DatabaseViewProps {
   onUpdateRow: (rowId: string, propId: string, value: PropertyValue) => void;
   onDeleteRow: (rowId: string) => void;
   onAddProperty: (prop: Omit<DatabaseProperty, 'id'>) => void;
+  onUpdateDatabaseMeta?: (
+    patch: Partial<Pick<NotionDatabase, 'defaultView' | 'canvasConfig' | 'snapshots'>>
+  ) => void;
+  onImportCsv?: (csvText: string) => number;
 }
 
 const STATUS_DOT_TEXT: Record<string, string> = {
@@ -44,6 +56,8 @@ export function DatabaseView({
   onUpdateRow,
   onDeleteRow,
   onAddProperty,
+  onUpdateDatabaseMeta,
+  onImportCsv,
 }: DatabaseViewProps) {
   const [view, setView] = useState<DatabaseViewType>(database.defaultView || 'table');
   const [searchQuery, setSearchQuery] = useState('');
@@ -55,6 +69,15 @@ export function DatabaseView({
   const [newColType, setNewColType] = useState<DatabaseProperty['type']>('select');
   const [newColFormula, setNewColFormula] = useState('if(Done, 100, 0)');
   const [dragRowId, setDragRowId] = useState<string | null>(null);
+  const [csvNotice, setCsvNotice] = useState<string | null>(null);
+  const csvInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setView(database.defaultView || 'table');
+    setStatusFilter('ALL');
+  }, [database.id, database.defaultView]);
+
+  const stealthMode = Boolean(database.canvasConfig?.stealthMode);
 
   const titleProp = useMemo(
     () => database.properties.find((p) => p.type === 'title') ?? database.properties[0],
@@ -127,13 +150,41 @@ export function DatabaseView({
 
     if (prop.type === 'formula') {
       const evaluated = evaluateDatabaseFormula(prop.formula ?? '', row, database.properties);
+      const numericVal = Number(evaluated);
+      let displayText = evaluated === '' ? '—' : String(evaluated);
+      let semanticCls = 'text-[#0F7B6C] dark:text-[#4DAA95]';
+
+      if (Number.isFinite(numericVal) && evaluated !== '') {
+        if (prop.format === 'currency') {
+          const isGainCol = /gain|loss|variance|delta/i.test(prop.name);
+          displayText = formatCanvasValue(numericVal, 'currency', stealthMode, {
+            signed: isGainCol,
+          });
+          if (isGainCol) {
+            semanticCls =
+              numericVal >= 0
+                ? 'text-emerald-700 dark:text-emerald-400'
+                : 'text-rose-600 dark:text-rose-400';
+          }
+        } else if (prop.format === 'percent') {
+          const isReturnCol = /return|gain|drift/i.test(prop.name);
+          displayText = formatCanvasValue(numericVal, 'percent', false, { signed: isReturnCol });
+          if (isReturnCol) {
+            semanticCls =
+              numericVal >= 0
+                ? 'text-emerald-700 dark:text-emerald-400'
+                : 'text-rose-600 dark:text-rose-400';
+          }
+        }
+      }
+
       return (
         <span
           title={`Formula: ${prop.formula || '—'}`}
-          className="inline-flex items-center gap-1 font-mono text-[12.5px] font-medium tabular-nums text-[#0F7B6C] dark:text-[#4DAA95]"
+          className={`inline-flex items-center gap-1 font-mono text-[12.5px] font-medium tabular-nums ${semanticCls}`}
         >
-          <Calculator className="h-3 w-3 opacity-70" />
-          {evaluated === '' ? '—' : String(evaluated)}
+          <Calculator className="h-3 w-3 shrink-0 opacity-65" />
+          {displayText}
         </span>
       );
     }
@@ -210,16 +261,18 @@ export function DatabaseView({
 
   return (
     <section aria-label={`${database.title} database`} className="border-t border-black/[0.07] pt-5 dark:border-white/[0.08]">
-      {/* Toolbar: View Switcher + Filter/Sort + New Item */}
+      {/* Toolbar: View Switcher + Filter/Sort + Convert to Canvas + CSV + New Item */}
       <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
         <div
           role="tablist"
           aria-label="Database views"
-          className="flex items-center gap-1 rounded-md bg-black/[0.04] p-0.5 dark:bg-white/[0.06]"
+          className="flex flex-wrap items-center gap-1 rounded-md bg-black/[0.04] p-0.5 dark:bg-white/[0.06]"
         >
           {(
             [
               { id: 'table', label: 'Table', icon: <Table2 className="h-3.5 w-3.5" /> },
+              { id: 'split', label: 'Sheet + Canvas', icon: <Columns2 className="h-3.5 w-3.5" /> },
+              { id: 'canvas', label: 'Canvas', icon: <BarChart3 className="h-3.5 w-3.5" /> },
               { id: 'board', label: 'Board', icon: <Columns3 className="h-3.5 w-3.5" /> },
               { id: 'list', label: 'List', icon: <ListIcon className="h-3.5 w-3.5" /> },
               { id: 'gallery', label: 'Gallery', icon: <LayoutGrid className="h-3.5 w-3.5" /> },
@@ -230,9 +283,13 @@ export function DatabaseView({
               key={tab.id}
               type="button"
               role="tab"
+              data-testid={`db-view-tab-${tab.id}`}
               aria-selected={view === tab.id}
-              onClick={() => setView(tab.id)}
-              className={`flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
+              onClick={() => {
+                setView(tab.id);
+                onUpdateDatabaseMeta?.({ defaultView: tab.id });
+              }}
+              className={`flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
                 view === tab.id
                   ? 'bg-white text-[#37352F] shadow-xs dark:bg-[#2E2E2E] dark:text-white'
                   : 'text-[#787774] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white'
@@ -245,6 +302,57 @@ export function DatabaseView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {view === 'table' && (
+            <button
+              type="button"
+              data-testid="convert-to-canvas-btn"
+              onClick={() => {
+                const nextCfg = database.canvasConfig ?? generateDefaultCanvasConfig(database);
+                onUpdateDatabaseMeta?.({ canvasConfig: nextCfg, defaultView: 'split' });
+                setView('split');
+              }}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#2383E2]/35 bg-[#2383E2]/[0.08] px-2.5 text-xs font-medium text-[#1A5FA8] whitespace-nowrap shrink-0 transition-colors hover:bg-[#2383E2]/[0.14] dark:text-[#7EB9F0]"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Convert to Canvas
+            </button>
+          )}
+
+          {onImportCsv && (
+            <>
+              <input
+                ref={csvInputRef}
+                type="file"
+                accept=".csv,text/csv"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  const reader = new FileReader();
+                  reader.onload = () => {
+                    const text = typeof reader.result === 'string' ? reader.result : '';
+                    const added = onImportCsv(text);
+                    setCsvNotice(
+                      added > 0
+                        ? `Imported ${added} row${added === 1 ? '' : 's'} from ${file.name}.`
+                        : `No rows found in ${file.name}.`
+                    );
+                  };
+                  reader.readAsText(file);
+                  e.target.value = '';
+                }}
+              />
+              <button
+                type="button"
+                data-testid="db-import-csv-btn"
+                onClick={() => csvInputRef.current?.click()}
+                className="inline-flex h-8 items-center gap-1 rounded-md border border-black/[0.09] px-2.5 text-xs font-medium text-[#5A5852] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:border-white/[0.1] dark:text-[#B4B3AE] dark:hover:bg-white/[0.06] dark:hover:text-white"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                Import CSV
+              </button>
+            </>
+          )}
           <div className="relative flex items-center">
             <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#9B9A97]" />
             <input
@@ -304,8 +412,35 @@ export function DatabaseView({
         </div>
       </div>
 
-      {/* VIEW 1: TABLE VIEW */}
-      {view === 'table' && (
+      {csvNotice && (
+        <div className="mb-3 flex items-center justify-between rounded-md border border-emerald-600/25 bg-emerald-500/[0.07] px-3 py-1.5 text-xs text-emerald-800 dark:text-emerald-300">
+          <span>{csvNotice}</span>
+          <button type="button" onClick={() => setCsvNotice(null)} className="text-[11px] opacity-75 hover:opacity-100">
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* VIEW 0: FULL DATA CANVAS VIEW */}
+      {view === 'canvas' && (
+        <DatabaseCanvasView
+          database={database}
+          rows={filteredRows}
+          activeGroupFilter={statusFilter}
+          onFilterByGroup={(groupValue) => setStatusFilter(groupValue)}
+          onUpdateCanvasConfig={(nextCfg: DatabaseCanvasConfig) =>
+            onUpdateDatabaseMeta?.({ canvasConfig: nextCfg })
+          }
+          onRecordSnapshot={(snap: DatabaseSnapshotRecord) =>
+            onUpdateDatabaseMeta?.({ snapshots: [...(database.snapshots ?? []), snap] })
+          }
+        />
+      )}
+
+      {/* VIEW 1 & SPLIT: TABLE + OPTIONAL LIVE DATA CANVAS */}
+      {(view === 'table' || view === 'split') && (
+        <div className={view === 'split' ? 'grid grid-cols-1 gap-5 xl:grid-cols-12' : ''}>
+          <div className={view === 'split' ? 'xl:col-span-6' : ''}>
         <div className="overflow-x-auto rounded-lg border border-black/[0.08] dark:border-white/[0.09]">
           <table className="w-full border-collapse text-left">
             <thead>
@@ -480,6 +615,26 @@ export function DatabaseView({
             </button>
             <span className="tabular-nums">Count {filteredRows.length}</span>
           </div>
+        </div>
+          </div>
+
+          {view === 'split' && (
+            <div className="xl:col-span-6">
+              <DatabaseCanvasView
+                database={database}
+                rows={filteredRows}
+                compact
+                activeGroupFilter={statusFilter}
+                onFilterByGroup={(groupValue) => setStatusFilter(groupValue)}
+                onUpdateCanvasConfig={(nextCfg: DatabaseCanvasConfig) =>
+                  onUpdateDatabaseMeta?.({ canvasConfig: nextCfg })
+                }
+                onRecordSnapshot={(snap: DatabaseSnapshotRecord) =>
+                  onUpdateDatabaseMeta?.({ snapshots: [...(database.snapshots ?? []), snap] })
+                }
+              />
+            </div>
+          )}
         </div>
       )}
 

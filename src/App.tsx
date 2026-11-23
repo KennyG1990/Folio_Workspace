@@ -20,17 +20,25 @@ import { OnboardingWalkthroughModal } from './components/OnboardingWalkthroughMo
 import { PageHistoryModal } from './components/PageHistoryModal';
 import { WorkspaceGraphView } from './components/WorkspaceGraphView';
 import { LlmWikiView } from './components/LlmWikiView';
+import { NotebookLmView } from './components/NotebookLmView';
 import { NotionObsidianImportModal } from './components/NotionObsidianImportModal';
 import { QuickCaptureModal } from './components/QuickCaptureModal';
 import { PublicPublishModal } from './components/PublicPublishModal';
 import { PublicSnapshotViewer } from './components/PublicSnapshotViewer';
+import { CanvasView } from './components/CanvasView';
+import { AuthScreen } from './components/AuthScreen';
 import { Columns2, X } from 'lucide-react';
 import { getOrderedBlocks } from './lib/crdt';
 import { markdownToBlocks, pageToMarkdown } from './lib/markdown';
 import { parsePublicSnapshotFragment } from './lib/notionFeatures';
 import { syncAllPendingAttachments } from './lib/attachmentStore';
 import type { CommandActionId } from './lib/commandActions';
-import type { AgentThreadRecord, AiTaskType, GitHubTrackedItemRecord } from './types/notion';
+import type {
+  AgentThreadRecord,
+  AiTaskType,
+  AuthUserProfile,
+  GitHubTrackedItemRecord,
+} from './types/notion';
 
 export default function App() {
   const engine = useWorkspaceEngine();
@@ -42,6 +50,7 @@ export default function App() {
     | 'page'
     | 'knowledge-graph'
     | 'llm-wiki'
+    | 'notebooklm'
     | 'agent-board'
     | 'github-hub'
     | 'enterprise-hub'
@@ -62,6 +71,17 @@ export default function App() {
   const [publishOpen, setPublishOpen] = useState(false);
   const [splitPageId, setSplitPageId] = useState<string | null>(null);
   const [commandToast, setCommandToast] = useState<string | null>(null);
+
+  // Self-hosted User Account & Session State (token held strictly in React memory + HttpOnly cookie)
+  const [authLoaded, setAuthLoaded] = useState(false);
+  const [authUser, setAuthUser] = useState<AuthUserProfile | null>(null);
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [accountCount, setAccountCount] = useState<number>(0);
+  const [showAuthScreen, setShowAuthScreen] = useState<boolean>(false);
+  const [offlineBypass, setOfflineBypass] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('autostart') === '1';
+  });
   const [publicSnapshotParams, setPublicSnapshotParams] = useState<{
     slug: string;
     keyBase64: string;
@@ -101,6 +121,31 @@ export default function App() {
       localStorage.setItem('folio_theme', 'light');
     }
   }, [darkMode]);
+
+  // Bootstrap self-hosted auth session via HttpOnly cookie or server status
+  useEffect(() => {
+    let active = true;
+    fetch('/api/auth/status', { credentials: 'same-origin' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { accountCount?: number; authenticated?: boolean; user?: AuthUserProfile | null } | null) => {
+        if (!active) return;
+        if (data) {
+          setAccountCount(typeof data.accountCount === 'number' ? data.accountCount : 0);
+          if (data.authenticated && data.user) {
+            setAuthUser(data.user);
+            engine.setDisplayName(data.user.displayName);
+          }
+        }
+        setAuthLoaded(true);
+      })
+      .catch(() => {
+        if (!active) return;
+        setAuthLoaded(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Initial load of open blocker count for sidebar indicator
   useEffect(() => {
@@ -183,6 +228,47 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [engine.undo, engine.redo]);
 
+  const handleLogout = async () => {
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+      });
+    } catch {
+      // Clear local session state regardless of network failure
+    }
+    setAuthUser(null);
+    setAuthToken(null);
+    setOfflineBypass(false);
+    setShowAuthScreen(true);
+  };
+
+  const handleChangePassword = async (
+    currentPassword: string,
+    newPassword: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const resp = await fetch('/api/auth/change-password', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+        body: JSON.stringify({ currentPassword, newPassword }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!resp.ok) {
+        return { ok: false, error: data.error || 'Could not update password.' };
+      }
+      showCommandToast('Account password updated');
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error updating password.' };
+    }
+  };
+
   if (publicSnapshotParams) {
     return (
       <PublicSnapshotViewer
@@ -191,6 +277,29 @@ export default function App() {
         onExitToWorkspace={() => {
           window.history.replaceState(null, '', window.location.pathname + window.location.search);
           setPublicSnapshotParams(null);
+        }}
+      />
+    );
+  }
+
+  if (authLoaded && (showAuthScreen || (!authUser && !offlineBypass))) {
+    return (
+      <AuthScreen
+        initialMode={accountCount === 0 ? 'register' : 'login'}
+        accountCount={accountCount}
+        darkMode={darkMode}
+        onAuthenticated={(user, token) => {
+          setAuthUser(user);
+          setAuthToken(token);
+          setAccountCount((c) => Math.max(c, 1));
+          setShowAuthScreen(false);
+          setOfflineBypass(false);
+          engine.setDisplayName(user.displayName);
+          showCommandToast(`Signed in as ${user.displayName}`);
+        }}
+        onContinueOffline={() => {
+          setOfflineBypass(true);
+          setShowAuthScreen(false);
         }}
       />
     );
@@ -505,6 +614,7 @@ export default function App() {
         }}
         onSelectKnowledgeGraph={() => setActiveView('knowledge-graph')}
         onSelectLlmWiki={() => setActiveView('llm-wiki')}
+        onSelectNotebookLm={() => setActiveView('notebooklm')}
         onSelectAgentBoard={() => setActiveView('agent-board')}
         onSelectGitHubHub={() => setActiveView('github-hub')}
         onSelectEnterpriseHub={() => setActiveView('enterprise-hub')}
@@ -535,6 +645,9 @@ export default function App() {
         onOpenTemplates={() => setTemplatesOpen(true)}
         onOpenOnboarding={() => setOnboardingOpen(true)}
         onOpenSettings={(tab = 'mcp') => setSettingsModal({ open: true, tab })}
+        authUser={authUser}
+        onOpenAuth={() => setShowAuthScreen(true)}
+        onLogout={handleLogout}
       />
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -552,6 +665,8 @@ export default function App() {
           canUndo={engine.canUndo}
           canRedo={engine.canRedo}
           splitActive={Boolean(splitPage)}
+          isCanvasMode={activePage?.canvasMode === 'canvas'}
+          authUser={authUser}
           onUndo={() => {
             if (engine.undo()) showCommandToast('Undid last workspace edit');
           }}
@@ -559,7 +674,22 @@ export default function App() {
             if (engine.redo()) showCommandToast('Redid workspace edit');
           }}
           onToggleSplit={handleToggleSplitPane}
+          onToggleCanvasMode={() => {
+            if (!activePage) return;
+            const nextMode = activePage.canvasMode === 'canvas' ? 'document' : 'canvas';
+            engine.setPageCanvasMode(activePage.id, nextMode);
+            showCommandToast(
+              nextMode === 'canvas' ? 'Switched to Spatial Canvas view' : 'Switched to Standard view'
+            );
+          }}
+          onSetCanvasMode={(mode) => {
+            if (!activePage) return;
+            engine.setPageCanvasMode(activePage.id, mode);
+          }}
           onOpenPublish={() => setPublishOpen(true)}
+          onOpenAuth={() => setShowAuthScreen(true)}
+          onLogout={handleLogout}
+          onChangePassword={handleChangePassword}
           onChangeDisplayName={engine.setDisplayName}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
           onSelectPage={(id) => {
@@ -699,6 +829,26 @@ export default function App() {
               }}
               onOpenApiRegistry={() => setActiveView('api-registry')}
             />
+          ) : activeView === 'notebooklm' ? (
+            <NotebookLmView
+              pages={engine.workspace.pages}
+              displayName={engine.displayName}
+              onImportToFolioPage={(payload) => {
+                const blocks = markdownToBlocks(payload.markdown, () => `${Date.now()}-0-nlm`).map(
+                  ({ id: _id, order: _order, hlc: _hlc, ...rest }) => rest
+                );
+                engine.createPage({
+                  title: payload.title,
+                  icon: '📓',
+                  pageType: 'page',
+                  blocks: blocks.length > 0 ? blocks : [{ type: 'paragraph', content: payload.markdown }],
+                });
+                setActiveView('page');
+                showCommandToast(`Imported "${payload.title}" into Folio Pages`);
+              }}
+              onOpenAgentBoard={() => setActiveView('agent-board')}
+              onOpenApiRegistry={() => setActiveView('api-registry')}
+            />
           ) : activeView === 'api-registry' ? (
             <ApiRegistryView
               onOpenOAuthSettings={() => setSettingsModal({ open: true, tab: 'mcp' })}
@@ -716,60 +866,109 @@ export default function App() {
               }
             >
               <div className={splitPage ? 'h-full overflow-y-auto' : 'h-full'}>
-                <BlockEditor
-                  page={activePage}
-                  allPages={engine.workspace.pages}
-                  editorMode={editorMode}
-                  collaborators={engine.collaborators}
-                  selfClientId={engine.selfClientId}
-                  onFocusBlockChange={engine.setFocusedBlockId}
-                  onAttachInlineDatabase={() =>
-                    engine.attachInlineDatabase(activePage.id, `${activePage.title} · Database`)
-                  }
-                  onOpenAiForBlock={(blockId, text) =>
-                    setAiPanel({
-                      open: true,
-                      task: text.trim() ? 'rephrase' : 'generate',
-                      targetBlockId: blockId,
-                      sourceText: text,
-                    })
-                  }
-                  onUpdatePageMeta={(patch) => engine.updatePageMeta(activePage.id, patch)}
-                  onAddBlock={(afterId, initial) => engine.addBlock(activePage.id, afterId, initial)}
-                  onUpdateBlock={(blockId, patch) => engine.updateBlock(activePage.id, blockId, patch)}
-                  onDeleteBlock={(blockId) => engine.deleteBlock(activePage.id, blockId)}
-                  onMoveBlock={(blockId, targetIdx) => engine.moveBlock(activePage.id, blockId, targetIdx)}
-                  onBatchDeleteBlocks={(blockIds) => engine.batchDeleteBlocks(activePage.id, blockIds)}
-                  onBatchApplyStyle={(blockIds, action) =>
-                    engine.batchApplyBlockStyle(activePage.id, blockIds, action)
-                  }
-                  onBatchMoveBlocks={(blockIds, target) =>
-                    engine.batchMoveBlocks(activePage.id, blockIds, target)
-                  }
-                  onBatchMoveBlocksToPage={(targetPageId, blockIds) =>
-                    engine.batchMoveBlocksToPage(activePage.id, targetPageId, blockIds)
-                  }
-                  onReplaceBlocksFromMarkdown={(md) =>
-                    engine.replacePageBlocksFromMarkdown(activePage.id, md)
-                  }
-                  onNavigatePage={(pageId) => {
-                    engine.setActivePageId(pageId);
-                    setActiveView('page');
-                  }}
-                  onOpenInSplit={(pageId) => setSplitPageId(pageId)}
-                >
-                  {activePage.database && (
-                    <DatabaseView
-                      database={activePage.database}
-                      onAddRow={(initialProps) => engine.addDatabaseRow(activePage.id, initialProps)}
-                      onUpdateRow={(rowId, propId, value) =>
-                        engine.updateDatabaseRow(activePage.id, rowId, propId, value)
-                      }
-                      onDeleteRow={(rowId) => engine.deleteDatabaseRow(activePage.id, rowId)}
-                      onAddProperty={(prop) => engine.addDatabaseProperty(activePage.id, prop)}
-                    />
-                  )}
-                </BlockEditor>
+                {activePage.canvasMode === 'canvas' ? (
+                  <CanvasView
+                    page={activePage}
+                    onExitCanvas={() => engine.setPageCanvasMode(activePage.id, 'document')}
+                    onAddBlock={(afterId, initial) => engine.addBlock(activePage.id, afterId, initial)}
+                    onUpdateBlock={(blockId, patch) => engine.updateBlock(activePage.id, blockId, patch)}
+                    onDeleteBlock={(blockId) => engine.deleteBlock(activePage.id, blockId)}
+                    onUpdateBlockSpatial={(blockId, box) =>
+                      engine.updateBlockSpatial(activePage.id, blockId, box)
+                    }
+                    onBatchUpdateBlocksSpatial={(updates) =>
+                      engine.batchUpdateBlocksSpatial(activePage.id, updates)
+                    }
+                    onAddDatabaseRow={
+                      activePage.database
+                        ? (initialProps) => engine.addDatabaseRow(activePage.id, initialProps)
+                        : undefined
+                    }
+                    onUpdateDatabaseRow={
+                      activePage.database
+                        ? (rowId, propId, value) =>
+                            engine.updateDatabaseRow(activePage.id, rowId, propId, value)
+                        : undefined
+                    }
+                    onDeleteDatabaseRow={
+                      activePage.database
+                        ? (rowId) => engine.deleteDatabaseRow(activePage.id, rowId)
+                        : undefined
+                    }
+                    onUpdateDatabaseRowSpatial={
+                      activePage.database
+                        ? (rowId, box) => engine.updateDatabaseRowSpatial(activePage.id, rowId, box)
+                        : undefined
+                    }
+                    onBatchUpdateRowsSpatial={
+                      activePage.database
+                        ? (updates) => engine.batchUpdateRowsSpatial(activePage.id, updates)
+                        : undefined
+                    }
+                    onUpdateViewport={(vp) => engine.updatePageCanvasViewport(activePage.id, vp)}
+                    onAddEdge={(fromId, toId, label) =>
+                      engine.addCanvasEdge(activePage.id, fromId, toId, label)
+                    }
+                    onRemoveEdge={(edgeId) => engine.removeCanvasEdge(activePage.id, edgeId)}
+                  />
+                ) : (
+                  <BlockEditor
+                    page={activePage}
+                    allPages={engine.workspace.pages}
+                    editorMode={editorMode}
+                    collaborators={engine.collaborators}
+                    selfClientId={engine.selfClientId}
+                    onFocusBlockChange={engine.setFocusedBlockId}
+                    onAttachInlineDatabase={() =>
+                      engine.attachInlineDatabase(activePage.id, `${activePage.title} · Database`)
+                    }
+                    onOpenAiForBlock={(blockId, text) =>
+                      setAiPanel({
+                        open: true,
+                        task: text.trim() ? 'rephrase' : 'generate',
+                        targetBlockId: blockId,
+                        sourceText: text,
+                      })
+                    }
+                    onUpdatePageMeta={(patch) => engine.updatePageMeta(activePage.id, patch)}
+                    onAddBlock={(afterId, initial) => engine.addBlock(activePage.id, afterId, initial)}
+                    onUpdateBlock={(blockId, patch) => engine.updateBlock(activePage.id, blockId, patch)}
+                    onDeleteBlock={(blockId) => engine.deleteBlock(activePage.id, blockId)}
+                    onMoveBlock={(blockId, targetIdx) => engine.moveBlock(activePage.id, blockId, targetIdx)}
+                    onBatchDeleteBlocks={(blockIds) => engine.batchDeleteBlocks(activePage.id, blockIds)}
+                    onBatchApplyStyle={(blockIds, action) =>
+                      engine.batchApplyBlockStyle(activePage.id, blockIds, action)
+                    }
+                    onBatchMoveBlocks={(blockIds, target) =>
+                      engine.batchMoveBlocks(activePage.id, blockIds, target)
+                    }
+                    onBatchMoveBlocksToPage={(targetPageId, blockIds) =>
+                      engine.batchMoveBlocksToPage(activePage.id, targetPageId, blockIds)
+                    }
+                    onReplaceBlocksFromMarkdown={(md) =>
+                      engine.replacePageBlocksFromMarkdown(activePage.id, md)
+                    }
+                    onNavigatePage={(pageId) => {
+                      engine.setActivePageId(pageId);
+                      setActiveView('page');
+                    }}
+                    onOpenInSplit={(pageId) => setSplitPageId(pageId)}
+                  >
+                    {activePage.database && (
+                      <DatabaseView
+                        database={activePage.database}
+                        onAddRow={(initialProps) => engine.addDatabaseRow(activePage.id, initialProps)}
+                        onUpdateRow={(rowId, propId, value) =>
+                          engine.updateDatabaseRow(activePage.id, rowId, propId, value)
+                        }
+                        onDeleteRow={(rowId) => engine.deleteDatabaseRow(activePage.id, rowId)}
+                        onAddProperty={(prop) => engine.addDatabaseProperty(activePage.id, prop)}
+                        onUpdateDatabaseMeta={(patch) => engine.updateDatabaseMeta(activePage.id, patch)}
+                        onImportCsv={(csvText) => engine.importCsvIntoDatabase(activePage.id, csvText)}
+                      />
+                    )}
+                  </BlockEditor>
+                )}
               </div>
 
               {splitPage && (
@@ -849,6 +1048,8 @@ export default function App() {
                           }
                           onDeleteRow={(rowId) => engine.deleteDatabaseRow(splitPage.id, rowId)}
                           onAddProperty={(prop) => engine.addDatabaseProperty(splitPage.id, prop)}
+                          onUpdateDatabaseMeta={(patch) => engine.updateDatabaseMeta(splitPage.id, patch)}
+                          onImportCsv={(csvText) => engine.importCsvIntoDatabase(splitPage.id, csvText)}
                         />
                       )}
                     </BlockEditor>

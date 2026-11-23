@@ -59,6 +59,20 @@ import {
   suggestHandoffTags,
 } from './src/lib/agentAutoTag';
 import {
+  addNotebookLmSource,
+  createNotebookLmNotebook,
+  deleteNotebookLmNotebook,
+  deleteNotebookLmSource,
+  generateNotebookLmArtifact,
+  getNotebookLmEnterpriseConfig,
+  getNotebookLmNotebookDetail,
+  importNotebookToAgentBoard,
+  listNotebookLmNotebooks,
+  queryNotebookLmNotebook,
+  syncNotebookLmEnterprise,
+  updateNotebookLmEnterpriseConfig,
+} from './src/server/notebookLmService';
+import {
   classifyStorageItems,
   computeStorageSummary,
   DEFAULT_LARGE_FILE_THRESHOLD_BYTES,
@@ -159,6 +173,17 @@ import {
   resetWorkspaceSandbox,
   runWorkspaceSandboxRequest,
 } from './src/server/sandboxService';
+import {
+  authenticateUserRequest,
+  changeUserPassword,
+  clearSessionCookie,
+  getAuthBootstrapStatus,
+  loginUserAccount,
+  logoutUserSession,
+  registerUserAccount,
+  setSessionCookie,
+  updateUserProfile,
+} from './src/server/userAuthService';
 import type {
   AgentMetricsWindow,
   AiProviderId,
@@ -547,6 +572,9 @@ async function bootstrapServer() {
   app.use('/api/oauth/token', authRateLimiter);
   app.use('/api/security/unlock', authRateLimiter);
   app.use('/api/security/claim-admin', authRateLimiter);
+  app.use('/api/auth/login', authRateLimiter);
+  app.use('/api/auth/register', authRateLimiter);
+  app.use('/api/auth/change-password', authRateLimiter);
   app.use('/api/github/webhook', authRateLimiter);
   app.use('/api', apiRateLimiter);
 
@@ -3266,6 +3294,80 @@ async function bootstrapServer() {
       description: 'Read the append-only chronological Karpathy LLM Wiki log.md.',
       inputSchema: { type: 'object', properties: {} },
     },
+    {
+      name: 'notebooklm_list_notebooks',
+      description: 'List all notebooks in the Folio NotebookLM Library (Local Grounded Studio & Enterprise synced) with source, artifact, and query counts.',
+      inputSchema: { type: 'object', properties: {} },
+    },
+    {
+      name: 'notebooklm_create_notebook',
+      description: 'Create a new NotebookLM notebook environment inside Folio for grounded source research and multimedia artifact production.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          title: { type: 'string' },
+          description: { type: 'string' },
+          icon: { type: 'string' },
+        },
+        required: ['title'],
+      },
+    },
+    {
+      name: 'notebooklm_add_source',
+      description: 'Ingest a text note, Markdown document, URL excerpt, file, or Folio page into a NotebookLM notebook filesystem.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          notebookId: { type: 'string', description: 'Notebook ID or slug' },
+          title: { type: 'string' },
+          sourceType: { type: 'string', enum: ['text', 'markdown', 'url', 'file', 'folio_page', 'agent_thread'] },
+          originUrl: { type: 'string' },
+          contentText: { type: 'string' },
+        },
+        required: ['notebookId', 'title', 'contentText'],
+      },
+    },
+    {
+      name: 'notebooklm_query',
+      description: 'Ask a source-grounded question against a NotebookLM notebook and receive an inline-cited answer ([Source N]) with source excerpts.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          notebookId: { type: 'string', description: 'Notebook ID or slug' },
+          question: { type: 'string' },
+        },
+        required: ['notebookId', 'question'],
+      },
+    },
+    {
+      name: 'notebooklm_generate_artifact',
+      description: 'Produce a NotebookLM Studio deliverable from a notebook: Video Overview (narrated visual slide deck), Audio Overview (dual-host podcast), Briefing Doc, Study Guide, FAQ, Timeline, or Mind Map.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          notebookId: { type: 'string', description: 'Notebook ID or slug' },
+          artifactType: {
+            type: 'string',
+            enum: ['video_overview', 'audio_overview', 'study_guide', 'briefing_doc', 'faq', 'timeline', 'mind_map'],
+          },
+          focusPrompt: { type: 'string' },
+        },
+        required: ['notebookId', 'artifactType'],
+      },
+    },
+    {
+      name: 'notebooklm_import_to_board',
+      description: 'Import a NotebookLM notebook or generated Studio artifact (Video Overview, Audio Overview, Briefing, etc.) directly into a Folio Agent Handoff Board thread with attached Markdown artifact.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          notebookId: { type: 'string', description: 'Notebook ID or slug' },
+          artifactId: { type: 'string' },
+          channelSlug: { type: 'string' },
+        },
+        required: ['notebookId'],
+      },
+    },
   ];
 
   app.get('/api/mcp/manifest', (_req, res) => {
@@ -3404,6 +3506,10 @@ async function bootstrapServer() {
           'attach_file',
           'wiki_ingest_source',
           'wiki_upsert_article',
+          'notebooklm_create_notebook',
+          'notebooklm_add_source',
+          'notebooklm_generate_artifact',
+          'notebooklm_import_to_board',
         ]);
         const isWikiCompoundWrite = toolName === 'wiki_query' && Boolean(args.saveToWiki);
         if (writeTools.has(toolName) || isWikiCompoundWrite) {
@@ -4324,6 +4430,150 @@ async function bootstrapServer() {
             jsonrpc: '2.0',
             id: rpcId,
             result: { content: [{ type: 'text', text: overview.logMarkdown }] },
+          });
+          return;
+        }
+
+        if (toolName === 'notebooklm_list_notebooks') {
+          const notebooks = await listNotebookLmNotebooks(prisma);
+          await recordAudit(
+            auth.providerType,
+            'POST',
+            '/api/mcp',
+            200,
+            startMs,
+            `MCP notebooklm_list_notebooks (${notebooks.length})`
+          );
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(notebooks, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'notebooklm_create_notebook') {
+          const title = String(args.title || '').trim();
+          if (!title) {
+            res.json({ jsonrpc: '2.0', id: rpcId, error: { code: -32602, message: 'title is required' } });
+            return;
+          }
+          const created = await createNotebookLmNotebook(prisma, {
+            title,
+            description: typeof args.description === 'string' ? args.description : '',
+            icon: typeof args.icon === 'string' ? args.icon : '📓',
+          });
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP notebooklm_create_notebook (${created.slug})`);
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(created, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'notebooklm_add_source') {
+          const notebookId = String(args.notebookId || '').trim();
+          const title = String(args.title || '').trim();
+          const contentText = String(args.contentText || '').trim();
+          if (!notebookId || !title || !contentText) {
+            res.json({ jsonrpc: '2.0', id: rpcId, error: { code: -32602, message: 'notebookId, title, and contentText are required' } });
+            return;
+          }
+          const added = await addNotebookLmSource(prisma, notebookId, {
+            title,
+            sourceType: (typeof args.sourceType === 'string' ? args.sourceType : 'markdown') as 'text' | 'markdown' | 'url' | 'file' | 'folio_page' | 'agent_thread',
+            originUrl: typeof args.originUrl === 'string' ? args.originUrl : null,
+            contentText,
+          });
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP notebooklm_add_source (${added.title})`);
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(added, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'notebooklm_query') {
+          const notebookId = String(args.notebookId || '').trim();
+          const question = String(args.question || '').trim();
+          if (!notebookId || !question) {
+            res.json({ jsonrpc: '2.0', id: rpcId, error: { code: -32602, message: 'notebookId and question are required' } });
+            return;
+          }
+          const result = await queryNotebookLmNotebook(prisma, notebookId, question, `mcp:${auth.providerType}`);
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP notebooklm_query (${notebookId})`);
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'notebooklm_generate_artifact') {
+          const notebookId = String(args.notebookId || '').trim();
+          const artifactType = String(args.artifactType || 'video_overview') as
+            | 'video_overview'
+            | 'audio_overview'
+            | 'study_guide'
+            | 'briefing_doc'
+            | 'faq'
+            | 'timeline'
+            | 'mind_map';
+          if (!notebookId) {
+            res.json({ jsonrpc: '2.0', id: rpcId, error: { code: -32602, message: 'notebookId is required' } });
+            return;
+          }
+          const artifact = await generateNotebookLmArtifact(
+            prisma,
+            notebookId,
+            artifactType,
+            typeof args.focusPrompt === 'string' ? args.focusPrompt : undefined,
+            `mcp:${auth.providerType}`
+          );
+          await recordAudit(
+            auth.providerType,
+            'POST',
+            '/api/mcp',
+            200,
+            startMs,
+            `MCP notebooklm_generate_artifact (${artifactType})`
+          );
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(artifact, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'notebooklm_import_to_board') {
+          const notebookId = String(args.notebookId || '').trim();
+          if (!notebookId) {
+            res.json({ jsonrpc: '2.0', id: rpcId, error: { code: -32602, message: 'notebookId is required' } });
+            return;
+          }
+          const imported = await importNotebookToAgentBoard(prisma, {
+            notebookIdOrSlug: notebookId,
+            artifactId: typeof args.artifactId === 'string' ? args.artifactId : undefined,
+            channelSlug: typeof args.channelSlug === 'string' ? args.channelSlug : undefined,
+            actor: `mcp:${auth.providerType}`,
+          });
+          broadcastAgentBoardEvent({ type: 'thread:created', threadId: imported.threadId });
+          await recordAudit(
+            auth.providerType,
+            'POST',
+            '/api/mcp',
+            200,
+            startMs,
+            `MCP notebooklm_import_to_board (${imported.threadId})`
+          );
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(imported, null, 2) }] },
           });
           return;
         }
@@ -6864,6 +7114,383 @@ async function bootstrapServer() {
   setInterval(() => {
     processDueScheduledJobs(prisma, (evt) => broadcastAgentBoardEvent(evt)).catch(() => null);
   }, 30_000).unref();
+
+  // ---------------------------------------------------------------------------
+  // 17A. NOTEBOOKLM LIBRARY, STUDIO & GOOGLE ENTERPRISE CONNECTOR ROUTES
+  // ---------------------------------------------------------------------------
+  const NotebookCreateSchema = z.object({
+    title: z.string().min(1).max(160),
+    description: z.string().max(1000).optional(),
+    icon: z.string().max(8).optional(),
+  });
+
+  const NotebookSourceCreateSchema = z.object({
+    title: z.string().min(1).max(200),
+    sourceType: z.enum(['text', 'markdown', 'url', 'file', 'folio_page', 'agent_thread']).optional(),
+    originUrl: z.string().url().max(600).optional().nullable(),
+    linkedPageId: z.string().max(120).optional().nullable(),
+    mimeType: z.string().max(100).optional(),
+    contentText: z.string().min(1).max(200_000),
+  });
+
+  const NotebookQuerySchema = z.object({
+    question: z.string().min(2).max(2000),
+    askedBy: z.string().max(80).optional(),
+  });
+
+  const NotebookArtifactCreateSchema = z.object({
+    artifactType: z.enum([
+      'video_overview',
+      'audio_overview',
+      'study_guide',
+      'briefing_doc',
+      'faq',
+      'timeline',
+      'mind_map',
+    ]),
+    focusPrompt: z.string().max(600).optional(),
+    generatedBy: z.string().max(80).optional(),
+  });
+
+  const NotebookImportBoardSchema = z.object({
+    artifactId: z.string().max(120).optional(),
+    channelSlug: z.string().max(80).optional(),
+    actor: z.string().max(80).optional(),
+  });
+
+  const NotebookEnterpriseConfigSchema = z.object({
+    enabled: z.boolean().optional(),
+    projectId: z.string().max(120).optional(),
+    location: z.string().max(40).optional(),
+    endpointHost: z.string().max(200).optional(),
+    accessToken: z.string().max(4096).optional(),
+    clearToken: z.boolean().optional(),
+  });
+
+  app.get('/api/notebooklm/notebooks', async (_req, res) => {
+    try {
+      const notebooks = await listNotebookLmNotebooks(prisma);
+      res.json({ notebooks });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to list notebooks' });
+    }
+  });
+
+  app.post('/api/notebooklm/notebooks', async (req, res) => {
+    const parsed = NotebookCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid notebook payload', details: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const notebook = await createNotebookLmNotebook(prisma, parsed.data);
+      res.status(201).json({ notebook });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create notebook' });
+    }
+  });
+
+  app.get('/api/notebooklm/notebooks/:id', async (req, res) => {
+    try {
+      const notebook = await getNotebookLmNotebookDetail(prisma, req.params.id);
+      if (!notebook) {
+        res.status(404).json({ error: 'Notebook not found' });
+        return;
+      }
+      res.json({ notebook });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load notebook' });
+    }
+  });
+
+  app.delete('/api/notebooklm/notebooks/:id', async (req, res) => {
+    try {
+      const ok = await deleteNotebookLmNotebook(prisma, req.params.id);
+      if (!ok) {
+        res.status(404).json({ error: 'Notebook not found' });
+        return;
+      }
+      res.json({ deleted: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete notebook' });
+    }
+  });
+
+  app.post('/api/notebooklm/notebooks/:id/sources', async (req, res) => {
+    const parsed = NotebookSourceCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid source payload', details: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const source = await addNotebookLmSource(prisma, req.params.id, parsed.data);
+      res.status(201).json({ source });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Failed to add source' });
+    }
+  });
+
+  app.delete('/api/notebooklm/sources/:sourceId', async (req, res) => {
+    try {
+      const ok = await deleteNotebookLmSource(prisma, req.params.sourceId);
+      if (!ok) {
+        res.status(404).json({ error: 'Source not found' });
+        return;
+      }
+      res.json({ deleted: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete source' });
+    }
+  });
+
+  app.post('/api/notebooklm/notebooks/:id/query', async (req, res) => {
+    const parsed = NotebookQuerySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid query payload', details: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const result = await queryNotebookLmNotebook(
+        prisma,
+        req.params.id,
+        parsed.data.question,
+        parsed.data.askedBy || 'workspace-user'
+      );
+      res.status(201).json({ query: result });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Failed to query notebook' });
+    }
+  });
+
+  app.post('/api/notebooklm/notebooks/:id/artifacts', async (req, res) => {
+    const parsed = NotebookArtifactCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid artifact payload', details: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const artifact = await generateNotebookLmArtifact(
+        prisma,
+        req.params.id,
+        parsed.data.artifactType,
+        parsed.data.focusPrompt,
+        parsed.data.generatedBy || 'folio-studio'
+      );
+      res.status(201).json({ artifact });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Failed to generate artifact' });
+    }
+  });
+
+  app.post('/api/notebooklm/notebooks/:id/import-to-board', async (req, res) => {
+    const parsed = NotebookImportBoardSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid board import payload', details: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const result = await importNotebookToAgentBoard(prisma, {
+        notebookIdOrSlug: req.params.id,
+        artifactId: parsed.data.artifactId,
+        channelSlug: parsed.data.channelSlug,
+        actor: parsed.data.actor || 'workspace-user',
+      });
+      broadcastAgentBoardEvent({ type: 'thread:created', threadId: result.threadId });
+      res.status(201).json(result);
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Failed to import to Agent Board' });
+    }
+  });
+
+  app.get('/api/notebooklm/enterprise-config', async (_req, res) => {
+    try {
+      const config = await getNotebookLmEnterpriseConfig(prisma);
+      res.json({ config });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to read enterprise config' });
+    }
+  });
+
+  app.put('/api/notebooklm/enterprise-config', async (req, res) => {
+    const parsed = NotebookEnterpriseConfigSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid enterprise config payload', details: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const config = await updateNotebookLmEnterpriseConfig(prisma, parsed.data);
+      res.json({ config });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid enterprise endpoint configuration' });
+    }
+  });
+
+  app.post('/api/notebooklm/enterprise-sync', async (_req, res) => {
+    try {
+      const result = await syncNotebookLmEnterprise(prisma);
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Enterprise sync failed' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 17B. SELF-HOSTED USER ACCOUNTS & PASSWORD AUTHENTICATION (/api/auth/*)
+  // ---------------------------------------------------------------------------
+  const AuthRegisterSchema = z.object({
+    email: z.string().trim().email().max(160),
+    displayName: z.string().trim().min(2).max(64),
+    password: z.string().min(8).max(128),
+  });
+
+  const AuthLoginSchema = z.object({
+    email: z.string().trim().email().max(160),
+    password: z.string().min(1).max(128),
+  });
+
+  const AuthProfileSchema = z.object({
+    displayName: z.string().trim().min(2).max(64),
+  });
+
+  const AuthChangePasswordSchema = z.object({
+    currentPassword: z.string().min(1).max(128),
+    newPassword: z.string().min(8).max(128),
+  });
+
+  app.get('/api/auth/status', async (req, res) => {
+    try {
+      const [bootstrap, session] = await Promise.all([
+        getAuthBootstrapStatus(prisma),
+        authenticateUserRequest(prisma, req),
+      ]);
+      res.json({
+        ...bootstrap,
+        authenticated: Boolean(session),
+        user: session?.user ?? null,
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to inspect auth status' });
+    }
+  });
+
+  app.get('/api/auth/me', async (req, res) => {
+    try {
+      const session = await authenticateUserRequest(prisma, req);
+      if (!session) {
+        res.status(401).json({ error: 'Not signed in.' });
+        return;
+      }
+      res.json({ user: session.user });
+    } catch {
+      res.status(500).json({ error: 'Failed to verify session' });
+    }
+  });
+
+  app.post('/api/auth/register', async (req, res) => {
+    const parsed = AuthRegisterSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please provide a valid name, email, and password (8+ chars with letters and numbers).' });
+      return;
+    }
+    try {
+      const result = await registerUserAccount(prisma, {
+        ...parsed.data,
+        userAgent: String(req.headers['user-agent'] || ''),
+      });
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      setSessionCookie(res, result.sessionToken);
+      res.status(201).json({
+        user: result.user,
+        sessionToken: result.sessionToken,
+        expiresAt: result.expiresAt,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Account registration failed' });
+    }
+  });
+
+  app.post('/api/auth/login', async (req, res) => {
+    const parsed = AuthLoginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please enter a valid email and password.' });
+      return;
+    }
+    try {
+      const result = await loginUserAccount(prisma, {
+        ...parsed.data,
+        userAgent: String(req.headers['user-agent'] || ''),
+      });
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      setSessionCookie(res, result.sessionToken);
+      res.json({
+        user: result.user,
+        sessionToken: result.sessionToken,
+        expiresAt: result.expiresAt,
+      });
+    } catch {
+      res.status(500).json({ error: 'Sign in failed' });
+    }
+  });
+
+  app.post('/api/auth/logout', async (req, res) => {
+    try {
+      await logoutUserSession(prisma, req);
+      clearSessionCookie(res);
+      res.json({ ok: true });
+    } catch {
+      clearSessionCookie(res);
+      res.json({ ok: true });
+    }
+  });
+
+  app.patch('/api/auth/profile', async (req, res) => {
+    const session = await authenticateUserRequest(prisma, req);
+    if (!session) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const parsed = AuthProfileSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Display name must be between 2 and 64 characters.' });
+      return;
+    }
+    const result = await updateUserProfile(prisma, session.user.id, parsed.data.displayName);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json({ user: result.user });
+  });
+
+  app.post('/api/auth/change-password', async (req, res) => {
+    const session = await authenticateUserRequest(prisma, req);
+    if (!session) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const parsed = AuthChangePasswordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Current password and new password (8+ chars) are required.' });
+      return;
+    }
+    const result = await changeUserPassword(
+      prisma,
+      session.user.id,
+      parsed.data.currentPassword,
+      parsed.data.newPassword
+    );
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true });
+  });
 
   // ---------------------------------------------------------------------------
   // 17. VITE MIDDLEWARE (DEV) OR STATIC BUNDLE (PROD)

@@ -16,6 +16,38 @@ export type BlockType =
 
 export type BlockColor = 'default' | 'gray' | 'amber' | 'blue' | 'green' | 'rose';
 
+export interface SpatialBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  zIndex?: number;
+  color?: BlockColor;
+}
+
+export interface CanvasEdge {
+  id: string;
+  fromId: string;
+  toId: string;
+  label?: string;
+}
+
+export interface CanvasViewport {
+  panX: number;
+  panY: number;
+  zoom: number;
+}
+
+export interface AuthUserProfile {
+  id: string;
+  email: string;
+  displayName: string;
+  role: 'owner' | 'member';
+  avatarColor: string;
+  createdAt: string;
+  lastLoginAt: string | null;
+}
+
 export interface NotionBlock {
   id: string;
   type: BlockType;
@@ -29,6 +61,7 @@ export interface NotionBlock {
   indent?: number;
   bgColor?: BlockColor;
   databaseId?: string;
+  canvas?: SpatialBox;
   order: string;
   hlc: string;
   deleted?: boolean;
@@ -52,10 +85,11 @@ export interface DatabaseProperty {
   type: DatabasePropertyType;
   options?: string[];
   formula?: string;
+  format?: 'number' | 'currency' | 'percent';
   width?: number;
 }
 
-export type DatabaseViewType = 'table' | 'board' | 'list' | 'gallery' | 'timeline';
+export type DatabaseViewType = 'table' | 'split' | 'canvas' | 'board' | 'list' | 'gallery' | 'timeline';
 
 export type PropertyValue = string | number | boolean | string[];
 
@@ -64,9 +98,53 @@ export interface DatabaseRow {
   pageId?: string;
   properties: Record<string, PropertyValue>;
   cover?: string;
+  canvas?: SpatialBox;
   order: string;
   hlc: string;
   deleted?: boolean;
+}
+
+export type CanvasWidgetKind =
+  | 'kpi'
+  | 'allocation_donut'
+  | 'comparison_bar'
+  | 'rebalance_bar'
+  | 'trend_line';
+
+export type CanvasKpiAggregation = 'sum' | 'avg' | 'min' | 'max' | 'count' | 'delta';
+
+export interface DatabaseCanvasWidget {
+  id: string;
+  kind: CanvasWidgetKind;
+  title: string;
+  subtitle?: string;
+  span?: 1 | 2;
+  format?: 'number' | 'currency' | 'percent';
+  aggregation?: CanvasKpiAggregation;
+  valuePropId?: string;
+  secondaryPropId?: string;
+  groupPropId?: string;
+  labelPropId?: string;
+  targetPctPropId?: string;
+  datePropId?: string;
+}
+
+export interface DatabaseCanvasConfig {
+  title?: string;
+  subtitle?: string;
+  stealthMode?: boolean;
+  widgets: DatabaseCanvasWidget[];
+  updatedAt: number;
+}
+
+export interface DatabaseSnapshotRecord {
+  id: string;
+  date: string;
+  label: string;
+  primaryTotal: number;
+  secondaryTotal?: number;
+  deltaTotal?: number;
+  rowCount: number;
 }
 
 export interface NotionDatabase {
@@ -78,6 +156,8 @@ export interface NotionDatabase {
   groupByPropertyId: string;
   properties: DatabaseProperty[];
   rows: Record<string, DatabaseRow>;
+  canvasConfig?: DatabaseCanvasConfig;
+  snapshots?: DatabaseSnapshotRecord[];
   hlc: string;
 }
 
@@ -94,6 +174,9 @@ export interface NotionPage {
   cover?: string | null;
   parentId: string | null;
   pageType: 'page' | 'database';
+  canvasMode?: 'document' | 'canvas';
+  canvasViewport?: CanvasViewport;
+  canvasEdges?: CanvasEdge[];
   isFavorite: boolean;
   isTrashed: boolean;
   trashedAt?: number | null;
@@ -1250,6 +1333,116 @@ export interface PostAttachmentRecord {
   cachedOffline?: boolean;
   syncError?: string | null;
 }
+
+// ---------------------------------------------------------------------------
+// NotebookLM Library, Grounded Studio & Google Enterprise Connector
+// ---------------------------------------------------------------------------
+
+export type NotebookLmSourceType = 'text' | 'markdown' | 'url' | 'file' | 'folio_page' | 'agent_thread';
+
+export type NotebookLmArtifactType =
+  | 'video_overview'
+  | 'audio_overview'
+  | 'study_guide'
+  | 'briefing_doc'
+  | 'faq'
+  | 'timeline'
+  | 'mind_map';
+
+export interface NotebookLmSourceRecord {
+  id: string;
+  notebookId: string;
+  title: string;
+  sourceType: NotebookLmSourceType;
+  originUrl?: string | null;
+  linkedPageId?: string | null;
+  mimeType: string;
+  contentText: string;
+  wordCount: number;
+  sha256: string;
+  createdAt: string;
+}
+
+export interface VideoOverviewSlide {
+  slideNumber: number;
+  title: string;
+  bulletPoints: string[];
+  narrationScript: string;
+  visualCue: string;
+  accentColor: string;
+  durationSec: number;
+  citations: string[];
+}
+
+export interface AudioOverviewSegment {
+  speaker: 'Host A' | 'Host B';
+  text: string;
+  citations: string[];
+}
+
+export interface NotebookLmArtifactRecord {
+  id: string;
+  notebookId: string;
+  artifactType: NotebookLmArtifactType;
+  title: string;
+  status: 'ready' | 'generating' | 'error';
+  summary: string;
+  contentMarkdown: string;
+  structuredJson: Record<string, unknown>;
+  generatedBy: string;
+  createdAt: string;
+}
+
+export interface NotebookLmCitation {
+  index: number;
+  sourceId: string;
+  sourceTitle: string;
+  excerpt: string;
+}
+
+export interface NotebookLmQueryRecord {
+  id: string;
+  notebookId: string;
+  question: string;
+  answerMarkdown: string;
+  citations: NotebookLmCitation[];
+  askedBy: string;
+  createdAt: string;
+}
+
+export interface NotebookLmNotebookRecord {
+  id: string;
+  slug: string;
+  title: string;
+  description: string;
+  icon: string;
+  syncMode: 'local_studio' | 'enterprise_synced';
+  enterpriseNotebookName?: string | null;
+  lastSyncedAt?: string | null;
+  sourceCount: number;
+  artifactCount: number;
+  queryCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NotebookLmNotebookDetail extends NotebookLmNotebookRecord {
+  sources: NotebookLmSourceRecord[];
+  artifacts: NotebookLmArtifactRecord[];
+  queries: NotebookLmQueryRecord[];
+}
+
+export interface NotebookLmEnterpriseConfigRecord {
+  enabled: boolean;
+  projectId: string;
+  location: string;
+  endpointHost: string;
+  oauthScope: string;
+  hasAccessToken: boolean;
+  lastSyncStatus: string;
+  lastSyncAt: string | null;
+}
+
 
 
 

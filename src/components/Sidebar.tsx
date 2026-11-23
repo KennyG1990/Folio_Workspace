@@ -11,6 +11,8 @@ import {
   FilePlus2,
   GitBranch,
   LayoutTemplate,
+  LogIn,
+  LogOut,
   MoreHorizontal,
   Network,
   PanelLeftClose,
@@ -27,7 +29,7 @@ import {
   Upload,
   Zap,
 } from 'lucide-react';
-import type { NotionPage, SyncStatus } from '../types/notion';
+import type { AuthUserProfile, NotionPage, SyncStatus } from '../types/notion';
 import { pageToMarkdown } from '../lib/markdown';
 
 interface SidebarProps {
@@ -38,6 +40,7 @@ interface SidebarProps {
     | 'page'
     | 'knowledge-graph'
     | 'llm-wiki'
+    | 'notebooklm'
     | 'agent-board'
     | 'github-hub'
     | 'enterprise-hub'
@@ -54,6 +57,7 @@ interface SidebarProps {
   onSelectPage: (id: string) => void;
   onSelectKnowledgeGraph: () => void;
   onSelectLlmWiki: () => void;
+  onSelectNotebookLm: () => void;
   onSelectAgentBoard: () => void;
   onSelectGitHubHub: () => void;
   onSelectEnterpriseHub: () => void;
@@ -72,6 +76,9 @@ interface SidebarProps {
   onOpenTemplates: () => void;
   onOpenOnboarding: () => void;
   onOpenSettings: (tab?: 'mcp' | 'routes' | 'ai' | 'automations' | 'vault') => void;
+  authUser?: AuthUserProfile | null;
+  onOpenAuth?: () => void;
+  onLogout?: () => void;
 }
 
 export function Sidebar({
@@ -88,6 +95,7 @@ export function Sidebar({
   onSelectPage,
   onSelectKnowledgeGraph,
   onSelectLlmWiki,
+  onSelectNotebookLm,
   onSelectAgentBoard,
   onSelectGitHubHub,
   onSelectEnterpriseHub,
@@ -106,6 +114,9 @@ export function Sidebar({
   onOpenTemplates,
   onOpenOnboarding,
   onOpenSettings,
+  authUser = null,
+  onOpenAuth,
+  onLogout,
 }: SidebarProps) {
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({
     page_welcome: true,
@@ -392,6 +403,23 @@ export function Sidebar({
 
           <button
             type="button"
+            data-testid="sidebar-notebooklm-btn"
+            onClick={() => {
+              onSelectNotebookLm();
+              onCloseMobile();
+            }}
+            className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13.5px] transition-colors ${
+              activeView === 'notebooklm'
+                ? 'bg-black/[0.08] font-medium text-[#37352F] dark:bg-white/[0.1] dark:text-white'
+                : 'text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white'
+            }`}
+          >
+            <BookOpen className="h-4 w-4 text-[#2383E2]" />
+            NotebookLM Library
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
               onSelectAgentBoard();
               onCloseMobile();
@@ -661,8 +689,53 @@ export function Sidebar({
           )}
         </div>
 
-        {/* Quiet Walkthrough & Encryption Status Footer */}
+        {/* Quiet Walkthrough, Account & Encryption Status Footer */}
         <div className="space-y-0.5 border-t border-black/[0.07] p-2 dark:border-white/[0.07]">
+          {authUser ? (
+            <div className="flex items-center justify-between gap-2 rounded-md px-2 py-1.5">
+              <div className="flex min-w-0 items-center gap-2">
+                <span
+                  className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold text-white"
+                  style={{ backgroundColor: authUser.avatarColor }}
+                >
+                  {authUser.displayName.slice(0, 1).toUpperCase()}
+                </span>
+                <div className="min-w-0">
+                  <div className="truncate text-xs font-medium text-[#37352F] dark:text-[#E6E5E1]">
+                    {authUser.displayName}
+                  </div>
+                  <div className="truncate text-[10.5px] text-[#787774]">{authUser.email}</div>
+                </div>
+              </div>
+              {onLogout && (
+                <button
+                  type="button"
+                  data-testid="sidebar-signout-btn"
+                  onClick={onLogout}
+                  aria-label="Sign out"
+                  title="Sign Out"
+                  className="rounded p-1 text-[#787774] transition-colors hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          ) : (
+            onOpenAuth && (
+              <button
+                type="button"
+                data-testid="sidebar-signin-btn"
+                onClick={() => {
+                  onOpenAuth();
+                  onCloseMobile();
+                }}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-[#37352F] transition-colors hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+              >
+                <LogIn className="h-3.5 w-3.5 shrink-0 text-[#2383E2]" />
+                <span className="truncate">Sign In / Create Account</span>
+              </button>
+            )
+          )}
           <button
             type="button"
             data-testid="sidebar-onboarding-btn"

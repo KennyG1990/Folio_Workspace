@@ -845,7 +845,115 @@ model WikiLogEntry {
   @@index([createdAt])
 }
 
+// ---------------------------------------------------------------------------
+// NotebookLM Library, Grounded Studio & Google NotebookLM Enterprise Bridge
+// ---------------------------------------------------------------------------
 
+model NotebookLmNotebook {
+  id                     String               @id @default(cuid())
+  slug                   String               @unique
+  title                  String
+  description            String               @default("")
+  icon                   String               @default("📓")
+  syncMode               String               @default("local_studio") // local_studio | enterprise_synced
+  enterpriseNotebookName String?
+  lastSyncedAt           DateTime?
+  createdAt              DateTime             @default(now())
+  updatedAt              DateTime             @updatedAt
+  sources                NotebookLmSource[]
+  artifacts              NotebookLmArtifact[]
+  queries                NotebookLmQueryLog[]
+}
 
+model NotebookLmSource {
+  id           String             @id @default(cuid())
+  notebookId   String
+  notebook     NotebookLmNotebook @relation(fields: [notebookId], references: [id], onDelete: Cascade)
+  title        String
+  sourceType   String             @default("text") // text | markdown | url | file | folio_page | agent_thread
+  originUrl    String?
+  linkedPageId String?
+  mimeType     String             @default("text/markdown")
+  contentText  String
+  wordCount    Int                @default(0)
+  sha256       String
+  createdAt    DateTime           @default(now())
 
+  @@index([notebookId, createdAt])
+}
 
+model NotebookLmArtifact {
+  id              String             @id @default(cuid())
+  notebookId      String
+  notebook        NotebookLmNotebook @relation(fields: [notebookId], references: [id], onDelete: Cascade)
+  artifactType    String             // video_overview | audio_overview | study_guide | briefing_doc | faq | timeline | mind_map
+  title           String
+  status          String             @default("ready") // ready | generating | error
+  summary         String             @default("")
+  contentMarkdown String
+  structuredJson  String             @default("{}")
+  generatedBy     String             @default("folio-studio")
+  createdAt       DateTime           @default(now())
+
+  @@index([notebookId, createdAt])
+}
+
+model NotebookLmQueryLog {
+  id             String             @id @default(cuid())
+  notebookId     String
+  notebook       NotebookLmNotebook @relation(fields: [notebookId], references: [id], onDelete: Cascade)
+  question       String
+  answerMarkdown String
+  citationsJson  String             @default("[]")
+  askedBy        String             @default("workspace-user")
+  createdAt      DateTime           @default(now())
+
+  @@index([notebookId, createdAt])
+}
+
+model NotebookLmEnterpriseConfig {
+  id                 String    @id @default("default")
+  enabled            Boolean   @default(false)
+  projectId          String    @default("")
+  location           String    @default("global")
+  endpointHost       String    @default("discoveryengine.googleapis.com")
+  oauthScope         String    @default("https://www.googleapis.com/auth/notebook")
+  encryptedToken     String?
+  tokenIv            String?
+  tokenAuthTag       String?
+  lastSyncStatus     String    @default("Not connected")
+  lastSyncAt         DateTime?
+  updatedAt          DateTime  @updatedAt
+}
+
+// ---------------------------------------------------------------------------
+// User Accounts & Salted Password Sessions (Self-Hosted Auth)
+// ---------------------------------------------------------------------------
+
+model UserAccount {
+  id           String        @id @default(cuid())
+  email        String        @unique
+  displayName  String
+  passwordHash String
+  role         String        @default("member") // owner | member
+  avatarColor  String        @default("#2383E2")
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+  lastLoginAt  DateTime?
+  sessions     UserSession[]
+}
+
+model UserSession {
+  id         String      @id @default(cuid())
+  userId     String
+  user       UserAccount @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash  String      @unique
+  userAgent  String      @default("")
+  expiresAt  DateTime
+  revoked    Boolean     @default(false)
+  createdAt  DateTime    @default(now())
+  lastSeenAt DateTime    @default(now())
+
+  @@index([userId, revoked])
+  @@index([expiresAt])
+}
