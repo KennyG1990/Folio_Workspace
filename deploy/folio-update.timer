@@ -1,0 +1,11 @@
+[Unit]
+Description=Check GitHub for Folio Workspace updates
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+AccuracySec=15s
+Unit=folio-update.service
+
+[Install]
+WantedBy=timers.target
