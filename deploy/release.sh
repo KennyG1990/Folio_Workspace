@@ -26,6 +26,7 @@ previous_route="$stage/Caddyfile.previous"
 route_changed=0
 candidate_started=0
 probe=''
+builder=''
 
 exec 9>/run/lock/folio-release.lock
 flock -n 9 || exit 75
@@ -111,6 +112,7 @@ finish() {
   trap - EXIT
   if (( result == 0 )); then return; fi
   set +e
+  if [ -n "$builder" ]; then docker rm -f "$builder" >/dev/null 2>&1; fi
   if [ -n "$probe" ]; then docker rm -f "$probe" >/dev/null 2>&1; fi
   if (( route_changed )); then
     cp "$previous_route" "$route.restore"
@@ -131,16 +133,18 @@ capacity
 verify_proxy "$(cat "$app/current-release")"
 install -d -m 0700 "$app/backups"
 install -d -m 0700 -o 1000 -g 1000 "$fixture"
-cp "$(dirname "$(realpath "$0")")/Dockerfile" "$source_dir/Dockerfile"
-chown -R 1000:1000 "$source_dir"
+install -d -m 0700 -o 1000 -g 1000 "$stage/build-cache"
 
 if ! docker image inspect "$base" >/dev/null 2>&1; then docker pull "$base"; fi
-docker run --rm --memory 950m --memory-swap 1200m --cpus 0.85 --pids-limit 128 \
+# Build in one disposable layer. Mount package-manager caches outside the
+# image so the server keeps neither a duplicate build tree nor BuildKit layers.
+builder="$(docker create --memory 950m --memory-swap 1200m --cpus 0.85 --pids-limit 128 \
   --cap-drop ALL --security-opt no-new-privileges --user 1000:1000 \
-  --env HOME=/tmp --env NODE_OPTIONS=--max-old-space-size=640 \
-  --mount "type=bind,source=$source_dir,target=/app" --workdir /app "$base" sh -euc '
-    npm install --prefix /tmp/folio-build-tools --no-audit --no-fund bun@1.4.5
-    /tmp/folio-build-tools/node_modules/.bin/bun install --frozen-lockfile
+  --label "io.folio.release=$release" \
+  --mount "type=bind,source=$stage/build-cache,target=/build-cache" --workdir /app "$base" sh -euc '
+    export HOME=/build-cache NODE_OPTIONS=--max-old-space-size=640 BUN_INSTALL_CACHE_DIR=/build-cache/bun
+    npm install --prefix /build-cache/tools --no-audit --no-fund bun@1.4.5
+    /build-cache/tools/node_modules/.bin/bun install --frozen-lockfile
     npm run build
     npm run lint
     node --import tsx --test src/lib/*.test.ts
@@ -158,14 +162,17 @@ assert.deepEqual(buildAgentIndexSyncPayload(pages), [
 ]);
 JS
     test -s dist/index.html
-  '
-docker build --network none --build-arg "BASE_IMAGE=$base" --label "io.folio.release=$release" --tag "$image" "$source_dir"
-# The release image now owns the runtime files. Reclaim only transient copies
-# created in this stage before asking the shared-host guard for more capacity.
-for dir in node_modules dist; do
-  test "$(realpath -- "$source_dir/$dir")" = "$source_dir/$dir"
-  rm -rf -- "$source_dir/$dir"
-done
+  ')"
+tar --owner=1000 --group=1000 --transform='s,^source,app,' -C "$stage" -cf - source |
+  docker cp -a - "$builder:/"
+docker start -a "$builder"
+test "$(docker inspect -f '{{.State.ExitCode}}' "$builder")" = 0
+docker commit --change 'ENV NODE_ENV=production HOME=/tmp' --change 'EXPOSE 3000' \
+  --change 'CMD ["node","--import","tsx","server.ts"]' "$builder" "$image"
+docker rm "$builder" >/dev/null
+builder=''
+test "$(realpath -- "$stage/build-cache")" = "$stage/build-cache"
+rm -rf -- "$stage/build-cache"
 capacity
 
 database_backup "$app/data/folio.db" "$fixture/folio.db"
