@@ -20,9 +20,11 @@ test "$(hostname -s)" = ubuntu-4gb-nbg1-2
 [[ "$stage" == "$app"/.rollout-install.* ]]
 test "$(systemctl show -p ActiveState --value folio-update.timer)" = inactive
 test "$(systemctl show -p ActiveState --value folio-update.service)" != activating
-test ! -e "$router_dir"
+test ! -e "$app/active-backend"
 ! docker container inspect "$router" >/dev/null 2>&1
-! docker network inspect folio-backend >/dev/null 2>&1
+if docker network inspect folio-backend >/dev/null 2>&1; then
+  test "$(docker network inspect -f '{{len .Containers}}' folio-backend)" = 0
+fi
 test -f "$caddyfile" && test ! -L "$caddyfile"
 revision="$(cat "$app/current-release")"
 [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
@@ -50,7 +52,10 @@ rollback() {
       exit "$result"
     fi
   fi
-  if (( router_started )); then docker rm -f "$router" >/dev/null; fi
+  if (( router_started )); then
+    docker logs --tail 25 "$router" >&2
+    docker rm -f "$router" >/dev/null
+  fi
   for file in release.sh update.sh README.md; do
     if [ -f "$checkpoint/$file" ]; then install -m 0700 "$checkpoint/$file" "$app/bin/$file"; fi
   done
@@ -72,10 +77,12 @@ python3 "$stage/rollout.py" assets "$stage/old-bundles" "$router_dir/assets" > "
 python3 "$stage/rollout.py" render "$live" "$revision" > "$router_dir/Caddyfile"
 chmod 0644 "$router_dir/Caddyfile"
 
-docker network create --driver bridge folio-backend >/dev/null
+if ! docker network inspect folio-backend >/dev/null 2>&1; then
+  docker network create --driver bridge folio-backend >/dev/null
+fi
 router_image="$(docker inspect -f '{{.Image}}' "$shared")"
 docker run -d --name "$router" --network deckwright_default --restart unless-stopped \
-  --memory 96m --cpus 0.5 --pids-limit 100 --cap-drop ALL --security-opt no-new-privileges \
+  --memory 96m --cpus 0.5 --pids-limit 100 --cap-drop ALL --cap-add NET_BIND_SERVICE --security-opt no-new-privileges \
   --read-only --tmpfs /config --tmpfs /data --tmpfs /tmp \
   --mount "type=bind,source=$router_dir,target=/router,readonly" \
   --mount "type=bind,source=$router_dir/assets,target=/srv/folio-assets,readonly" \
