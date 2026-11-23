@@ -1,0 +1,76 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-serif: "Source Serif 4", Georgia, Cambria, serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+    --notion-bg: #ffffff;
+    --notion-sidebar: #f7f7f5;
+    --notion-hover: rgba(55, 53, 47, 0.06);
+    --notion-active: rgba(55, 53, 47, 0.08);
+    --notion-ink: #37352f;
+    --notion-muted: #787774;
+    --notion-border: rgba(55, 53, 47, 0.09);
+  }
+
+  .dark {
+    --notion-bg: #191919;
+    --notion-sidebar: #202020;
+    --notion-hover: rgba(255, 255, 255, 0.055);
+    --notion-active: rgba(255, 255, 255, 0.09);
+    --notion-ink: #e6e5e1;
+    --notion-muted: #9b9a97;
+    --notion-border: rgba(255, 255, 255, 0.09);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+.font-notion-sans {
+  font-family: var(--font-sans);
+}
+
+.font-notion-serif {
+  font-family: var(--font-serif);
+}
+
+.font-notion-mono {
+  font-family: var(--font-mono);
+}
+
+/* Subtle Notion-style scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(55, 53, 47, 0.16);
+  border-radius: 4px;
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(55, 53, 47, 0.28);
+}
+
+.dark ::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
+}

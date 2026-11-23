@@ -1,0 +1,1393 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type {
+  CollaboratorPresence,
+  DatabaseProperty,
+  DatabaseRow,
+  EncryptedEnvelope,
+  NotionBlock,
+  NotionDatabase,
+  NotionPage,
+  PropertyValue,
+  SyncStatus,
+  WorkspaceState,
+} from '../types/notion';
+import {
+  createHlcState,
+  generateOrderKey,
+  generateSequentialOrderKeys,
+  getOrderedBlocks,
+  getOrderedRows,
+  mergePage,
+  mergeWorkspaces,
+  receiveHlc,
+  tickHlc,
+  type HlcState,
+} from '../lib/crdt';
+import {
+  base64ToBytes,
+  bytesToBase64,
+  computeKeyFingerprint,
+  createVaultVerifier,
+  decryptJson,
+  deriveKeyFromPassphrase,
+  encryptJson,
+  formatRecoveryKey,
+  generateSaltBase64,
+  generateVaultKey,
+  importRawAesKey,
+  parseRecoveryKey,
+  verifyVaultKey,
+} from '../lib/crypto';
+import { markdownToBlocks, pageToMarkdown } from '../lib/markdown';
+import { createInitialWorkspace, type PageTemplate } from '../lib/seedData';
+import {
+  createSyncChannel,
+  getOrCreateDeviceId,
+  loadLocalWorkspace,
+  loadPendingOutbox,
+  loadStoredVaultMaterial,
+  saveLocalWorkspace,
+  savePendingOutbox,
+  saveStoredVaultMaterial,
+} from '../lib/localStore';
+
+export interface VaultClientState {
+  ready: boolean;
+  locked: boolean;
+  hasPassphrase: boolean;
+  fingerprint: string;
+  recoveryKey: string;
+  salt: string;
+  keyVersion: number;
+}
+
+const COLLAB_COLORS = ['#2383E2', '#0F7B6C', '#9065B0', '#D9730D', '#E03E3E', '#448361'];
+
+function pickCollabColor(seed: string): string {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+  }
+  return COLLAB_COLORS[hash % COLLAB_COLORS.length];
+}
+
+function getInitialDisplayName(tabId: string): string {
+  if (typeof window === 'undefined') return 'Workspace Author';
+  const saved = window.sessionStorage.getItem('folio_collab_name') || window.localStorage.getItem('folio_collab_name');
+  if (saved && saved.trim()) return saved.trim().slice(0, 40);
+  return `Author ${tabId.slice(-4).toUpperCase()}`;
+}
+
+export function useWorkspaceEngine() {
+  const deviceIdRef = useRef<string>(getOrCreateDeviceId());
+  const tabIdRef = useRef<string>(`tab_${Math.random().toString(36).slice(2, 8)}`);
+  const hlcRef = useRef<HlcState>(createHlcState(deviceIdRef.current));
+  const vaultKeyRef = useRef<CryptoKey | null>(null);
+  const outboxRef = useRef<EncryptedEnvelope[]>([]);
+  const syncChannelRef = useRef<ReturnType<typeof createSyncChannel> | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const seenWsOpIdsRef = useRef<Set<string>>(new Set());
+  const offlineSimRef = useRef<boolean>(false);
+  const collabColorRef = useRef<string>(pickCollabColor(tabIdRef.current));
+
+  const [workspace, setWorkspace] = useState<WorkspaceState>(() =>
+    createInitialWorkspace(deviceIdRef.current)
+  );
+  const [activePageId, setActivePageId] = useState<string>('page_welcome');
+  const [focusedBlockId, setFocusedBlockId] = useState<string | null>(null);
+  const [displayName, setDisplayNameState] = useState<string>(() =>
+    getInitialDisplayName(tabIdRef.current)
+  );
+  const [wsConnected, setWsConnected] = useState<boolean>(false);
+  const [selfClientId, setSelfClientId] = useState<string | null>(null);
+  const [collaborators, setCollaborators] = useState<CollaboratorPresence[]>([]);
+  const [agentBoardEventTick, setAgentBoardEventTick] = useState<number>(0);
+
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('synced');
+  const [pendingCount, setPendingCount] = useState<number>(0);
+  const [isOfflineSimulated, setIsOfflineSimulated] = useState<boolean>(false);
+  const [lastSyncMs, setLastSyncMs] = useState<number | null>(null);
+  const [vaultState, setVaultState] = useState<VaultClientState>({
+    ready: false,
+    locked: false,
+    hasPassphrase: false,
+    fingerprint: 'INITIALIZING',
+    recoveryKey: '',
+    salt: '',
+    keyVersion: 1,
+  });
+
+  const activePageIdRef = useRef(activePageId);
+  const focusedBlockIdRef = useRef(focusedBlockId);
+  const displayNameRef = useRef(displayName);
+  activePageIdRef.current = activePageId;
+  focusedBlockIdRef.current = focusedBlockId;
+  displayNameRef.current = displayName;
+
+  const setDisplayName = useCallback((name: string) => {
+    const trimmed = name.trim().slice(0, 40) || 'Workspace Author';
+    setDisplayNameState(trimmed);
+    try {
+      window.sessionStorage.setItem('folio_collab_name', trimmed);
+      window.localStorage.setItem('folio_collab_name', trimmed);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
+
+  const nextHlc = useCallback(() => {
+    const res = tickHlc(hlcRef.current, Date.now());
+    hlcRef.current = res.next;
+    return res.hlc;
+  }, []);
+
+  const syncAgentIndex = useCallback(async (pagesMap: Record<string, NotionPage>) => {
+    if (offlineSimRef.current || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      return;
+    }
+    try {
+      const payload = Object.values(pagesMap).map((p) => ({
+        id: p.id,
+        title: p.title,
+        icon: p.icon,
+        pageType: p.pageType,
+        parentId: p.parentId,
+        markdown: pageToMarkdown(p),
+        dbJson: p.database ? JSON.stringify(p.database) : null,
+        tags: p.tags,
+        mcpExposed: p.mcpExposed,
+        isTrashed: p.isTrashed,
+      }));
+      await fetch('/api/agent-index/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pages: payload }),
+      });
+    } catch {
+      // Offline or unreachable — will retry on next sync
+    }
+  }, []);
+
+  const flushOutboxAndPull = useCallback(
+    async (currentWs?: WorkspaceState) => {
+      const key = vaultKeyRef.current;
+      if (!key) return;
+      if (offlineSimRef.current || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        setSyncStatus('offline');
+        return;
+      }
+
+      const start = performance.now();
+      setSyncStatus('syncing');
+
+      try {
+        // 1. Push any queued encrypted CRDT envelopes
+        if (outboxRef.current.length > 0) {
+          const batch = [...outboxRef.current];
+          const pushRes = await fetch('/api/sync/push', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              workspaceId: 'default',
+              envelopes: batch,
+            }),
+          });
+          if (pushRes.ok) {
+            const pushedIds = new Set(batch.map((e) => e.opId ?? e.id));
+            outboxRef.current = outboxRef.current.filter(
+              (e) => !pushedIds.has(e.opId ?? e.id)
+            );
+            setPendingCount(outboxRef.current.length);
+            await savePendingOutbox(outboxRef.current);
+          }
+        }
+
+        // 2. Pull remote encrypted envelopes from SQLite
+        const sinceSeq = currentWs?.lastServerSeq ?? 0;
+        const pullRes = await fetch(`/api/sync/pull?workspaceId=default&sinceSeq=${sinceSeq}`);
+        if (pullRes.ok) {
+          const data = (await pullRes.json()) as {
+            latestSeq: number;
+            envelopes: EncryptedEnvelope[];
+          };
+
+          const decryptedPages: NotionPage[] = [];
+          for (const env of data.envelopes) {
+            try {
+              const page = await decryptJson<NotionPage>(key, env.iv, env.ciphertext);
+              if (page && page.id) {
+                hlcRef.current = receiveHlc(hlcRef.current, page.hlc, Date.now()).next;
+                decryptedPages.push(page);
+              }
+            } catch {
+              // Encrypted with a different vault key version; safely skip
+            }
+          }
+
+          if (decryptedPages.length > 0 || data.latestSeq > sinceSeq) {
+            setWorkspace((prev) => {
+              let nextPages = { ...prev.pages };
+              for (const remotePage of decryptedPages) {
+                nextPages[remotePage.id] = mergePage(nextPages[remotePage.id], remotePage);
+              }
+              const updated: WorkspaceState = {
+                ...prev,
+                pages: nextPages,
+                lastServerSeq: Math.max(prev.lastServerSeq, data.latestSeq),
+              };
+              void saveLocalWorkspace(updated);
+              return updated;
+            });
+          }
+        }
+
+        setLastSyncMs(Math.max(1, Math.round(performance.now() - start)));
+        setSyncStatus(outboxRef.current.length > 0 ? 'pending' : 'synced');
+      } catch {
+        setSyncStatus('offline');
+      }
+    },
+    []
+  );
+
+  const enqueueEncryptedPage = useCallback(
+    async (page: NotionPage, fullPagesMap: Record<string, NotionPage>) => {
+      const key = vaultKeyRef.current;
+      if (!key) return;
+      const { iv, ciphertext } = await encryptJson(key, page);
+      const envelope: EncryptedEnvelope = {
+        id: `rec_${page.id}`,
+        opId: `${page.id}:${page.hlc}`,
+        entityType: 'page',
+        entityId: page.id,
+        hlc: page.hlc,
+        deviceId: deviceIdRef.current,
+        keyVersion: vaultState.keyVersion,
+        iv,
+        ciphertext,
+        deleted: page.isTrashed,
+      };
+
+      // Deduplicate outbox by entityId keeping latest HLC
+      const filtered = outboxRef.current.filter((e) => e.entityId !== page.id);
+      filtered.push(envelope);
+      outboxRef.current = filtered;
+      setPendingCount(filtered.length);
+      await savePendingOutbox(filtered);
+
+      if (offlineSimRef.current || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        setSyncStatus('offline');
+        return;
+      }
+
+      // Broadcast encrypted CRDT envelope immediately to live WebSocket collaborators
+      if (envelope.opId) {
+        seenWsOpIdsRef.current.add(envelope.opId);
+      }
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        try {
+          wsRef.current.send(JSON.stringify({ type: 'crdt:envelope', envelope }));
+        } catch {
+          // Will still sync via HTTP outbox push below
+        }
+      }
+
+      void flushOutboxAndPull();
+      void syncAgentIndex(fullPagesMap);
+    },
+    [flushOutboxAndPull, syncAgentIndex, vaultState.keyVersion]
+  );
+
+  // Real-Time WebSocket Collaboration Hub (/ws/collab): Presence + Encrypted CRDT + Agent Board
+  useEffect(() => {
+    if (typeof window === 'undefined' || isOfflineSimulated) {
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+      setWsConnected(false);
+      setCollaborators([]);
+      return;
+    }
+
+    let closedByCleanup = false;
+    let reconnectTimer: number | null = null;
+    let attempt = 0;
+
+    const connect = () => {
+      if (closedByCleanup || offlineSimRef.current) return;
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const url = `${protocol}//${window.location.host}/ws/collab`;
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(url);
+      } catch {
+        return;
+      }
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        attempt = 0;
+        setWsConnected(true);
+        ws.send(
+          JSON.stringify({
+            type: 'room:join',
+            workspaceId: 'default',
+            deviceId: deviceIdRef.current,
+            displayName: displayNameRef.current,
+            color: collabColorRef.current,
+            pageId: activePageIdRef.current,
+            focusedBlockId: focusedBlockIdRef.current,
+          })
+        );
+      };
+
+      ws.onmessage = async (event) => {
+        try {
+          const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
+          if (msg.type === 'room:joined' && typeof msg.clientId === 'string') {
+            setSelfClientId(msg.clientId);
+            return;
+          }
+          if (msg.type === 'presence:update' && Array.isArray(msg.collaborators)) {
+            setCollaborators(msg.collaborators as CollaboratorPresence[]);
+            return;
+          }
+          if (msg.type === 'agent_board:event') {
+            setAgentBoardEventTick((t) => t + 1);
+            return;
+          }
+          if (msg.type === 'crdt:envelope' && msg.envelope && typeof msg.envelope === 'object') {
+            const env = msg.envelope as EncryptedEnvelope;
+            const key = vaultKeyRef.current;
+            if (!key) return;
+            if (env.opId && seenWsOpIdsRef.current.has(env.opId)) return;
+            if (env.opId) seenWsOpIdsRef.current.add(env.opId);
+            try {
+              const remotePage = await decryptJson<NotionPage>(key, env.iv, env.ciphertext);
+              if (remotePage && remotePage.id) {
+                const received = receiveHlc(hlcRef.current, remotePage.hlc, Date.now());
+                hlcRef.current = received.next;
+                setWorkspace((prev) => {
+                  const mergedPage = mergePage(prev.pages[remotePage.id], remotePage);
+                  const updated: WorkspaceState = {
+                    ...prev,
+                    pages: { ...prev.pages, [remotePage.id]: mergedPage },
+                    lastHlc: received.hlc,
+                  };
+                  void saveLocalWorkspace(updated);
+                  return updated;
+                });
+              }
+            } catch {
+              // Envelope encrypted under a different vault key version — safely ignore
+            }
+          }
+        } catch {
+          // Ignore malformed WS messages
+        }
+      };
+
+      ws.onclose = () => {
+        setWsConnected(false);
+        if (wsRef.current === ws) wsRef.current = null;
+        if (!closedByCleanup && !offlineSimRef.current) {
+          attempt += 1;
+          const delay = Math.min(8000, 600 * Math.pow(1.6, attempt));
+          reconnectTimer = window.setTimeout(connect, delay);
+        }
+      };
+
+      ws.onerror = () => {
+        // Handled by onclose reconnect
+      };
+    };
+
+    connect();
+
+    return () => {
+      closedByCleanup = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+    };
+  }, [isOfflineSimulated]);
+
+  // Sync local cursor/page presence to live WebSocket collaborators
+  useEffect(() => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !wsConnected) return;
+    try {
+      ws.send(
+        JSON.stringify({
+          type: 'presence:cursor',
+          pageId: activePageId,
+          focusedBlockId,
+          displayName,
+        })
+      );
+    } catch {
+      // Ignore send errors on closing socket
+    }
+  }, [activePageId, focusedBlockId, displayName, wsConnected]);
+
+  // Boot sequence: instant local hydration + E2EE key initialization + background SQLite sync
+  useEffect(() => {
+    let cancelled = false;
+
+    async function init() {
+      const [localWs, savedOutbox, storedVault] = await Promise.all([
+        loadLocalWorkspace(),
+        loadPendingOutbox(),
+        loadStoredVaultMaterial(),
+      ]);
+
+      if (cancelled) return;
+
+      const initialWs = localWs ?? createInitialWorkspace(deviceIdRef.current);
+      if (initialWs.lastHlc) {
+        hlcRef.current = receiveHlc(hlcRef.current, initialWs.lastHlc, Date.now()).next;
+      }
+      setWorkspace(initialWs);
+      outboxRef.current = savedOutbox;
+      setPendingCount(savedOutbox.length);
+
+      // Keep activePageId pointing to an existing non-trashed page
+      const activeExists = initialWs.pages.page_welcome && !initialWs.pages.page_welcome.isTrashed;
+      if (!activeExists) {
+        const firstVisible = Object.values(initialWs.pages).find((p) => !p.isTrashed);
+        if (firstVisible) setActivePageId(firstVisible.id);
+      }
+
+      // Initialize E2EE Vault Key
+      let salt = storedVault.saltBase64 || generateSaltBase64();
+
+      // Check server vault metadata if online
+      let serverVaultMeta: {
+        salt: string;
+        keyFingerprint: string;
+        keyVersion: number;
+        hasPassphrase: boolean;
+        verifierIv?: string | null;
+        verifierCipher?: string | null;
+      } | null = null;
+      let serverRecordCount = 0;
+
+      try {
+        const metaRes = await fetch('/api/vault/meta');
+        if (metaRes.ok) {
+          const json = await metaRes.json();
+          serverVaultMeta = json.vault;
+          serverRecordCount = json.stats?.encryptedRecords ?? 0;
+          if (serverVaultMeta?.salt) salt = serverVaultMeta.salt;
+        }
+      } catch {
+        // Offline boot is completely fine
+      }
+
+      if (storedVault.passphraseProtected && !storedVault.rawKeyBase64) {
+        setVaultState({
+          ready: true,
+          locked: true,
+          hasPassphrase: true,
+          fingerprint: serverVaultMeta?.keyFingerprint ?? 'LOCKED',
+          recoveryKey: '',
+          salt,
+          keyVersion: serverVaultMeta?.keyVersion ?? 1,
+        });
+        return;
+      }
+
+      let rawBytes: Uint8Array;
+      let key: CryptoKey;
+      let recoveryKey: string;
+      let fingerprint: string;
+
+      if (storedVault.rawKeyBase64) {
+        rawBytes = base64ToBytes(storedVault.rawKeyBase64);
+        key = await importRawAesKey(rawBytes);
+        recoveryKey = formatRecoveryKey(rawBytes);
+        fingerprint = await computeKeyFingerprint(rawBytes);
+      } else {
+        const generated = await generateVaultKey();
+        rawBytes = generated.rawBytes;
+        key = generated.key;
+        recoveryKey = generated.recoveryKey;
+        fingerprint = generated.fingerprint;
+        await saveStoredVaultMaterial({
+          rawKeyBase64: bytesToBase64(rawBytes),
+          saltBase64: salt,
+          passphraseProtected: false,
+        });
+      }
+
+      vaultKeyRef.current = key;
+      setVaultState({
+        ready: true,
+        locked: false,
+        hasPassphrase: storedVault.passphraseProtected,
+        fingerprint,
+        recoveryKey,
+        salt,
+        keyVersion: serverVaultMeta?.keyVersion ?? 1,
+      });
+
+      // Register vault metadata on server if first time
+      if (!serverVaultMeta) {
+        try {
+          await fetch('/api/vault/meta', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              name: initialWs.workspaceName,
+              salt,
+              keyFingerprint: fingerprint,
+              keyVersion: 1,
+            }),
+          });
+        } catch {
+          // Offline
+        }
+      }
+
+      // If SQLite is empty, encrypt & seed initial pages into SQLite now
+      if (serverRecordCount === 0) {
+        const seedEnvelopes: EncryptedEnvelope[] = [];
+        for (const page of Object.values(initialWs.pages)) {
+          const { iv, ciphertext } = await encryptJson(key, page);
+          seedEnvelopes.push({
+            id: `rec_${page.id}`,
+            opId: `${page.id}:${page.hlc}`,
+            entityType: 'page',
+            entityId: page.id,
+            hlc: page.hlc,
+            deviceId: deviceIdRef.current,
+            keyVersion: 1,
+            iv,
+            ciphertext,
+            deleted: page.isTrashed,
+          });
+        }
+        outboxRef.current = [...outboxRef.current, ...seedEnvelopes];
+        setPendingCount(outboxRef.current.length);
+      }
+
+      await saveLocalWorkspace(initialWs);
+      await flushOutboxAndPull(initialWs);
+      await syncAgentIndex(initialWs.pages);
+    }
+
+    void init();
+
+    // Cross-tab BroadcastChannel CRDT sync
+    const channel = createSyncChannel((msg) => {
+      if (msg.senderTabId === tabIdRef.current) return;
+      setWorkspace((prev) => {
+        const merged = mergeWorkspaces(prev, msg.state);
+        void saveLocalWorkspace(merged);
+        return merged;
+      });
+    });
+    syncChannelRef.current = channel;
+
+    const handleOnline = () => {
+      if (!offlineSimRef.current) {
+        void flushOutboxAndPull();
+      }
+    };
+    const handleOffline = () => setSyncStatus('offline');
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    return () => {
+      cancelled = true;
+      channel.close();
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [flushOutboxAndPull, syncAgentIndex]);
+
+  // Core atomic local mutation helper (0ms UI latency + CRDT + Broadcast + async E2EE sync)
+  const mutatePage = useCallback(
+    (pageId: string, updater: (page: NotionPage, hlc: string) => NotionPage) => {
+      const hlc = nextHlc();
+      setWorkspace((prev) => {
+        const target = prev.pages[pageId];
+        if (!target) return prev;
+        const updatedPage = updater(target, hlc);
+        const nextPages = { ...prev.pages, [pageId]: updatedPage };
+        const nextWs: WorkspaceState = {
+          ...prev,
+          pages: nextPages,
+          lastHlc: hlc,
+        };
+        void saveLocalWorkspace(nextWs);
+        syncChannelRef.current?.post({
+          type: 'CRDT_WORKSPACE_UPDATE',
+          deviceId: deviceIdRef.current,
+          senderTabId: tabIdRef.current,
+          state: nextWs,
+        });
+        void enqueueEncryptedPage(updatedPage, nextPages);
+        return nextWs;
+      });
+    },
+    [enqueueEncryptedPage, nextHlc]
+  );
+
+  const createPage = useCallback(
+    (options?: {
+      parentId?: string | null;
+      title?: string;
+      icon?: string;
+      pageType?: 'page' | 'database';
+      cover?: string | null;
+      blocks?: Array<Omit<NotionBlock, 'id' | 'order' | 'hlc'>>;
+    }) => {
+      const hlc = nextHlc();
+      const id = `page_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const pageType = options?.pageType ?? 'page';
+
+      let createdPage: NotionPage | null = null;
+
+      setWorkspace((prev) => {
+        const siblings = Object.values(prev.pages)
+          .filter((p) => p.parentId === (options?.parentId ?? null) && !p.isTrashed)
+          .sort((a, b) => (a.order < b.order ? -1 : 1));
+        const lastOrder = siblings.length > 0 ? siblings[siblings.length - 1].order : null;
+        const order = generateOrderKey(lastOrder, null);
+
+        const initialBlocksList = options?.blocks ?? [
+          { type: 'paragraph' as const, content: '' },
+        ];
+        const blockOrderKeys = generateSequentialOrderKeys(initialBlocksList.length);
+        const blocksRecord: Record<string, NotionBlock> = {};
+        initialBlocksList.forEach((b, idx) => {
+          const bId = `blk_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
+          blocksRecord[bId] = {
+            ...b,
+            id: bId,
+            order: blockOrderKeys[idx],
+            hlc,
+          };
+        });
+
+        let database: NotionDatabase | undefined;
+        if (pageType === 'database') {
+          const rowKeys = generateSequentialOrderKeys(2);
+          database = {
+            id: `db_${id}`,
+            title: options?.title || 'Untitled Database',
+            icon: options?.icon || '🗂️',
+            defaultView: 'table',
+            groupByPropertyId: 'prop_status',
+            hlc,
+            properties: [
+              { id: 'prop_title', name: 'Name', type: 'title', width: 250 },
+              {
+                id: 'prop_status',
+                name: 'Status',
+                type: 'status',
+                options: ['Backlog', 'In Progress', 'In Review', 'Shipped'],
+                width: 130,
+              },
+              {
+                id: 'prop_priority',
+                name: 'Priority',
+                type: 'select',
+                options: ['High', 'Medium', 'Low'],
+                width: 110,
+              },
+              { id: 'prop_due', name: 'Due Date', type: 'date', width: 120 },
+              { id: 'prop_done', name: 'Done', type: 'checkbox', width: 80 },
+            ],
+            rows: {
+              [`${id}_r1`]: {
+                id: `${id}_r1`,
+                order: rowKeys[0],
+                hlc,
+                properties: {
+                  prop_title: 'Define milestone scope',
+                  prop_status: 'In Progress',
+                  prop_priority: 'High',
+                  prop_due: '2026-12-01',
+                  prop_done: false,
+                },
+              },
+              [`${id}_r2`]: {
+                id: `${id}_r2`,
+                order: rowKeys[1],
+                hlc,
+                properties: {
+                  prop_title: 'Review SQLite sync benchmarks',
+                  prop_status: 'Backlog',
+                  prop_priority: 'Medium',
+                  prop_due: '2026-12-08',
+                  prop_done: false,
+                },
+              },
+            },
+          };
+        }
+
+        createdPage = {
+          id,
+          title: options?.title ?? (pageType === 'database' ? 'Untitled Database' : 'Untitled'),
+          icon: options?.icon ?? (pageType === 'database' ? '🗂️' : '📄'),
+          cover: options?.cover ?? null,
+          parentId: options?.parentId ?? null,
+          pageType,
+          isFavorite: false,
+          isTrashed: false,
+          mcpExposed: true,
+          tags: [],
+          style: { font: 'sans', smallText: false, fullWidth: pageType === 'database' },
+          blocks: blocksRecord,
+          database,
+          order,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          hlc,
+        };
+
+        const nextPages = { ...prev.pages, [id]: createdPage };
+        const nextWs: WorkspaceState = {
+          ...prev,
+          pages: nextPages,
+          lastHlc: hlc,
+        };
+        void saveLocalWorkspace(nextWs);
+        syncChannelRef.current?.post({
+          type: 'CRDT_WORKSPACE_UPDATE',
+          deviceId: deviceIdRef.current,
+          senderTabId: tabIdRef.current,
+          state: nextWs,
+        });
+        void enqueueEncryptedPage(createdPage, nextPages);
+        return nextWs;
+      });
+
+      setActivePageId(id);
+      return id;
+    },
+    [enqueueEncryptedPage, nextHlc]
+  );
+
+  const createFromTemplate = useCallback(
+    (tpl: PageTemplate) => {
+      return createPage({
+        title: tpl.name,
+        icon: tpl.icon,
+        pageType: tpl.pageType,
+        cover: tpl.cover ?? null,
+        blocks: tpl.blocks,
+      });
+    },
+    [createPage]
+  );
+
+  const duplicatePage = useCallback(
+    (sourceId: string) => {
+      const source = workspace.pages[sourceId];
+      if (!source) return;
+      const ordered = getOrderedBlocks(source).map(({ id: _i, order: _o, hlc: _h, ...rest }) => rest);
+      createPage({
+        parentId: source.parentId,
+        title: `${source.title} (Copy)`,
+        icon: source.icon,
+        pageType: source.pageType,
+        cover: source.cover ?? null,
+        blocks: ordered,
+      });
+    },
+    [createPage, workspace.pages]
+  );
+
+  const updatePageMeta = useCallback(
+    (
+      pageId: string,
+      patch: Partial<
+        Pick<
+          NotionPage,
+          'title' | 'icon' | 'cover' | 'isFavorite' | 'mcpExposed' | 'tags' | 'style' | 'parentId'
+        >
+      >
+    ) => {
+      mutatePage(pageId, (page, hlc) => ({
+        ...page,
+        ...patch,
+        updatedAt: Date.now(),
+        hlc,
+      }));
+    },
+    [mutatePage]
+  );
+
+  const trashPage = useCallback(
+    (pageId: string) => {
+      mutatePage(pageId, (page, hlc) => ({
+        ...page,
+        isTrashed: true,
+        trashedAt: Date.now(),
+        isFavorite: false,
+        updatedAt: Date.now(),
+        hlc,
+      }));
+      if (activePageId === pageId) {
+        const remaining = Object.values(workspace.pages).find(
+          (p) => p.id !== pageId && !p.isTrashed
+        );
+        if (remaining) setActivePageId(remaining.id);
+      }
+    },
+    [activePageId, mutatePage, workspace.pages]
+  );
+
+  const restorePage = useCallback(
+    (pageId: string) => {
+      mutatePage(pageId, (page, hlc) => ({
+        ...page,
+        isTrashed: false,
+        trashedAt: null,
+        updatedAt: Date.now(),
+        hlc,
+      }));
+      setActivePageId(pageId);
+    },
+    [mutatePage]
+  );
+
+  const addBlock = useCallback(
+    (
+      pageId: string,
+      afterBlockId: string | null,
+      initial?: Partial<Omit<NotionBlock, 'id' | 'order' | 'hlc'>>
+    ): string => {
+      const newBlockId = `blk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      mutatePage(pageId, (page, hlc) => {
+        const ordered = getOrderedBlocks(page);
+        let prevOrder: string | null = null;
+        let nextOrder: string | null = null;
+
+        if (afterBlockId) {
+          const idx = ordered.findIndex((b) => b.id === afterBlockId);
+          if (idx !== -1) {
+            prevOrder = ordered[idx].order;
+            nextOrder = idx + 1 < ordered.length ? ordered[idx + 1].order : null;
+          } else if (ordered.length > 0) {
+            prevOrder = ordered[ordered.length - 1].order;
+          }
+        } else if (ordered.length > 0) {
+          prevOrder = ordered[ordered.length - 1].order;
+        }
+
+        const newBlock: NotionBlock = {
+          id: newBlockId,
+          type: initial?.type ?? 'paragraph',
+          content: initial?.content ?? '',
+          checked: initial?.checked,
+          collapsed: initial?.collapsed,
+          toggleBody: initial?.toggleBody,
+          language: initial?.language,
+          icon: initial?.icon,
+          imageUrl: initial?.imageUrl,
+          indent: initial?.indent ?? 0,
+          order: generateOrderKey(prevOrder, nextOrder),
+          hlc,
+        };
+
+        return {
+          ...page,
+          blocks: { ...page.blocks, [newBlockId]: newBlock },
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+      return newBlockId;
+    },
+    [mutatePage]
+  );
+
+  const updateBlock = useCallback(
+    (pageId: string, blockId: string, patch: Partial<Omit<NotionBlock, 'id' | 'hlc'>>) => {
+      mutatePage(pageId, (page, hlc) => {
+        const existing = page.blocks[blockId];
+        if (!existing) return page;
+        return {
+          ...page,
+          blocks: {
+            ...page.blocks,
+            [blockId]: { ...existing, ...patch, hlc },
+          },
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const deleteBlock = useCallback(
+    (pageId: string, blockId: string) => {
+      mutatePage(pageId, (page, hlc) => {
+        const existing = page.blocks[blockId];
+        if (!existing) return page;
+        return {
+          ...page,
+          blocks: {
+            ...page.blocks,
+            [blockId]: { ...existing, deleted: true, hlc },
+          },
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const moveBlock = useCallback(
+    (pageId: string, blockId: string, targetIndex: number) => {
+      mutatePage(pageId, (page, hlc) => {
+        const ordered = getOrderedBlocks(page).filter((b) => b.id !== blockId);
+        const existing = page.blocks[blockId];
+        if (!existing) return page;
+
+        const clamped = Math.max(0, Math.min(ordered.length, targetIndex));
+        const prevOrder = clamped > 0 ? ordered[clamped - 1].order : null;
+        const nextOrder = clamped < ordered.length ? ordered[clamped].order : null;
+        const newOrder = generateOrderKey(prevOrder, nextOrder);
+
+        return {
+          ...page,
+          blocks: {
+            ...page.blocks,
+            [blockId]: { ...existing, order: newOrder, hlc },
+          },
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const replacePageBlocksFromMarkdown = useCallback(
+    (pageId: string, markdownText: string) => {
+      mutatePage(pageId, (page, hlc) => {
+        // Soft-delete existing blocks cleanly for CRDT tombstones
+        const nextBlocks: Record<string, NotionBlock> = {};
+        for (const [id, blk] of Object.entries(page.blocks)) {
+          nextBlocks[id] = { ...blk, deleted: true, hlc };
+        }
+        const parsed = markdownToBlocks(markdownText, nextHlc);
+        for (const b of parsed) {
+          nextBlocks[b.id] = b;
+        }
+        return {
+          ...page,
+          blocks: nextBlocks,
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage, nextHlc]
+  );
+
+  // Database mutations
+  const addDatabaseRow = useCallback(
+    (pageId: string, initialProps?: Record<string, PropertyValue>) => {
+      const rowId = `row_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+      mutatePage(pageId, (page, hlc) => {
+        if (!page.database) return page;
+        const rows = getOrderedRows(page.database);
+        const lastOrder = rows.length > 0 ? rows[rows.length - 1].order : null;
+        const defaults: Record<string, PropertyValue> = {};
+        for (const prop of page.database.properties) {
+          if (prop.type === 'title') defaults[prop.id] = 'New Item';
+          else if (prop.type === 'status' || prop.type === 'select') {
+            defaults[prop.id] = prop.options?.[0] ?? '';
+          } else if (prop.type === 'checkbox') defaults[prop.id] = false;
+          else if (prop.type === 'number') defaults[prop.id] = 1;
+          else if (prop.type === 'date') defaults[prop.id] = new Date().toISOString().slice(0, 10);
+          else defaults[prop.id] = '';
+        }
+
+        const newRow: DatabaseRow = {
+          id: rowId,
+          order: generateOrderKey(lastOrder, null),
+          hlc,
+          properties: { ...defaults, ...(initialProps ?? {}) },
+        };
+
+        return {
+          ...page,
+          database: {
+            ...page.database,
+            rows: { ...page.database.rows, [rowId]: newRow },
+            hlc,
+          },
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+      return rowId;
+    },
+    [mutatePage]
+  );
+
+  const updateDatabaseRow = useCallback(
+    (pageId: string, rowId: string, propId: string, value: PropertyValue) => {
+      mutatePage(pageId, (page, hlc) => {
+        if (!page.database) return page;
+        const row = page.database.rows[rowId];
+        if (!row) return page;
+        return {
+          ...page,
+          database: {
+            ...page.database,
+            rows: {
+              ...page.database.rows,
+              [rowId]: {
+                ...row,
+                properties: { ...row.properties, [propId]: value },
+                hlc,
+              },
+            },
+            hlc,
+          },
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const deleteDatabaseRow = useCallback(
+    (pageId: string, rowId: string) => {
+      mutatePage(pageId, (page, hlc) => {
+        if (!page.database) return page;
+        const row = page.database.rows[rowId];
+        if (!row) return page;
+        return {
+          ...page,
+          database: {
+            ...page.database,
+            rows: {
+              ...page.database.rows,
+              [rowId]: { ...row, deleted: true, hlc },
+            },
+            hlc,
+          },
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const addDatabaseProperty = useCallback(
+    (pageId: string, prop: Omit<DatabaseProperty, 'id'>) => {
+      mutatePage(pageId, (page, hlc) => {
+        if (!page.database) return page;
+        const id = `prop_${Date.now().toString(36)}`;
+        return {
+          ...page,
+          database: {
+            ...page.database,
+            properties: [...page.database.properties, { ...prop, id }],
+            hlc,
+          },
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const attachInlineDatabase = useCallback(
+    (pageId: string, title = 'Inline Database') => {
+      mutatePage(pageId, (page, hlc) => {
+        if (page.database) return page;
+        const rowKeys = generateSequentialOrderKeys(2);
+        const inlineDb: NotionDatabase = {
+          id: `db_inline_${pageId}`,
+          title,
+          icon: '🗂️',
+          defaultView: 'table',
+          groupByPropertyId: 'prop_status',
+          hlc,
+          properties: [
+            { id: 'prop_title', name: 'Name', type: 'title', width: 240 },
+            {
+              id: 'prop_status',
+              name: 'Status',
+              type: 'status',
+              options: ['Backlog', 'In Progress', 'In Review', 'Done'],
+              width: 130,
+            },
+            {
+              id: 'prop_priority',
+              name: 'Priority',
+              type: 'select',
+              options: ['High', 'Medium', 'Low'],
+              width: 100,
+            },
+            { id: 'prop_done', name: 'Done', type: 'checkbox', width: 70 },
+          ],
+          rows: {
+            [`${pageId}_ir1`]: {
+              id: `${pageId}_ir1`,
+              order: rowKeys[0],
+              hlc,
+              properties: {
+                prop_title: 'Verify CRDT convergence across WebSocket peers',
+                prop_status: 'In Progress',
+                prop_priority: 'High',
+                prop_done: false,
+              },
+            },
+            [`${pageId}_ir2`]: {
+              id: `${pageId}_ir2`,
+              order: rowKeys[1],
+              hlc,
+              properties: {
+                prop_title: 'Audit AES-256-GCM encryption on inline database rows',
+                prop_status: 'Backlog',
+                prop_priority: 'Medium',
+                prop_done: false,
+              },
+            },
+          },
+        };
+        return {
+          ...page,
+          database: inlineDb,
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const toggleOfflineSimulation = useCallback(() => {
+    setIsOfflineSimulated((prev) => {
+      const next = !prev;
+      offlineSimRef.current = next;
+      if (next) {
+        setSyncStatus('offline');
+      } else {
+        void flushOutboxAndPull(workspace);
+        void syncAgentIndex(workspace.pages);
+      }
+      return next;
+    });
+  }, [flushOutboxAndPull, syncAgentIndex, workspace]);
+
+  // Vault Security Controls (Passphrase, Lock, Unlock, Recovery Key Pair)
+  const setVaultPassphrase = useCallback(
+    async (passphrase: string): Promise<{ ok: boolean; error?: string }> => {
+      if (passphrase.trim().length < 6) {
+        return { ok: false, error: 'Passphrase must be at least 6 characters.' };
+      }
+      const salt = vaultState.salt || generateSaltBase64();
+      const derived = await deriveKeyFromPassphrase(passphrase, salt);
+      const verifier = await createVaultVerifier(derived.key);
+
+      vaultKeyRef.current = derived.key;
+      const nextVersion = vaultState.keyVersion + 1;
+
+      await saveStoredVaultMaterial({
+        rawKeyBase64: bytesToBase64(derived.rawBytes),
+        saltBase64: salt,
+        passphraseProtected: true,
+      });
+
+      setVaultState({
+        ready: true,
+        locked: false,
+        hasPassphrase: true,
+        fingerprint: derived.fingerprint,
+        recoveryKey: derived.recoveryKey,
+        salt,
+        keyVersion: nextVersion,
+      });
+
+      // Re-encrypt all pages under the new key and update server metadata
+      try {
+        await fetch('/api/vault/meta', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: workspace.workspaceName,
+            salt,
+            keyFingerprint: derived.fingerprint,
+            keyVersion: nextVersion,
+            verifierIv: verifier.iv,
+            verifierCipher: verifier.ciphertext,
+          }),
+        });
+      } catch {
+        // Offline safe
+      }
+
+      const reEncrypted: EncryptedEnvelope[] = [];
+      for (const page of Object.values(workspace.pages)) {
+        const { iv, ciphertext } = await encryptJson(derived.key, page);
+        reEncrypted.push({
+          id: `rec_${page.id}`,
+          opId: `${page.id}:${nextHlc()}`,
+          entityType: 'page',
+          entityId: page.id,
+          hlc: page.hlc,
+          deviceId: deviceIdRef.current,
+          keyVersion: nextVersion,
+          iv,
+          ciphertext,
+          deleted: page.isTrashed,
+        });
+      }
+      outboxRef.current = reEncrypted;
+      setPendingCount(reEncrypted.length);
+      await savePendingOutbox(reEncrypted);
+      await flushOutboxAndPull(workspace);
+
+      return { ok: true };
+    },
+    [flushOutboxAndPull, nextHlc, vaultState.keyVersion, vaultState.salt, workspace]
+  );
+
+  const lockVault = useCallback(async () => {
+    vaultKeyRef.current = null;
+    await saveStoredVaultMaterial({
+      rawKeyBase64: null,
+      saltBase64: vaultState.salt || generateSaltBase64(),
+      passphraseProtected: true,
+    });
+    setVaultState((prev) => ({ ...prev, locked: true }));
+  }, [vaultState.salt]);
+
+  const unlockVaultWithPassphrase = useCallback(
+    async (passphrase: string): Promise<{ ok: boolean; error?: string }> => {
+      const salt = vaultState.salt;
+      if (!salt) return { ok: false, error: 'Missing vault salt.' };
+      const derived = await deriveKeyFromPassphrase(passphrase, salt);
+
+      try {
+        const metaRes = await fetch('/api/vault/meta');
+        if (metaRes.ok) {
+          const { vault } = await metaRes.json();
+          if (vault?.verifierIv && vault?.verifierCipher) {
+            const valid = await verifyVaultKey(derived.key, vault.verifierIv, vault.verifierCipher);
+            if (!valid) {
+              return { ok: false, error: 'Incorrect passphrase — decryption verifier failed.' };
+            }
+          }
+        }
+      } catch {
+        // Proceed locally if offline
+      }
+
+      vaultKeyRef.current = derived.key;
+      await saveStoredVaultMaterial({
+        rawKeyBase64: bytesToBase64(derived.rawBytes),
+        saltBase64: salt,
+        passphraseProtected: true,
+      });
+      setVaultState((prev) => ({
+        ...prev,
+        locked: false,
+        fingerprint: derived.fingerprint,
+        recoveryKey: derived.recoveryKey,
+      }));
+      await flushOutboxAndPull(workspace);
+      return { ok: true };
+    },
+    [flushOutboxAndPull, vaultState.salt, workspace]
+  );
+
+  const importRecoveryKeyAndSync = useCallback(
+    async (recoveryKeyInput: string): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const rawBytes = parseRecoveryKey(recoveryKeyInput);
+        const key = await importRawAesKey(rawBytes);
+        const fingerprint = await computeKeyFingerprint(rawBytes);
+        const normalized = formatRecoveryKey(rawBytes);
+        vaultKeyRef.current = key;
+
+        await saveStoredVaultMaterial({
+          rawKeyBase64: bytesToBase64(rawBytes),
+          saltBase64: vaultState.salt || generateSaltBase64(),
+          passphraseProtected: vaultState.hasPassphrase,
+        });
+
+        setVaultState((prev) => ({
+          ...prev,
+          locked: false,
+          fingerprint,
+          recoveryKey: normalized,
+        }));
+
+        await flushOutboxAndPull({ ...workspace, lastServerSeq: 0 });
+        return { ok: true };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Invalid recovery key.',
+        };
+      }
+    },
+    [flushOutboxAndPull, vaultState.hasPassphrase, vaultState.salt, workspace]
+  );
+
+  return {
+    workspace,
+    activePageId,
+    setActivePageId,
+    activePage: workspace.pages[activePageId] ?? Object.values(workspace.pages).find((p) => !p.isTrashed) ?? null,
+    deviceId: deviceIdRef.current,
+    wsConnected,
+    collaborators,
+    selfClientId,
+    displayName,
+    setDisplayName,
+    focusedBlockId,
+    setFocusedBlockId,
+    agentBoardEventTick,
+    syncStatus,
+    pendingCount,
+    lastSyncMs,
+    isOfflineSimulated,
+    vaultState,
+    createPage,
+    createFromTemplate,
+    duplicatePage,
+    updatePageMeta,
+    trashPage,
+    restorePage,
+    addBlock,
+    updateBlock,
+    deleteBlock,
+    moveBlock,
+    replacePageBlocksFromMarkdown,
+    addDatabaseRow,
+    updateDatabaseRow,
+    deleteDatabaseRow,
+    addDatabaseProperty,
+    attachInlineDatabase,
+    forceSyncNow: () => flushOutboxAndPull(workspace),
+    toggleOfflineSimulation,
+    setVaultPassphrase,
+    lockVault,
+    unlockVaultWithPassphrase,
+    importRecoveryKeyAndSync,
+  };
+}
