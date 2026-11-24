@@ -31,17 +31,21 @@ import { DailyNotesView } from './components/DailyNotesView';
 import { TypedObjectsView } from './components/TypedObjectsView';
 import { ActiveProjectReadinessView } from './components/ActiveProjectReadinessView';
 import { PageCommentsDrawer } from './components/PageCommentsDrawer';
+import { HomeContinuityView } from './components/HomeContinuityView';
+import { ProjectsDirectoryView } from './components/ProjectsDirectoryView';
 import { OfflineIndicator } from './components/PWAInstallBanner';
 import { Columns2, X } from 'lucide-react';
 import { getOrderedBlocks } from './lib/crdt';
 import { markdownToBlocks, pageToMarkdown } from './lib/markdown';
 import { parsePublicSnapshotFragment } from './lib/notionFeatures';
 import { syncAllPendingAttachments } from './lib/attachmentStore';
+import { resolveOwningProjectId } from './lib/workspaceSwitchContinuity';
 import type { CommandActionId } from './lib/commandActions';
 import type {
   AgentThreadRecord,
   AiTaskType,
   AuthUserProfile,
+  ChangeProposalItem,
   GitHubTrackedItemRecord,
 } from './types/notion';
 
@@ -53,6 +57,8 @@ export default function App() {
   );
   const [activeView, setActiveView] = useState<
     | 'page'
+    | 'home'
+    | 'projects'
     | 'active-project-readiness'
     | 'daily-notes'
     | 'typed-objects'
@@ -84,6 +90,13 @@ export default function App() {
     quote: string;
   }>({ open: false, blockId: null, quote: '' });
   const [inboxRefreshTick, setInboxRefreshTick] = useState<number>(0);
+  const [inboxOpenTick, setInboxOpenTick] = useState(0);
+  const [proposalRefreshTick, setProposalRefreshTick] = useState(0);
+  const [proposalFeed, setProposalFeed] = useState<{
+    userId: string;
+    items: ChangeProposalItem[];
+    failed: boolean;
+  } | null>(null);
   const [splitPageId, setSplitPageId] = useState<string | null>(null);
   const [commandToast, setCommandToast] = useState<string | null>(null);
 
@@ -179,6 +192,32 @@ export default function App() {
         // Offline safe
       });
   }, [engine.agentBoardEventTick]);
+
+  const proposalViewerId = authUser?.id;
+  const isContinuityView = activeView === 'home' || activeView === 'projects';
+  useEffect(() => {
+    if (!proposalViewerId || !isContinuityView) return;
+
+    const controller = new AbortController();
+    fetch('/api/proposals', { signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error('Could not load project proposals');
+        const data = (await response.json()) as { proposals?: ChangeProposalItem[] };
+        if (!controller.signal.aborted) {
+          setProposalFeed({ userId: proposalViewerId, items: data.proposals ?? [], failed: false });
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setProposalFeed((previous) => ({
+            userId: proposalViewerId,
+            items: previous?.userId === proposalViewerId ? previous.items : [],
+            failed: true,
+          }));
+        }
+      });
+    return () => controller.abort();
+  }, [proposalViewerId, isContinuityView, proposalRefreshTick, engine.agentBoardEventTick]);
 
   // Detect #folio-pub=<slug>&key=<base64url> zero-knowledge share URLs
   useEffect(() => {
@@ -333,6 +372,25 @@ export default function App() {
   }
 
   const activePage = engine.activePage;
+  const pages = engine.workspace.pages;
+  const currentProposalFeed = proposalFeed?.userId === proposalViewerId ? proposalFeed : null;
+  const visibleProposals = currentProposalFeed?.items.filter((proposal) => {
+    const project = pages[proposal.projectId];
+    const target = pages[proposal.targetPageId];
+    return project && !project.isTrashed && target && !target.isTrashed;
+  }) ?? [];
+
+  const openWorkspacePage = (pageId: string) => {
+    const page = pages[pageId];
+    if (!page || page.isTrashed) return;
+    engine.setActivePageId(pageId);
+    setActiveView('page');
+  };
+
+  const createProject = () => {
+    engine.createTypedObjectPage('project');
+    setActiveView('page');
+  };
   const splitPage =
     splitPageId && engine.workspace.pages[splitPageId] && !engine.workspace.pages[splitPageId].isTrashed
       ? engine.workspace.pages[splitPageId]
@@ -641,10 +699,10 @@ export default function App() {
           if (window.innerWidth < 1024) setSidebarOpen(false);
         }}
         onToggleCollapse={() => setSidebarOpen(false)}
-        onSelectPage={(id) => {
-          engine.setActivePageId(id);
-          setActiveView('page');
-        }}
+        onSelectHome={() => setActiveView('home')}
+        onSelectProjects={() => setActiveView('projects')}
+        onOpenInbox={() => setInboxOpenTick((tick) => tick + 1)}
+        onSelectPage={openWorkspacePage}
         onSelectActiveProjectReadiness={() => setActiveView('active-project-readiness')}
         onSelectDailyNotes={() => setActiveView('daily-notes')}
         onSelectTypedObjects={() => setActiveView('typed-objects')}
@@ -709,6 +767,7 @@ export default function App() {
           isCanvasMode={activePage?.canvasMode === 'canvas'}
           authUser={authUser}
           inboxRefreshTick={inboxRefreshTick}
+          externalOpenInboxTick={inboxOpenTick}
           onUndo={() => {
             if (engine.undo()) showCommandToast('Undid last workspace edit');
           }}
@@ -743,10 +802,7 @@ export default function App() {
           onChangePassword={handleChangePassword}
           onChangeDisplayName={engine.setDisplayName}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
-          onSelectPage={(id) => {
-            engine.setActivePageId(id);
-            setActiveView('page');
-          }}
+          onSelectPage={openWorkspacePage}
           onSetEditorMode={setEditorMode}
           onOpenAiAssist={handleOpenPageAi}
           onOpenHistory={() => setHistoryOpen(true)}
@@ -790,7 +846,31 @@ export default function App() {
 
         <div className="flex flex-1 min-h-0 overflow-hidden">
           <main className="flex-1 min-w-0 overflow-y-auto">
-          {activeView === 'agent-board' ? (
+          {isContinuityView && currentProposalFeed?.failed && (
+            <p role="status" className="mx-auto max-w-[1140px] px-4 pt-4 text-sm text-amber-700 dark:text-amber-400">
+              Could not refresh project proposals.
+            </p>
+          )}
+          {activeView === 'home' ? (
+            <HomeContinuityView
+              pages={pages}
+              proposals={visibleProposals}
+              currentUserName={authUser?.displayName ?? engine.displayName}
+              lastActiveProjectId={activePage ? resolveOwningProjectId(activePage.id, pages) : null}
+              lastActivePageId={activePage?.id ?? null}
+              onOpenPage={openWorkspacePage}
+              onOpenProjectsDirectory={() => setActiveView('projects')}
+              onCreateProject={createProject}
+              onRefreshProposals={proposalViewerId ? () => setProposalRefreshTick((tick) => tick + 1) : undefined}
+            />
+          ) : activeView === 'projects' ? (
+            <ProjectsDirectoryView
+              pages={pages}
+              proposals={visibleProposals}
+              onOpenPage={openWorkspacePage}
+              onCreateProject={createProject}
+            />
+          ) : activeView === 'agent-board' ? (
             <AgentBoardView
               pages={engine.workspace.pages}
               wsEventTick={engine.agentBoardEventTick}

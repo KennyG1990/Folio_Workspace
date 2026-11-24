@@ -17,7 +17,7 @@ interface ProjectsDirectoryViewProps {
   proposals: ChangeProposalItem[];
   onOpenPage: (pageId: string, projectId?: string | null) => void;
   onCreateProject: () => void;
-  onLoadSampleProjects: () => void;
+  onLoadSampleProjects?: () => void;
 }
 
 export function ProjectsDirectoryView({
@@ -153,7 +153,8 @@ export function ProjectsDirectoryView({
             <span>No active projects yet</span>
           </div>
           <p className="mt-1.5 max-w-lg text-xs leading-relaxed text-[#5A5852] dark:text-[#A5A4A0]">
-            Create a blank project to define an outcome and next action, or load the sample continuity projects to explore evidence verification and proposal reviews.
+            Create a blank project to define an outcome and next action.
+            {onLoadSampleProjects && ' Load sample projects to explore evidence and proposal reviews.'}
           </p>
           <div className="mt-4 flex flex-wrap items-center gap-2.5">
             <button
@@ -164,14 +165,14 @@ export function ProjectsDirectoryView({
               <Plus className="h-3.5 w-3.5" />
               Create Project
             </button>
-            <button
+            {onLoadSampleProjects && <button
               type="button"
               onClick={onLoadSampleProjects}
               className="inline-flex h-8 items-center gap-1.5 rounded-md border border-black/[0.12] bg-white px-3.5 text-xs font-medium text-[#37352F] whitespace-nowrap shrink-0 hover:bg-black/[0.04] dark:border-white/[0.14] dark:bg-[#262626] dark:text-[#E6E5E1]"
             >
               <Sparkles className="h-3.5 w-3.5 text-[#2383E2]" />
               Load Sample Projects
-            </button>
+            </button>}
           </div>
         </div>
       ) : filtered.length === 0 ? (
