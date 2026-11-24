@@ -3,6 +3,7 @@ import {
   BookMarked,
   BookOpen,
   Bot,
+  CalendarDays,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -11,6 +12,7 @@ import {
   FilePlus2,
   GitBranch,
   LayoutTemplate,
+  Lock,
   LogIn,
   LogOut,
   MoreHorizontal,
@@ -21,6 +23,7 @@ import {
   RotateCcw,
   Search,
   Settings,
+  Shapes,
   Shield,
   Sliders,
   Star,
@@ -31,6 +34,9 @@ import {
 } from 'lucide-react';
 import type { AuthUserProfile, NotionPage, SyncStatus } from '../types/notion';
 import { pageToMarkdown } from '../lib/markdown';
+import { collectWorkspaceTagStats, filterPagesByTag } from '../lib/pageTags';
+import { TagCloud } from './TagCloud';
+import { PWAInstallButton } from './PWAInstallBanner';
 
 interface SidebarProps {
   workspaceName: string;
@@ -38,6 +44,8 @@ interface SidebarProps {
   activePageId: string;
   activeView:
     | 'page'
+    | 'daily-notes'
+    | 'typed-objects'
     | 'knowledge-graph'
     | 'llm-wiki'
     | 'notebooklm'
@@ -55,6 +63,8 @@ interface SidebarProps {
   onCloseMobile: () => void;
   onToggleCollapse: () => void;
   onSelectPage: (id: string) => void;
+  onSelectDailyNotes: () => void;
+  onSelectTypedObjects: () => void;
   onSelectKnowledgeGraph: () => void;
   onSelectLlmWiki: () => void;
   onSelectNotebookLm: () => void;
@@ -93,6 +103,8 @@ export function Sidebar({
   onCloseMobile,
   onToggleCollapse,
   onSelectPage,
+  onSelectDailyNotes,
+  onSelectTypedObjects,
   onSelectKnowledgeGraph,
   onSelectLlmWiki,
   onSelectNotebookLm,
@@ -123,6 +135,7 @@ export function Sidebar({
   });
   const [menuPageId, setMenuPageId] = useState<string | null>(null);
   const [showTrash, setShowTrash] = useState(false);
+  const [selectedTag, setSelectedTag] = useState<string | null>(null);
 
   const visiblePages = useMemo(
     () =>
@@ -130,6 +143,13 @@ export function Sidebar({
         .filter((p) => !p.isTrashed)
         .sort((a, b) => (a.order < b.order ? -1 : a.order > b.order ? 1 : a.createdAt - b.createdAt)),
     [pages]
+  );
+
+  const tagStats = useMemo(() => collectWorkspaceTagStats(pages), [pages]);
+
+  const tagFilteredPages = useMemo(
+    () => (selectedTag ? filterPagesByTag(visiblePages, selectedTag) : []),
+    [visiblePages, selectedTag]
   );
 
   const favoritePages = useMemo(
@@ -205,6 +225,12 @@ export function Sidebar({
           >
             <span className="shrink-0 text-[15px] leading-none">{page.icon}</span>
             <span className="truncate">{page.title || 'Untitled'}</span>
+            {page.isReadOnly && (
+              <Lock
+                aria-label="Read-only page"
+                className="h-3 w-3 shrink-0 text-[#9B9A97]"
+              />
+            )}
           </button>
 
           <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex focus-within:flex">
@@ -365,6 +391,40 @@ export function Sidebar({
               Quick Capture
             </span>
             <kbd className="font-mono text-[10.5px] text-[#787774] dark:text-[#8E8D89]">⌘⇧N</kbd>
+          </button>
+
+          <button
+            type="button"
+            data-testid="sidebar-daily-notes-btn"
+            onClick={() => {
+              onSelectDailyNotes();
+              onCloseMobile();
+            }}
+            className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13.5px] transition-colors ${
+              activeView === 'daily-notes'
+                ? 'bg-black/[0.08] font-medium text-[#37352F] dark:bg-white/[0.1] dark:text-white'
+                : 'text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white'
+            }`}
+          >
+            <CalendarDays className="h-4 w-4 text-[#2383E2]" />
+            Daily Notes
+          </button>
+
+          <button
+            type="button"
+            data-testid="sidebar-typed-objects-btn"
+            onClick={() => {
+              onSelectTypedObjects();
+              onCloseMobile();
+            }}
+            className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13.5px] transition-colors ${
+              activeView === 'typed-objects'
+                ? 'bg-black/[0.08] font-medium text-[#37352F] dark:bg-white/[0.1] dark:text-white'
+                : 'text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white'
+            }`}
+          >
+            <Shapes className="h-4 w-4 text-[#0F7B6C] dark:text-[#4DAB9A]" />
+            Typed Objects
           </button>
 
           <button
@@ -605,10 +665,16 @@ export function Sidebar({
             </div>
           )}
 
+          <TagCloud
+            tagStats={tagStats}
+            selectedTag={selectedTag}
+            onSelectTag={setSelectedTag}
+          />
+
           <div>
             <div className="flex items-center justify-between px-2.5 pb-1">
               <span className="text-[11px] font-semibold text-[#787774] dark:text-[#8E8D89]">
-                Private Workspace
+                {selectedTag ? `Tagged #${selectedTag} (${tagFilteredPages.length})` : 'Private Workspace'}
               </span>
               <button
                 type="button"
@@ -619,9 +685,45 @@ export function Sidebar({
                 <Plus className="h-3.5 w-3.5" />
               </button>
             </div>
-            <div className="space-y-0.5">
-              {(childrenMap.__root__ ?? []).map((page) => renderPageNode(page, 0))}
-            </div>
+            {selectedTag ? (
+              <div data-testid="sidebar-tag-filtered-list" className="space-y-0.5">
+                {tagFilteredPages.length === 0 ? (
+                  <p className="px-2.5 py-2 text-xs text-[#787774]">
+                    No pages tagged #{selectedTag}.
+                  </p>
+                ) : (
+                  tagFilteredPages.map((page) => {
+                    const isActive = activeView === 'page' && activePageId === page.id;
+                    return (
+                      <button
+                        key={`tag_${page.id}`}
+                        type="button"
+                        data-testid={`sidebar-filtered-page-${page.id}`}
+                        onClick={() => {
+                          onSelectPage(page.id);
+                          onCloseMobile();
+                        }}
+                        className={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[13.5px] transition-colors ${
+                          isActive
+                            ? 'bg-black/[0.07] font-medium text-[#37352F] dark:bg-white/[0.09] dark:text-white'
+                            : 'text-[#5A5852] hover:bg-black/[0.045] dark:text-[#A5A4A0] dark:hover:bg-white/[0.05]'
+                        }`}
+                      >
+                        <span className="shrink-0 text-[15px] leading-none">{page.icon}</span>
+                        <span className="min-w-0 flex-1 truncate">{page.title || 'Untitled'}</span>
+                        {page.isReadOnly && (
+                          <Lock aria-label="Read-only page" className="h-3 w-3 shrink-0 text-[#9B9A97]" />
+                        )}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            ) : (
+              <div className="space-y-0.5">
+                {(childrenMap.__root__ ?? []).map((page) => renderPageNode(page, 0))}
+              </div>
+            )}
           </div>
 
           <div className="mt-4 space-y-0.5 border-t border-black/[0.06] pt-3 dark:border-white/[0.07]">
@@ -736,6 +838,7 @@ export function Sidebar({
               </button>
             )
           )}
+          <PWAInstallButton />
           <button
             type="button"
             data-testid="sidebar-onboarding-btn"

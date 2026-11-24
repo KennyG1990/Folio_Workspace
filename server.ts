@@ -119,6 +119,7 @@ import {
   seedDefaultEnterpriseToolkit,
   updateClerkPolicy,
   updateStorageBackendConfig,
+  verifyEncryptedDatabaseBundle,
   type EncryptedDatabaseBundle,
 } from './src/server/enterpriseEngine';
 import {
@@ -547,7 +548,7 @@ async function bootstrapServer() {
   app.set('trust proxy', 1);
   app.use(
     express.json({
-      limit: '8mb',
+      limit: '16mb',
       verify: (req, _res, buf) => {
         (req as Request & { rawBody?: string }).rawBody = buf.toString('utf8');
       },
@@ -789,7 +790,7 @@ async function bootstrapServer() {
     deviceId: z.string().min(1).max(64),
     keyVersion: z.number().int().min(1),
     iv: z.string().min(8).max(128),
-    ciphertext: z.string().min(12).max(2_000_000),
+    ciphertext: z.string().min(12).max(12_000_000),
     deleted: z.boolean().default(false),
   });
 
@@ -973,12 +974,13 @@ async function bootstrapServer() {
       icon: z.string().max(16).default('📄'),
       pageType: z.enum(['page', 'database']).default('page'),
       parentId: z.string().nullable().optional(),
-      markdown: z.string().max(500_000),
-      dbJson: z.string().nullable().optional(),
+      markdown: z.string().max(4_000_000),
+      dbJson: z.string().max(10_000_000).nullable().optional(),
       tags: z.array(z.string()).default([]),
       mcpExposed: z.literal(true),
       isTrashed: z.literal(false).optional().default(false),
       consentHlc: z.string().max(128).optional(),
+      contentHlc: z.string().max(128).optional(),
     })
     .strict();
 
@@ -1017,9 +1019,17 @@ async function bootstrapServer() {
 
         const decision = shouldAcceptIndexTransition(
           existingConsent
-            ? { mcpExposed: existingConsent.mcpExposed, lastHlc: existingConsent.lastHlc }
+            ? {
+                mcpExposed: existingConsent.mcpExposed,
+                lastHlc: existingConsent.lastHlc,
+                lastContentHlc: existingConsent.lastContentHlc,
+              }
             : null,
-          { mcpExposed: p.mcpExposed, consentHlc: p.consentHlc }
+          {
+            mcpExposed: p.mcpExposed,
+            consentHlc: p.consentHlc,
+            contentHlc: p.mcpExposed ? p.contentHlc : undefined,
+          }
         );
 
         if (!decision.accept) {
@@ -1057,6 +1067,7 @@ async function bootstrapServer() {
             update: {
               mcpExposed: true,
               lastHlc: decision.nextHlc,
+              lastContentHlc: decision.nextContentHlc,
               revokedAt: null,
             },
             create: {
@@ -1064,6 +1075,7 @@ async function bootstrapServer() {
               workspaceId: 'default',
               mcpExposed: true,
               lastHlc: decision.nextHlc,
+              lastContentHlc: decision.nextContentHlc,
               revokedAt: null,
             },
           });
@@ -1077,6 +1089,7 @@ async function bootstrapServer() {
             update: {
               mcpExposed: false,
               lastHlc: decision.nextHlc,
+              lastContentHlc: null,
               revokedAt: new Date(),
             },
             create: {
@@ -1084,6 +1097,7 @@ async function bootstrapServer() {
               workspaceId: 'default',
               mcpExposed: false,
               lastHlc: decision.nextHlc,
+              lastContentHlc: null,
               revokedAt: new Date(),
             },
           });
@@ -5503,6 +5517,16 @@ async function bootstrapServer() {
     res.json({ bundle });
   });
 
+  app.post('/api/storage/verify-bundle', adminLockGuard, async (req, res) => {
+    try {
+      const bundle = req.body?.bundle as EncryptedDatabaseBundle;
+      const report = verifyEncryptedDatabaseBundle(bundle);
+      res.json({ report });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Backup verification failed' });
+    }
+  });
+
   app.post('/api/storage/import', adminLockGuard, async (req, res) => {
     try {
       const bundle = req.body?.bundle as EncryptedDatabaseBundle;
@@ -6121,14 +6145,31 @@ async function bootstrapServer() {
   });
 
   app.post('/api/pages/:pageId/versions', async (req, res) => {
-    const schema = z.object({
+    const encryptedSchema = z.object({
+      snapshotMode: z.literal('encrypted_full'),
+      triggerKind: z.enum(['auto', 'manual', 'pre_restore', 'pre_trash']).optional().default('manual'),
+      icon: z.string().max(16).optional(),
+      authorName: z.string().max(60).optional(),
+      reason: z.string().max(120).optional(),
+      encryptedPayload: z.string().min(16).max(2_000_000),
+      payloadIv: z.string().min(8).max(128),
+      keyVersion: z.number().int().min(1).max(1000).optional(),
+      contentHash: z.string().regex(/^[a-f0-9]{16,64}$/i),
+      pageType: z.enum(['page', 'database']).optional(),
+      blockCount: z.number().int().min(0).max(50_000).optional(),
+      rowCount: z.number().int().min(0).max(50_000).optional(),
+    });
+    const legacySchema = z.object({
+      snapshotMode: z.literal('plaintext_markdown').optional().default('plaintext_markdown'),
+      triggerKind: z.enum(['auto', 'manual', 'pre_restore', 'pre_trash']).optional().default('manual'),
       title: z.string().max(240),
       icon: z.string().max(16).optional(),
       markdown: z.string().max(250_000),
       authorName: z.string().max(60).optional(),
       reason: z.string().max(120).optional(),
     });
-    const parsed = schema.safeParse(req.body);
+
+    const parsed = z.union([encryptedSchema, legacySchema]).safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid version snapshot payload' });
       return;

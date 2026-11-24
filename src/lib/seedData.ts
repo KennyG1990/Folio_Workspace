@@ -51,7 +51,7 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
     return res.hlc;
   };
 
-  const pageOrder = generateSequentialOrderKeys(6);
+  const pageOrder = generateSequentialOrderKeys(7);
   const dbRowOrders = generateSequentialOrderKeys(6);
 
   const roadmapDb: NotionDatabase = {
@@ -81,6 +81,7 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
       { id: 'prop_owner', name: 'Owner', type: 'person', width: 120 },
       { id: 'prop_due', name: 'Target Date', type: 'date', width: 125 },
       { id: 'prop_points', name: 'Effort', type: 'number', width: 85 },
+      { id: 'prop_internal_cost', name: 'Internal Cost ($)', type: 'number', format: 'currency', sensitive: true, width: 135 },
       { id: 'prop_e2ee', name: 'Verified', type: 'checkbox', width: 85 },
     ],
     rows: {
@@ -96,6 +97,7 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
           prop_owner: 'Elena M.',
           prop_due: '2026-11-10',
           prop_points: 8,
+          prop_internal_cost: 24000,
           prop_e2ee: true,
         },
       },
@@ -111,6 +113,7 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
           prop_owner: 'Marcus T.',
           prop_due: '2026-11-15',
           prop_points: 13,
+          prop_internal_cost: 39000,
           prop_e2ee: true,
         },
       },
@@ -126,6 +129,7 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
           prop_owner: 'Priya K.',
           prop_due: '2026-11-28',
           prop_points: 5,
+          prop_internal_cost: 15000,
           prop_e2ee: true,
         },
       },
@@ -140,6 +144,7 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
           prop_owner: 'Elena M.',
           prop_due: '2026-12-02',
           prop_points: 5,
+          prop_internal_cost: 16500,
           prop_e2ee: false,
         },
       },
@@ -154,6 +159,7 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
           prop_owner: 'Devon R.',
           prop_due: '2026-11-18',
           prop_points: 3,
+          prop_internal_cost: 9000,
           prop_e2ee: true,
         },
       },
@@ -168,7 +174,113 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
           prop_owner: 'Marcus T.',
           prop_due: '2026-12-12',
           prop_points: 5,
+          prop_internal_cost: 14500,
           prop_e2ee: false,
+        },
+      },
+    },
+  };
+
+  const sprintRowOrders = generateSequentialOrderKeys(3);
+  const sprintsDb: NotionDatabase = {
+    id: 'db_sprints',
+    title: 'Sprint Execution',
+    icon: '⚡',
+    description: 'Cross-database relations, multi-hop rollups, formulas, and one-click conditional action buttons.',
+    defaultView: 'table',
+    groupByPropertyId: 'sp_status',
+    hlc: nextHlc(),
+    properties: [
+      { id: 'sp_title', name: 'Sprint', type: 'title', width: 195 },
+      {
+        id: 'sp_status',
+        name: 'Status',
+        type: 'status',
+        options: ['Planned', 'Active', 'Completed'],
+        width: 110,
+      },
+      { id: 'sp_lead', name: 'Lead', type: 'person', width: 95 },
+      {
+        id: 'sp_milestones',
+        name: 'Milestones',
+        type: 'relation',
+        relationDatabasePageId: 'page_roadmap',
+        width: 205,
+      },
+      {
+        id: 'sp_total_effort',
+        name: 'Total Effort',
+        type: 'rollup',
+        rollupRelationPropId: 'sp_milestones',
+        rollupTargetPropId: 'prop_points',
+        rollupAggregation: 'sum',
+        format: 'number',
+        width: 95,
+      },
+      {
+        id: 'sp_done_pct',
+        name: 'Verified %',
+        type: 'rollup',
+        rollupRelationPropId: 'sp_milestones',
+        rollupTargetPropId: 'prop_e2ee',
+        rollupAggregation: 'percent_checked',
+        format: 'percent',
+        width: 90,
+      },
+      {
+        id: 'sp_velocity',
+        name: 'Velocity',
+        type: 'formula',
+        formula: 'round(prop("Total Effort") * 10, 0)',
+        format: 'number',
+        width: 95,
+      },
+      {
+        id: 'sp_action',
+        name: 'Action',
+        type: 'button',
+        buttonConfig: {
+          label: 'Complete Sprint',
+          style: 'emerald',
+          condition: { operator: 'not_equals', propId: 'sp_status', value: 'Completed' },
+          actions: [{ kind: 'set_row_property', propId: 'sp_status', value: 'Completed' }],
+          elseActions: [{ kind: 'set_row_property', propId: 'sp_status', value: 'Active' }],
+        },
+        width: 135,
+      },
+    ],
+    rows: {
+      sp_row_1: {
+        id: 'sp_row_1',
+        order: sprintRowOrders[0],
+        hlc: nextHlc(),
+        properties: {
+          sp_title: 'Sprint 42 · Vault & CRDT Core',
+          sp_status: 'Completed',
+          sp_lead: 'Elena M.',
+          sp_milestones: ['row_1', 'row_2', 'row_5'],
+        },
+      },
+      sp_row_2: {
+        id: 'sp_row_2',
+        order: sprintRowOrders[1],
+        hlc: nextHlc(),
+        properties: {
+          sp_title: 'Sprint 43 · Agent Consent & MCP',
+          sp_status: 'Active',
+          sp_lead: 'Priya K.',
+          sp_milestones: ['row_3', 'row_4'],
+        },
+      },
+      sp_row_3: {
+        id: 'sp_row_3',
+        order: sprintRowOrders[2],
+        hlc: nextHlc(),
+        properties: {
+          sp_title: 'Sprint 44 · Outbound Automation',
+          sp_status: 'Planned',
+          sp_lead: 'Marcus T.',
+          sp_milestones: ['row_6'],
         },
       },
     },
@@ -185,6 +297,7 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
       isFavorite: true,
       isTrashed: false,
       mcpExposed: true,
+      mcpConsentHlc: nextHlc(),
       tags: ['Architecture', 'Handbook'],
       style: { font: 'sans', smallText: false, fullWidth: false },
       order: pageOrder[0],
@@ -256,6 +369,20 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
               'By default, private pages stay 100% encrypted ciphertext inside SQLite. When you toggle "Agent Access" on a page, an explicit scoped projection is indexed so your authorized Codex, ChatGPT, Claude, or Custom Routing OAuth tokens can read or append Markdown without ever exposing your private vault key.',
           },
           {
+            type: 'synced_block',
+            syncGroupId: 'sync_release_guardrails',
+            content:
+              'Release Invariant: Private pages send ID-only consent clocks on revocation; sensitive columns are stripped in browser memory before AES-256-GCM snapshot encryption.',
+          },
+          {
+            type: 'columns',
+            content: '',
+            columns: [
+              { id: 'col_w1', content: 'Local-First CRDTs\nZero-latency offline edits with monotonic Hybrid Logical Clocks.' },
+              { id: 'col_w2', content: 'Zero-Knowledge Sharing\nMask sensitive database columns in memory before encrypting links.' },
+            ],
+          },
+          {
             type: 'code',
             language: 'json',
             content: `{\n  "mcpServers": {\n    "folio": {\n      "url": "http://localhost:3000/api/mcp",\n      "headers": { "Authorization": "Bearer fl_live_..." }\n    }\n  }\n}`,
@@ -276,6 +403,7 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
       isFavorite: true,
       isTrashed: false,
       mcpExposed: true,
+      mcpConsentHlc: nextHlc(),
       tags: ['Engineering', 'Q4'],
       style: { font: 'sans', smallText: false, fullWidth: true },
       order: pageOrder[1],
@@ -303,9 +431,17 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
       cover: COVER_GALLERY[2].url,
       parentId: 'page_welcome',
       pageType: 'page',
+      objectType: 'decision',
+      objectProperties: {
+        status: 'Accepted',
+        deciders: 'Core Architecture Group',
+        effectiveDate: '2026-11-15',
+        impact: 'High',
+      },
       isFavorite: false,
       isTrashed: false,
       mcpExposed: true,
+      mcpConsentHlc: nextHlc(),
       tags: ['RFC', 'Distributed Systems'],
       style: { font: 'serif', smallText: false, fullWidth: false },
       order: pageOrder[2],
@@ -350,6 +486,12 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
             content: 'Back to [[Workspace Home]]',
           },
           {
+            type: 'synced_block',
+            syncGroupId: 'sync_release_guardrails',
+            content:
+              'Release Invariant: Private pages send ID-only consent clocks on revocation; sensitive columns are stripped in browser memory before AES-256-GCM snapshot encryption.',
+          },
+          {
             type: 'bulleted_list',
             content: 'Track implementation progress in [[Product Roadmap]]',
           },
@@ -366,9 +508,17 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
       cover: null,
       parentId: null,
       pageType: 'page',
+      objectType: 'meeting',
+      objectProperties: {
+        date: '2026-11-23',
+        attendees: 'Elena M., Marcus T., Priya K.',
+        facilitator: 'Elena M.',
+        outcome: 'Aligned',
+      },
       isFavorite: false,
       isTrashed: false,
       mcpExposed: true,
+      mcpConsentHlc: nextHlc(),
       tags: ['Team', 'Sync'],
       style: { font: 'sans', smallText: false, fullWidth: false },
       order: pageOrder[3],
@@ -459,6 +609,81 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
         nextHlc
       ),
     },
+
+    page_sprints: {
+      id: 'page_sprints',
+      title: 'Sprint Execution',
+      icon: '⚡',
+      cover: null,
+      parentId: null,
+      pageType: 'database',
+      objectType: 'project',
+      objectProperties: {
+        owner: 'Priya K.',
+        status: 'Active Build',
+        targetDate: '2026-12-05',
+        horizon: 'Q4 2026',
+      },
+      isFavorite: true,
+      isTrashed: false,
+      mcpExposed: true,
+      mcpConsentHlc: nextHlc(),
+      tags: ['Engineering', 'Sprints'],
+      style: { font: 'sans', smallText: false, fullWidth: true },
+      order: pageOrder[5],
+      createdAt: SEED_TS + 5000,
+      updatedAt: SEED_TS + 5000,
+      hlc: nextHlc(),
+      blocks: makeBlocks(
+        [
+          {
+            type: 'paragraph',
+            content:
+              'Cross-database execution board linked directly to [[Product Roadmap]]. Rollups sum milestone effort and verification rate automatically; click **Complete Sprint** to run conditional row rules.',
+          },
+        ],
+        'sprints',
+        nextHlc
+      ),
+      database: sprintsDb,
+    },
+
+    page_person_elena: {
+      id: 'page_person_elena',
+      title: 'Elena Rostova',
+      icon: '👤',
+      cover: null,
+      parentId: null,
+      pageType: 'page',
+      objectType: 'person',
+      objectProperties: {
+        role: 'Principal Cryptography Engineer',
+        organization: 'Folio Core Systems',
+        email: 'elena@folio.local',
+        timezone: 'UTC-08:00 (PST)',
+      },
+      isFavorite: false,
+      isTrashed: false,
+      mcpExposed: true,
+      mcpConsentHlc: nextHlc(),
+      tags: ['Team', 'Zero-Knowledge'],
+      style: { font: 'sans', smallText: false, fullWidth: false },
+      order: pageOrder[6],
+      createdAt: SEED_TS + 6000,
+      updatedAt: SEED_TS + 6000,
+      hlc: nextHlc(),
+      blocks: makeBlocks(
+        [
+          {
+            type: 'paragraph',
+            content:
+              'Leads client-side AES-256-GCM vault encryption, dedicated consent clocks (`mcpConsentHlc`), and property-masked zero-knowledge snapshots across [[Product Roadmap]] and [[Sprint Execution]].',
+          },
+        ],
+        'person_elena',
+        nextHlc
+      ),
+    },
   };
 
   return {
@@ -509,7 +734,7 @@ function buildInvestmentPortfolioDatabase(hlc: string): NotionDatabase {
         width: 135,
       },
       { id: 'prop_shares', name: 'Shares', type: 'number', format: 'number', width: 90 },
-      { id: 'prop_avg_cost', name: 'Avg Cost', type: 'number', format: 'currency', width: 105 },
+      { id: 'prop_avg_cost', name: 'Avg Cost', type: 'number', format: 'currency', sensitive: true, width: 105 },
       { id: 'prop_price', name: 'Current Price', type: 'number', format: 'currency', width: 115 },
       { id: 'prop_target_wt', name: 'Target Weight %', type: 'number', format: 'percent', width: 120 },
       {
@@ -518,6 +743,7 @@ function buildInvestmentPortfolioDatabase(hlc: string): NotionDatabase {
         type: 'formula',
         formula: 'round(prop("Shares") * prop("Avg Cost"), 2)',
         format: 'currency',
+        sensitive: true,
         width: 120,
       },
       {

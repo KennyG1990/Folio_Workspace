@@ -112,9 +112,11 @@ export function generateOrderKey(prev?: string | null, next?: string | null): st
 
   let result = '';
   let i = 0;
+  let divergedBelowB = !b;
+
   while (true) {
     const lo = i < a.length ? charToDigit(a[i]) : 0;
-    const hi = b ? (i < b.length ? charToDigit(b[i]) : 0) : BASE;
+    const hi = divergedBelowB ? BASE : i < b.length ? charToDigit(b[i]) : 0;
 
     if (hi - lo > 1) {
       const mid = Math.floor((lo + hi) / 2);
@@ -123,23 +125,51 @@ export function generateOrderKey(prev?: string | null, next?: string | null): st
     }
 
     result += ALPHABET[lo];
+    if (!divergedBelowB && lo < hi) {
+      divergedBelowB = true;
+    }
     i += 1;
 
-    if (i > 48) {
-      return `${a}V`;
+    if (i > 64) {
+      return `${result}V`;
     }
   }
 }
 
-export function generateSequentialOrderKeys(count: number): string[] {
+export function generateSequentialOrderKeys(
+  count: number,
+  startAfter: string | null = null
+): string[] {
   const keys: string[] = [];
-  let prev: string | null = null;
+  let prev: string | null = startAfter;
   for (let i = 0; i < count; i += 1) {
     const key = generateOrderKey(prev, null);
     keys.push(key);
     prev = key;
   }
   return keys;
+}
+
+/**
+ * Computes the exact target index and CRDT fractional-index `order` key
+ * when dragging `activeId` onto `overId` inside an ordered block list.
+ */
+export function computeBlockMoveOrderKey(
+  orderedBlocks: readonly NotionBlock[],
+  activeId: string,
+  overId: string
+): { targetIndex: number; order: string } | null {
+  if (!activeId || !overId || activeId === overId) return null;
+  const oldIndex = orderedBlocks.findIndex((b) => b.id === activeId);
+  const newIndex = orderedBlocks.findIndex((b) => b.id === overId);
+  if (oldIndex === -1 || newIndex === -1 || oldIndex === newIndex) return null;
+
+  const remaining = orderedBlocks.filter((b) => b.id !== activeId);
+  const clamped = Math.max(0, Math.min(remaining.length, newIndex));
+  const prevOrder = clamped > 0 ? remaining[clamped - 1].order : null;
+  const nextOrder = clamped < remaining.length ? remaining[clamped].order : null;
+  const order = generateOrderKey(prevOrder, nextOrder);
+  return { targetIndex: clamped, order };
 }
 
 /**
@@ -216,20 +246,57 @@ function cloneDatabase(db: NotionDatabase): NotionDatabase {
   };
 }
 
+/**
+ * Resolves `(mcpExposed, mcpConsentHlc)` as an independent LWW register so an
+ * ordinary content edit (`page.hlc`) on an offline replica can NEVER overwrite
+ * a newer consent revocation (`mcpConsentHlc`). Ties break fail-closed (`false`).
+ */
+export function mergeMcpConsent(
+  local: Pick<NotionPage, 'mcpExposed' | 'mcpConsentHlc'>,
+  remote: Pick<NotionPage, 'mcpExposed' | 'mcpConsentHlc'>
+): { mcpExposed: boolean; mcpConsentHlc?: string } {
+  const lHlc = local.mcpConsentHlc?.trim() || undefined;
+  const rHlc = remote.mcpConsentHlc?.trim() || undefined;
+
+  if (lHlc && rHlc) {
+    const cmp = compareHlc(lHlc, rHlc);
+    if (cmp > 0) return { mcpExposed: local.mcpExposed, mcpConsentHlc: lHlc };
+    if (cmp < 0) return { mcpExposed: remote.mcpExposed, mcpConsentHlc: rHlc };
+    return { mcpExposed: Boolean(local.mcpExposed && remote.mcpExposed), mcpConsentHlc: lHlc };
+  }
+  if (lHlc && !rHlc) {
+    return { mcpExposed: local.mcpExposed, mcpConsentHlc: lHlc };
+  }
+  if (!lHlc && rHlc) {
+    return { mcpExposed: remote.mcpExposed, mcpConsentHlc: rHlc };
+  }
+  return { mcpExposed: Boolean(local.mcpExposed && remote.mcpExposed) };
+}
+
 export function mergePage(local: NotionPage | undefined, remote: NotionPage): NotionPage {
   if (!local) {
     return {
       ...remote,
       tags: [...remote.tags],
       style: { ...remote.style },
+      objectProperties: remote.objectProperties ? { ...remote.objectProperties } : undefined,
+      canvasStrokes: remote.canvasStrokes ? remote.canvasStrokes.map((s) => ({ ...s, points: [...s.points] })) : undefined,
       blocks: Object.fromEntries(
-        Object.entries(remote.blocks).map(([k, v]) => [k, { ...v }])
+        Object.entries(remote.blocks).map(([k, v]) => [
+          k,
+          {
+            ...v,
+            columns: v.columns ? v.columns.map((c) => ({ ...c })) : undefined,
+            sketchStrokes: v.sketchStrokes ? v.sketchStrokes.map((s) => ({ ...s, points: [...s.points] })) : undefined,
+          },
+        ])
       ),
       database: remote.database ? cloneDatabase(remote.database) : undefined,
     };
   }
 
   const metaWinner = compareHlc(local.hlc, remote.hlc) >= 0 ? local : remote;
+  const consentWinner = mergeMcpConsent(local, remote);
 
   const mergedBlocks: Record<string, NotionBlock> = {};
   const blockIds = new Set([...Object.keys(local.blocks), ...Object.keys(remote.blocks)]);
@@ -245,12 +312,32 @@ export function mergePage(local: NotionPage | undefined, remote: NotionPage): No
     }
   }
 
+  // Merge canvas freehand strokes by stroke ID + HLC
+  let mergedStrokes = metaWinner.canvasStrokes;
+  if (local.canvasStrokes || remote.canvasStrokes) {
+    const strokeMap = new Map<string, NonNullable<NotionPage['canvasStrokes']>[number]>();
+    for (const s of local.canvasStrokes ?? []) {
+      strokeMap.set(s.id, { ...s, points: [...s.points] });
+    }
+    for (const s of remote.canvasStrokes ?? []) {
+      const existing = strokeMap.get(s.id);
+      if (!existing || compareHlc(s.hlc, existing.hlc) > 0) {
+        strokeMap.set(s.id, { ...s, points: [...s.points] });
+      }
+    }
+    mergedStrokes = Array.from(strokeMap.values());
+  }
+
   const maxHlc = compareHlc(local.hlc, remote.hlc) >= 0 ? local.hlc : remote.hlc;
 
   return {
     ...metaWinner,
+    mcpExposed: consentWinner.mcpExposed,
+    ...(consentWinner.mcpConsentHlc ? { mcpConsentHlc: consentWinner.mcpConsentHlc } : { mcpConsentHlc: undefined }),
     tags: [...metaWinner.tags],
     style: { ...metaWinner.style },
+    objectProperties: metaWinner.objectProperties ? { ...metaWinner.objectProperties } : undefined,
+    canvasStrokes: mergedStrokes,
     blocks: mergedBlocks,
     database: mergeDatabase(local.database, remote.database),
     updatedAt: Math.max(local.updatedAt, remote.updatedAt),

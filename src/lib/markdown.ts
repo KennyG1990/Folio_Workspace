@@ -177,6 +177,25 @@ export function pageToMarkdown(page: NotionPage): string {
           lines.push(`### ${page.database.title}\n\n${databaseToMarkdownTable(page.database)}`);
         }
         break;
+      case 'columns':
+        if (block.columns && block.columns.length > 0) {
+          const colMd = block.columns
+            .map((col, idx) => `#### ${col.title || `Column ${idx + 1}`}\n\n${col.content}`)
+            .join('\n\n');
+          lines.push(colMd);
+        } else {
+          lines.push(block.content);
+        }
+        break;
+      case 'synced_block':
+        lines.push(`> [Synced Block] ${block.content}`);
+        break;
+      case 'button':
+        lines.push(`[Action: ${block.buttonConfig?.label || block.content || 'Run Action'}]`);
+        break;
+      case 'sketch':
+        lines.push(`> [Sketch · ${(block.sketchStrokes ?? []).length} strokes] ${block.content || ''}`.trim());
+        break;
       case 'paragraph':
       default:
         lines.push(block.content);

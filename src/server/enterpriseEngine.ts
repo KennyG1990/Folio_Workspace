@@ -160,9 +160,16 @@ export async function updateStorageBackendConfig(
 }
 
 export interface EncryptedDatabaseBundle {
-  format: 'folio-encrypted-db-v1';
+  format: 'folio-encrypted-db-v2' | 'folio-encrypted-db-v1';
   exportedAt: string;
   sha256: string;
+  manifest?: {
+    schemaVersion: number;
+    includesVaultMetadata: boolean;
+    excludesSecrets: boolean;
+    excludedTables: string[];
+    tableCounts: Record<string, number>;
+  };
   stats: {
     encryptedRecords: number;
     agentChannels: number;
@@ -170,6 +177,10 @@ export interface EncryptedDatabaseBundle {
     workflows: number;
     githubItems: number;
     triggerRules: number;
+    pageVersionSnapshots?: number;
+    postAttachments?: number;
+    wikiArticles?: number;
+    notebookLmNotebooks?: number;
   };
   cipher: {
     alg: 'AES-256-GCM';
@@ -179,10 +190,45 @@ export interface EncryptedDatabaseBundle {
   };
 }
 
+export interface BundleVerificationReport {
+  valid: boolean;
+  format: 'folio-encrypted-db-v2' | 'folio-encrypted-db-v1';
+  schemaVersion: number;
+  exportedAt: string;
+  verifiedSha256: string;
+  includesVaultMetadata: boolean;
+  excludesSecrets: boolean;
+  tableCounts: Record<string, number>;
+  totalRows: number;
+}
+
+export interface BundleRestoreReport {
+  restoredRecords: number;
+  restoredThreads: number;
+  restoredWorkflows: number;
+  restoredCounts: Record<string, number>;
+  totalRestored: number;
+  verifiedSha256: string;
+  format: 'folio-encrypted-db-v2' | 'folio-encrypted-db-v1';
+}
+
+const EXCLUDED_SECRET_TABLES = [
+  'WorkspaceSecret',
+  'OAuthClient',
+  'OAuthToken',
+  'OAuthAuthCode',
+  'UserAccount',
+  'UserSession',
+  'GitHubConnection',
+  'AntigravityConnection',
+  'NotebookLmEnterpriseConfig',
+];
+
 /**
  * Exports the entire portable Folio database into an AES-256-GCM encrypted,
- * SHA-256 integrity-verified bundle ready for Google Drive, VPS, S3, or offline backup.
- * Private WorkspaceSecret keys & OAuth tokens stay strictly on the local server.
+ * SHA-256 integrity-verified v2 bundle with a complete manifest ready for
+ * Google Drive, VPS, S3, offline archive, or clean-database migration.
+ * Server-local secrets, credentials, and active auth sessions are strictly excluded.
  */
 export async function exportEncryptedDatabaseBundle(
   prisma: PrismaClient
@@ -190,7 +236,11 @@ export async function exportEncryptedDatabaseBundle(
   const [
     vault,
     encryptedRecords,
+    crdtOperations,
     agentDocs,
+    agentIndexConsents,
+    pageVersionSnapshots,
+    postAttachments,
     channels,
     threads,
     messages,
@@ -200,10 +250,26 @@ export async function exportEncryptedDatabaseBundle(
     clerkPolicy,
     clerkArchives,
     triggerRules,
+    wikiConfig,
+    wikiRawSources,
+    wikiArticles,
+    wikiLogEntries,
+    notebookLmNotebooks,
+    notebookLmSources,
+    notebookLmArtifacts,
+    notebookLmQueryLogs,
   ] = await Promise.all([
     prisma.workspaceVault.findUnique({ where: { id: 'default' } }),
     prisma.encryptedRecord.findMany({ where: { workspaceId: 'default' } }),
+    prisma.crdtOperation.findMany({
+      where: { workspaceId: 'default' },
+      orderBy: { seq: 'desc' },
+      take: 500,
+    }),
     prisma.agentDocumentIndex.findMany({ where: { workspaceId: 'default' } }),
+    prisma.agentIndexConsent.findMany({ where: { workspaceId: 'default' } }),
+    prisma.pageVersionSnapshot.findMany({ orderBy: { createdAt: 'desc' }, take: 500 }),
+    prisma.postAttachment.findMany({ orderBy: { createdAt: 'desc' }, take: 250 }),
     prisma.agentChannel.findMany(),
     prisma.agentThread.findMany(),
     prisma.agentMessage.findMany(),
@@ -213,14 +279,55 @@ export async function exportEncryptedDatabaseBundle(
     prisma.clerkPolicyConfig.findUnique({ where: { id: 'default' } }),
     prisma.clerkArchiveEntry.findMany({ take: 200, orderBy: { createdAt: 'desc' } }),
     prisma.automationTriggerRule.findMany(),
+    prisma.wikiConfig.findUnique({ where: { id: 'default' } }),
+    prisma.wikiRawSource.findMany(),
+    prisma.wikiArticle.findMany(),
+    prisma.wikiLogEntry.findMany({ take: 300, orderBy: { createdAt: 'desc' } }),
+    prisma.notebookLmNotebook.findMany(),
+    prisma.notebookLmSource.findMany(),
+    prisma.notebookLmArtifact.findMany(),
+    prisma.notebookLmQueryLog.findMany({ take: 250, orderBy: { createdAt: 'desc' } }),
   ]);
 
+  const exportedAt = new Date().toISOString();
+  const tableCounts: Record<string, number> = {
+    vault: vault ? 1 : 0,
+    encryptedRecords: encryptedRecords.length,
+    crdtOperations: crdtOperations.length,
+    agentDocs: agentDocs.length,
+    agentIndexConsents: agentIndexConsents.length,
+    pageVersionSnapshots: pageVersionSnapshots.length,
+    postAttachments: postAttachments.length,
+    channels: channels.length,
+    threads: threads.length,
+    messages: messages.length,
+    workflows: workflows.length,
+    githubItems: githubItems.length,
+    releases: releases.length,
+    clerkPolicy: clerkPolicy ? 1 : 0,
+    clerkArchives: clerkArchives.length,
+    triggerRules: triggerRules.length,
+    wikiConfig: wikiConfig ? 1 : 0,
+    wikiRawSources: wikiRawSources.length,
+    wikiArticles: wikiArticles.length,
+    wikiLogEntries: wikiLogEntries.length,
+    notebookLmNotebooks: notebookLmNotebooks.length,
+    notebookLmSources: notebookLmSources.length,
+    notebookLmArtifacts: notebookLmArtifacts.length,
+    notebookLmQueryLogs: notebookLmQueryLogs.length,
+  };
+
   const rawPayload = JSON.stringify({
-    version: 1,
-    exportedAt: new Date().toISOString(),
+    version: 2,
+    exportedAt,
+    tableCounts,
     vault,
     encryptedRecords,
+    crdtOperations: crdtOperations.reverse(),
     agentDocs,
+    agentIndexConsents,
+    pageVersionSnapshots,
+    postAttachments,
     channels,
     threads,
     messages,
@@ -230,15 +337,30 @@ export async function exportEncryptedDatabaseBundle(
     clerkPolicy,
     clerkArchives,
     triggerRules,
+    wikiConfig,
+    wikiRawSources,
+    wikiArticles,
+    wikiLogEntries,
+    notebookLmNotebooks,
+    notebookLmSources,
+    notebookLmArtifacts,
+    notebookLmQueryLogs,
   });
 
   const sha256 = sha256Hex(rawPayload);
   const enc = encryptSecretValue(rawPayload);
 
   return {
-    format: 'folio-encrypted-db-v1',
-    exportedAt: new Date().toISOString(),
+    format: 'folio-encrypted-db-v2',
+    exportedAt,
     sha256,
+    manifest: {
+      schemaVersion: 2,
+      includesVaultMetadata: Boolean(vault),
+      excludesSecrets: true,
+      excludedTables: EXCLUDED_SECRET_TABLES,
+      tableCounts,
+    },
     stats: {
       encryptedRecords: encryptedRecords.length,
       agentChannels: channels.length,
@@ -246,6 +368,10 @@ export async function exportEncryptedDatabaseBundle(
       workflows: workflows.length,
       githubItems: githubItems.length,
       triggerRules: triggerRules.length,
+      pageVersionSnapshots: pageVersionSnapshots.length,
+      postAttachments: postAttachments.length,
+      wikiArticles: wikiArticles.length,
+      notebookLmNotebooks: notebookLmNotebooks.length,
     },
     cipher: {
       alg: 'AES-256-GCM',
@@ -256,16 +382,21 @@ export async function exportEncryptedDatabaseBundle(
   };
 }
 
-/**
- * Verifies integrity checksum and AES-256-GCM auth tag of an encrypted database bundle,
- * then restores encrypted records and workspace automation metadata non-destructively (upsert).
- */
-export async function importEncryptedDatabaseBundle(
-  prisma: PrismaClient,
-  bundle: EncryptedDatabaseBundle
-): Promise<{ restoredRecords: number; restoredThreads: number; restoredWorkflows: number; verifiedSha256: string }> {
-  if (!bundle || bundle.format !== 'folio-encrypted-db-v1' || !bundle.cipher) {
+function decryptAndValidateBundlePayload(bundle: EncryptedDatabaseBundle): {
+  parsed: Record<string, unknown>;
+  verifiedSha256: string;
+  format: 'folio-encrypted-db-v2' | 'folio-encrypted-db-v1';
+} {
+  if (
+    !bundle ||
+    (bundle.format !== 'folio-encrypted-db-v2' && bundle.format !== 'folio-encrypted-db-v1') ||
+    !bundle.cipher ||
+    bundle.cipher.alg !== 'AES-256-GCM'
+  ) {
     throw new Error('Invalid Folio encrypted database bundle format.');
+  }
+  if (!bundle.sha256 || !/^[a-f0-9]{64}$/i.test(bundle.sha256)) {
+    throw new Error('Integrity check failed: missing or malformed SHA-256 checksum.');
   }
 
   const plaintext = decryptSecretValue({
@@ -278,108 +409,835 @@ export async function importEncryptedDatabaseBundle(
   }
 
   const computedHash = sha256Hex(plaintext);
-  if (bundle.sha256 && computedHash !== bundle.sha256) {
+  if (computedHash !== bundle.sha256) {
     throw new Error('Integrity check failed: SHA-256 checksum mismatch.');
   }
 
-  const parsed = JSON.parse(plaintext) as {
-    encryptedRecords?: Array<{
-      id: string;
-      workspaceId: string;
-      entityType: string;
-      entityId: string;
-      hlc: string;
-      deviceId: string;
-      keyVersion: number;
-      iv: string;
-      ciphertext: string;
-      deleted: boolean;
-    }>;
-    channels?: Array<{ id: string; slug: string; name: string; description: string }>;
-    threads?: Array<Record<string, unknown>>;
-    workflows?: Array<{
-      id: string;
-      slug: string;
-      name: string;
-      description: string;
-      triggerEventsJson: string;
-      yamlSource: string;
-      enabled: boolean;
-    }>;
+  const parsed = JSON.parse(plaintext) as Record<string, unknown>;
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('Corrupted backup payload: decoded JSON is not an object.');
+  }
+
+  return { parsed, verifiedSha256: computedHash, format: bundle.format };
+}
+
+/**
+ * Dry-run verification of an encrypted backup bundle: verifies AES-256-GCM auth tag,
+ * SHA-256 integrity checksum, and table manifest with zero database mutations.
+ */
+export function verifyEncryptedDatabaseBundle(
+  bundle: EncryptedDatabaseBundle
+): BundleVerificationReport {
+  const { parsed, verifiedSha256, format } = decryptAndValidateBundlePayload(bundle);
+  const countArray = (key: string) => (Array.isArray(parsed[key]) ? (parsed[key] as unknown[]).length : 0);
+  const tableCounts: Record<string, number> = {
+    vault: parsed.vault ? 1 : 0,
+    encryptedRecords: countArray('encryptedRecords'),
+    crdtOperations: countArray('crdtOperations'),
+    agentDocs: countArray('agentDocs'),
+    agentIndexConsents: countArray('agentIndexConsents'),
+    pageVersionSnapshots: countArray('pageVersionSnapshots'),
+    postAttachments: countArray('postAttachments'),
+    channels: countArray('channels'),
+    threads: countArray('threads'),
+    messages: countArray('messages'),
+    workflows: countArray('workflows'),
+    githubItems: countArray('githubItems'),
+    releases: countArray('releases'),
+    clerkPolicy: parsed.clerkPolicy ? 1 : 0,
+    clerkArchives: countArray('clerkArchives'),
+    triggerRules: countArray('triggerRules'),
+    wikiConfig: parsed.wikiConfig ? 1 : 0,
+    wikiRawSources: countArray('wikiRawSources'),
+    wikiArticles: countArray('wikiArticles'),
+    wikiLogEntries: countArray('wikiLogEntries'),
+    notebookLmNotebooks: countArray('notebookLmNotebooks'),
+    notebookLmSources: countArray('notebookLmSources'),
+    notebookLmArtifacts: countArray('notebookLmArtifacts'),
+    notebookLmQueryLogs: countArray('notebookLmQueryLogs'),
   };
-
-  let restoredRecords = 0;
-  for (const rec of parsed.encryptedRecords || []) {
-    await prisma.encryptedRecord.upsert({
-      where: {
-        workspaceId_entityType_entityId: {
-          workspaceId: rec.workspaceId || 'default',
-          entityType: rec.entityType || 'page',
-          entityId: rec.entityId,
-        },
-      },
-      update: {
-        hlc: rec.hlc,
-        deviceId: rec.deviceId,
-        keyVersion: rec.keyVersion,
-        iv: rec.iv,
-        ciphertext: rec.ciphertext,
-        deleted: Boolean(rec.deleted),
-      },
-      create: {
-        id: rec.id,
-        workspaceId: rec.workspaceId || 'default',
-        entityType: rec.entityType || 'page',
-        entityId: rec.entityId,
-        hlc: rec.hlc,
-        deviceId: rec.deviceId,
-        keyVersion: rec.keyVersion,
-        iv: rec.iv,
-        ciphertext: rec.ciphertext,
-        deleted: Boolean(rec.deleted),
-      },
-    });
-    restoredRecords += 1;
-  }
-
-  let restoredWorkflows = 0;
-  for (const wf of parsed.workflows || []) {
-    await prisma.folioWorkflow.upsert({
-      where: { slug: wf.slug },
-      update: {
-        name: wf.name,
-        description: wf.description,
-        triggerEventsJson: wf.triggerEventsJson,
-        yamlSource: wf.yamlSource,
-        enabled: wf.enabled,
-      },
-      create: {
-        slug: wf.slug,
-        name: wf.name,
-        description: wf.description,
-        triggerEventsJson: wf.triggerEventsJson,
-        yamlSource: wf.yamlSource,
-        enabled: wf.enabled,
-      },
-    });
-    restoredWorkflows += 1;
-  }
-
-  await prisma.storageBackendConfig.update({
-    where: { id: 'default' },
-    data: {
-      lastSyncAt: new Date(),
-      lastSyncStatus: 'synced',
-      lastChecksum: computedHash.slice(0, 16),
-      lastSyncSummary: `Verified & restored ${restoredRecords} encrypted records and ${restoredWorkflows} workflows.`,
-    },
-  });
+  const totalRows = Object.values(tableCounts).reduce((sum, n) => sum + n, 0);
 
   return {
-    restoredRecords,
-    restoredThreads: (parsed.threads || []).length,
-    restoredWorkflows,
-    verifiedSha256: computedHash,
+    valid: true,
+    format,
+    schemaVersion: Number(parsed.version || (format === 'folio-encrypted-db-v2' ? 2 : 1)),
+    exportedAt: String(parsed.exportedAt || bundle.exportedAt || ''),
+    verifiedSha256,
+    includesVaultMetadata: Boolean(parsed.vault),
+    excludesSecrets: true,
+    tableCounts,
+    totalRows,
+  };
+}
+
+function asDateOrNow(val: unknown): Date {
+  if (typeof val === 'string' || typeof val === 'number') {
+    const d = new Date(val);
+    if (!Number.isNaN(d.getTime())) return d;
+  }
+  return new Date();
+}
+
+function asNullableDate(val: unknown): Date | null {
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'string' || typeof val === 'number') {
+    const d = new Date(val);
+    if (!Number.isNaN(d.getTime())) return d;
+  }
+  return null;
+}
+
+/**
+ * Verifies integrity checksum and AES-256-GCM auth tag of an encrypted database bundle,
+ * then atomically restores ALL portable tables inside a single Prisma transaction.
+ * Supports both folio-encrypted-db-v2 and legacy v1 bundles and works on a clean database.
+ */
+export async function importEncryptedDatabaseBundle(
+  prisma: PrismaClient,
+  bundle: EncryptedDatabaseBundle
+): Promise<BundleRestoreReport> {
+  const { parsed, verifiedSha256, format } = decryptAndValidateBundlePayload(bundle);
+
+  const restoredCounts = await prisma.$transaction(async (tx) => {
+    const counts: Record<string, number> = {
+      vault: 0,
+      encryptedRecords: 0,
+      crdtOperations: 0,
+      agentDocs: 0,
+      agentIndexConsents: 0,
+      pageVersionSnapshots: 0,
+      postAttachments: 0,
+      channels: 0,
+      threads: 0,
+      messages: 0,
+      workflows: 0,
+      githubItems: 0,
+      releases: 0,
+      clerkPolicy: 0,
+      clerkArchives: 0,
+      triggerRules: 0,
+      wikiConfig: 0,
+      wikiRawSources: 0,
+      wikiArticles: 0,
+      wikiLogEntries: 0,
+      notebookLmNotebooks: 0,
+      notebookLmSources: 0,
+      notebookLmArtifacts: 0,
+      notebookLmQueryLogs: 0,
+    };
+
+    // 1. Workspace Vault Metadata (essential for clean-database vault decryption)
+    const vault = parsed.vault as Record<string, unknown> | null | undefined;
+    if (vault && typeof vault.salt === 'string' && typeof vault.keyFingerprint === 'string') {
+      await tx.workspaceVault.upsert({
+        where: { id: String(vault.id || 'default') },
+        update: {
+          name: String(vault.name || 'Folio Workspace'),
+          salt: vault.salt,
+          keyFingerprint: vault.keyFingerprint,
+          keyVersion: Number(vault.keyVersion || 1),
+          verifierIv: typeof vault.verifierIv === 'string' ? vault.verifierIv : null,
+          verifierCipher: typeof vault.verifierCipher === 'string' ? vault.verifierCipher : null,
+        },
+        create: {
+          id: String(vault.id || 'default'),
+          name: String(vault.name || 'Folio Workspace'),
+          salt: vault.salt,
+          keyFingerprint: vault.keyFingerprint,
+          keyVersion: Number(vault.keyVersion || 1),
+          verifierIv: typeof vault.verifierIv === 'string' ? vault.verifierIv : null,
+          verifierCipher: typeof vault.verifierCipher === 'string' ? vault.verifierCipher : null,
+        },
+      });
+      counts.vault = 1;
+    }
+
+    // 2. Encrypted CRDT Page Records
+    for (const rec of (parsed.encryptedRecords as Array<Record<string, unknown>>) || []) {
+      const workspaceId = String(rec.workspaceId || 'default');
+      const entityType = String(rec.entityType || 'page');
+      const entityId = String(rec.entityId || '');
+      if (!entityId) continue;
+      await tx.encryptedRecord.upsert({
+        where: { workspaceId_entityType_entityId: { workspaceId, entityType, entityId } },
+        update: {
+          hlc: String(rec.hlc || ''),
+          deviceId: String(rec.deviceId || 'restored'),
+          keyVersion: Number(rec.keyVersion || 1),
+          iv: String(rec.iv || ''),
+          ciphertext: String(rec.ciphertext || ''),
+          deleted: Boolean(rec.deleted),
+        },
+        create: {
+          id: String(rec.id || `${workspaceId}:${entityType}:${entityId}`),
+          workspaceId,
+          entityType,
+          entityId,
+          hlc: String(rec.hlc || ''),
+          deviceId: String(rec.deviceId || 'restored'),
+          keyVersion: Number(rec.keyVersion || 1),
+          iv: String(rec.iv || ''),
+          ciphertext: String(rec.ciphertext || ''),
+          deleted: Boolean(rec.deleted),
+        },
+      });
+      counts.encryptedRecords += 1;
+    }
+
+    // 3. CRDT Operations Log
+    for (const op of (parsed.crdtOperations as Array<Record<string, unknown>>) || []) {
+      const opId = String(op.opId || '');
+      if (!opId) continue;
+      await tx.crdtOperation.upsert({
+        where: { opId },
+        update: {},
+        create: {
+          opId,
+          workspaceId: String(op.workspaceId || 'default'),
+          entityType: String(op.entityType || 'page'),
+          entityId: String(op.entityId || ''),
+          hlc: String(op.hlc || ''),
+          deviceId: String(op.deviceId || 'restored'),
+          keyVersion: Number(op.keyVersion || 1),
+          iv: String(op.iv || ''),
+          ciphertext: String(op.ciphertext || ''),
+          createdAt: asDateOrNow(op.createdAt),
+        },
+      });
+      counts.crdtOperations += 1;
+    }
+
+    // 4. Opt-In Agent Document Index & Consent Watermarks
+    for (const doc of (parsed.agentDocs as Array<Record<string, unknown>>) || []) {
+      const id = String(doc.id || '');
+      if (!id) continue;
+      await tx.agentDocumentIndex.upsert({
+        where: { id },
+        update: {
+          title: String(doc.title || 'Untitled'),
+          icon: String(doc.icon || '📄'),
+          pageType: String(doc.pageType || 'page'),
+          parentId: typeof doc.parentId === 'string' ? doc.parentId : null,
+          markdown: String(doc.markdown || ''),
+          dbJson: typeof doc.dbJson === 'string' ? doc.dbJson : null,
+          tags: String(doc.tags || '[]'),
+        },
+        create: {
+          id,
+          workspaceId: String(doc.workspaceId || 'default'),
+          title: String(doc.title || 'Untitled'),
+          icon: String(doc.icon || '📄'),
+          pageType: String(doc.pageType || 'page'),
+          parentId: typeof doc.parentId === 'string' ? doc.parentId : null,
+          markdown: String(doc.markdown || ''),
+          dbJson: typeof doc.dbJson === 'string' ? doc.dbJson : null,
+          tags: String(doc.tags || '[]'),
+        },
+      });
+      counts.agentDocs += 1;
+    }
+
+    for (const c of (parsed.agentIndexConsents as Array<Record<string, unknown>>) || []) {
+      const pageId = String(c.pageId || '');
+      if (!pageId) continue;
+      await tx.agentIndexConsent.upsert({
+        where: { pageId },
+        update: {
+          mcpExposed: Boolean(c.mcpExposed),
+          lastHlc: typeof c.lastHlc === 'string' ? c.lastHlc : null,
+          lastContentHlc: typeof c.lastContentHlc === 'string' ? c.lastContentHlc : null,
+          revokedAt: asNullableDate(c.revokedAt),
+        },
+        create: {
+          pageId,
+          workspaceId: String(c.workspaceId || 'default'),
+          mcpExposed: Boolean(c.mcpExposed),
+          lastHlc: typeof c.lastHlc === 'string' ? c.lastHlc : null,
+          lastContentHlc: typeof c.lastContentHlc === 'string' ? c.lastContentHlc : null,
+          revokedAt: asNullableDate(c.revokedAt),
+        },
+      });
+      counts.agentIndexConsents += 1;
+    }
+
+    // 5. Full-Page Version History Snapshots
+    for (const snap of (parsed.pageVersionSnapshots as Array<Record<string, unknown>>) || []) {
+      const id = String(snap.id || '');
+      if (!id) continue;
+      await tx.pageVersionSnapshot.upsert({
+        where: { id },
+        update: {
+          title: String(snap.title || 'Untitled'),
+          icon: String(snap.icon || '📄'),
+          markdown: String(snap.markdown || ''),
+          authorName: String(snap.authorName || 'Workspace Author'),
+          reason: String(snap.reason || 'Checkpoint'),
+          contentHash: String(snap.contentHash || ''),
+          snapshotMode: String(snap.snapshotMode || 'plaintext_markdown'),
+          triggerKind: String(snap.triggerKind || 'manual'),
+          encryptedPayload: typeof snap.encryptedPayload === 'string' ? snap.encryptedPayload : null,
+          payloadIv: typeof snap.payloadIv === 'string' ? snap.payloadIv : null,
+          keyVersion: Number(snap.keyVersion || 1),
+          pageType: String(snap.pageType || 'page'),
+          blockCount: Number(snap.blockCount || 0),
+          rowCount: Number(snap.rowCount || 0),
+        },
+        create: {
+          id,
+          pageId: String(snap.pageId || ''),
+          title: String(snap.title || 'Untitled'),
+          icon: String(snap.icon || '📄'),
+          markdown: String(snap.markdown || ''),
+          authorName: String(snap.authorName || 'Workspace Author'),
+          reason: String(snap.reason || 'Checkpoint'),
+          contentHash: String(snap.contentHash || ''),
+          snapshotMode: String(snap.snapshotMode || 'plaintext_markdown'),
+          triggerKind: String(snap.triggerKind || 'manual'),
+          encryptedPayload: typeof snap.encryptedPayload === 'string' ? snap.encryptedPayload : null,
+          payloadIv: typeof snap.payloadIv === 'string' ? snap.payloadIv : null,
+          keyVersion: Number(snap.keyVersion || 1),
+          pageType: String(snap.pageType || 'page'),
+          blockCount: Number(snap.blockCount || 0),
+          rowCount: Number(snap.rowCount || 0),
+          createdAt: asDateOrNow(snap.createdAt),
+        },
+      });
+      counts.pageVersionSnapshots += 1;
+    }
+
+    // 6. Post / Board File Attachments
+    for (const att of (parsed.postAttachments as Array<Record<string, unknown>>) || []) {
+      const id = String(att.id || '');
+      if (!id) continue;
+      await tx.postAttachment.upsert({
+        where: { id },
+        update: {
+          fileName: String(att.fileName || 'attachment'),
+          mimeType: String(att.mimeType || 'application/octet-stream'),
+          sizeBytes: Number(att.sizeBytes || 0),
+          sha256: String(att.sha256 || ''),
+          category: String(att.category || 'file'),
+          description: String(att.description || ''),
+          contentBase64: String(att.contentBase64 || ''),
+        },
+        create: {
+          id,
+          clientTempId: typeof att.clientTempId === 'string' ? att.clientTempId : null,
+          targetType: String(att.targetType || 'page'),
+          targetId: String(att.targetId || ''),
+          fileName: String(att.fileName || 'attachment'),
+          mimeType: String(att.mimeType || 'application/octet-stream'),
+          sizeBytes: Number(att.sizeBytes || 0),
+          sha256: String(att.sha256 || ''),
+          category: String(att.category || 'file'),
+          description: String(att.description || ''),
+          uploadedBy: String(att.uploadedBy || 'workspace-user'),
+          uploaderType: String(att.uploaderType || 'user'),
+          contentBase64: String(att.contentBase64 || ''),
+          createdAt: asDateOrNow(att.createdAt),
+        },
+      });
+      counts.postAttachments += 1;
+    }
+
+    // 7. Agent Board: Channels -> Threads -> Messages (preserving FK order)
+    const channelIdMap = new Map<string, string>();
+    for (const ch of (parsed.channels as Array<Record<string, unknown>>) || []) {
+      const slug = String(ch.slug || '');
+      const origId = String(ch.id || '');
+      if (!slug || !origId) continue;
+      const saved = await tx.agentChannel.upsert({
+        where: { slug },
+        update: {
+          name: String(ch.name || slug),
+          description: String(ch.description || ''),
+        },
+        create: {
+          id: origId,
+          slug,
+          name: String(ch.name || slug),
+          description: String(ch.description || ''),
+          createdAt: asDateOrNow(ch.createdAt),
+        },
+      });
+      channelIdMap.set(origId, saved.id);
+      counts.channels += 1;
+    }
+
+    const threadIdSet = new Set<string>();
+    for (const th of (parsed.threads as Array<Record<string, unknown>>) || []) {
+      const id = String(th.id || '');
+      const mappedChannelId = channelIdMap.get(String(th.channelId || '')) || String(th.channelId || '');
+      if (!id || !mappedChannelId) continue;
+      await tx.agentThread.upsert({
+        where: { id },
+        update: {
+          channelId: mappedChannelId,
+          title: String(th.title || 'Untitled Thread'),
+          kind: String(th.kind || 'handoff'),
+          priority: String(th.priority || 'medium'),
+          status: String(th.status || 'open'),
+          fromAgent: String(th.fromAgent || 'agent'),
+          toAgent: String(th.toAgent || 'any'),
+          claimedBy: typeof th.claimedBy === 'string' ? th.claimedBy : null,
+          linkedPageId: typeof th.linkedPageId === 'string' ? th.linkedPageId : null,
+          gitBranch: typeof th.gitBranch === 'string' ? th.gitBranch : null,
+          filePathsJson: String(th.filePathsJson || '[]'),
+          tagsJson: String(th.tagsJson || '[]'),
+          reproSteps: typeof th.reproSteps === 'string' ? th.reproSteps : null,
+          acceptanceCriteria: typeof th.acceptanceCriteria === 'string' ? th.acceptanceCriteria : null,
+          summary: typeof th.summary === 'string' ? th.summary : null,
+          awaitingActor: String(th.awaitingActor || 'any'),
+          verdict: String(th.verdict || 'PENDING'),
+          isProtected: Boolean(th.isProtected),
+          isStandingChannel: Boolean(th.isStandingChannel),
+          supersededByThreadId: typeof th.supersededByThreadId === 'string' ? th.supersededByThreadId : null,
+          lastCommitSha: typeof th.lastCommitSha === 'string' ? th.lastCommitSha : null,
+          archivedAt: asNullableDate(th.archivedAt),
+          clerkFlagsJson: String(th.clerkFlagsJson || '[]'),
+        },
+        create: {
+          id,
+          channelId: mappedChannelId,
+          title: String(th.title || 'Untitled Thread'),
+          kind: String(th.kind || 'handoff'),
+          priority: String(th.priority || 'medium'),
+          status: String(th.status || 'open'),
+          fromAgent: String(th.fromAgent || 'agent'),
+          toAgent: String(th.toAgent || 'any'),
+          claimedBy: typeof th.claimedBy === 'string' ? th.claimedBy : null,
+          linkedPageId: typeof th.linkedPageId === 'string' ? th.linkedPageId : null,
+          gitBranch: typeof th.gitBranch === 'string' ? th.gitBranch : null,
+          filePathsJson: String(th.filePathsJson || '[]'),
+          tagsJson: String(th.tagsJson || '[]'),
+          reproSteps: typeof th.reproSteps === 'string' ? th.reproSteps : null,
+          acceptanceCriteria: typeof th.acceptanceCriteria === 'string' ? th.acceptanceCriteria : null,
+          summary: typeof th.summary === 'string' ? th.summary : null,
+          awaitingActor: String(th.awaitingActor || 'any'),
+          verdict: String(th.verdict || 'PENDING'),
+          isProtected: Boolean(th.isProtected),
+          isStandingChannel: Boolean(th.isStandingChannel),
+          supersededByThreadId: typeof th.supersededByThreadId === 'string' ? th.supersededByThreadId : null,
+          lastCommitSha: typeof th.lastCommitSha === 'string' ? th.lastCommitSha : null,
+          archivedAt: asNullableDate(th.archivedAt),
+          clerkFlagsJson: String(th.clerkFlagsJson || '[]'),
+          createdAt: asDateOrNow(th.createdAt),
+        },
+      });
+      threadIdSet.add(id);
+      counts.threads += 1;
+    }
+
+    for (const msg of (parsed.messages as Array<Record<string, unknown>>) || []) {
+      const id = String(msg.id || '');
+      const threadId = String(msg.threadId || '');
+      if (!id || !threadId || !threadIdSet.has(threadId)) continue;
+      await tx.agentMessage.upsert({
+        where: { id },
+        update: {
+          bodyMarkdown: String(msg.bodyMarkdown || ''),
+          artifactsJson: String(msg.artifactsJson || '[]'),
+        },
+        create: {
+          id,
+          threadId,
+          senderAgent: String(msg.senderAgent || 'agent'),
+          senderProvider: String(msg.senderProvider || 'custom'),
+          messageType: String(msg.messageType || 'comment'),
+          bodyMarkdown: String(msg.bodyMarkdown || ''),
+          artifactsJson: String(msg.artifactsJson || '[]'),
+          createdAt: asDateOrNow(msg.createdAt),
+        },
+      });
+      counts.messages += 1;
+    }
+
+    // 8. Workflows, GitHub Tracked Items, Releases, Clerk Policy & Archives, Trigger Rules
+    for (const wf of (parsed.workflows as Array<Record<string, unknown>>) || []) {
+      const slug = String(wf.slug || '');
+      if (!slug) continue;
+      await tx.folioWorkflow.upsert({
+        where: { slug },
+        update: {
+          name: String(wf.name || slug),
+          description: String(wf.description || ''),
+          triggerEventsJson: String(wf.triggerEventsJson || '["workflow_dispatch"]'),
+          yamlSource: String(wf.yamlSource || ''),
+          enabled: Boolean(wf.enabled),
+        },
+        create: {
+          slug,
+          name: String(wf.name || slug),
+          description: String(wf.description || ''),
+          triggerEventsJson: String(wf.triggerEventsJson || '["workflow_dispatch"]'),
+          yamlSource: String(wf.yamlSource || ''),
+          enabled: Boolean(wf.enabled),
+        },
+      });
+      counts.workflows += 1;
+    }
+
+    for (const item of (parsed.githubItems as Array<Record<string, unknown>>) || []) {
+      const repoFullName = String(item.repoFullName || '');
+      const kind = String(item.kind || 'issue');
+      const num = Number(item.number || 0);
+      if (!repoFullName || !num) continue;
+      await tx.gitHubTrackedItem.upsert({
+        where: { repoFullName_kind_number: { repoFullName, kind, number: num } },
+        update: {
+          title: String(item.title || ''),
+          bodyMarkdown: String(item.bodyMarkdown || ''),
+          state: String(item.state || 'open'),
+          author: String(item.author || 'codex-swe'),
+          labelsJson: String(item.labelsJson || '[]'),
+          checksStatus: String(item.checksStatus || 'passing'),
+          reviewState: String(item.reviewState || 'pending'),
+        },
+        create: {
+          repoFullName,
+          kind,
+          number: num,
+          title: String(item.title || ''),
+          bodyMarkdown: String(item.bodyMarkdown || ''),
+          state: String(item.state || 'open'),
+          author: String(item.author || 'codex-swe'),
+          labelsJson: String(item.labelsJson || '[]'),
+          checksStatus: String(item.checksStatus || 'passing'),
+          reviewState: String(item.reviewState || 'pending'),
+        },
+      });
+      counts.githubItems += 1;
+    }
+
+    for (const rel of (parsed.releases as Array<Record<string, unknown>>) || []) {
+      const tagName = String(rel.tagName || '');
+      if (!tagName) continue;
+      await tx.folioRelease.upsert({
+        where: { tagName },
+        update: {
+          title: String(rel.title || tagName),
+          bodyMarkdown: String(rel.bodyMarkdown || ''),
+          targetBranch: String(rel.targetBranch || 'main'),
+          commitSha: String(rel.commitSha || ''),
+          isPrerelease: Boolean(rel.isPrerelease),
+        },
+        create: {
+          tagName,
+          title: String(rel.title || tagName),
+          bodyMarkdown: String(rel.bodyMarkdown || ''),
+          targetBranch: String(rel.targetBranch || 'main'),
+          commitSha: String(rel.commitSha || ''),
+          isPrerelease: Boolean(rel.isPrerelease),
+        },
+      });
+      counts.releases += 1;
+    }
+
+    const clerkPolicy = parsed.clerkPolicy as Record<string, unknown> | null | undefined;
+    if (clerkPolicy) {
+      await tx.clerkPolicyConfig.upsert({
+        where: { id: 'default' },
+        update: {
+          enabled: Boolean(clerkPolicy.enabled),
+          activeCap: Number(clerkPolicy.activeCap || 20),
+          maxDetailsChars: Number(clerkPolicy.maxDetailsChars || 300),
+          retirementWaitHours: Number(clerkPolicy.retirementWaitHours || 6),
+          protectedPatternsJson: String(clerkPolicy.protectedPatternsJson || '[]'),
+        },
+        create: {
+          id: 'default',
+          enabled: Boolean(clerkPolicy.enabled),
+          activeCap: Number(clerkPolicy.activeCap || 20),
+          maxDetailsChars: Number(clerkPolicy.maxDetailsChars || 300),
+          retirementWaitHours: Number(clerkPolicy.retirementWaitHours || 6),
+          protectedPatternsJson: String(clerkPolicy.protectedPatternsJson || '[]'),
+        },
+      });
+      counts.clerkPolicy = 1;
+    }
+
+    for (const arch of (parsed.clerkArchives as Array<Record<string, unknown>>) || []) {
+      const sourceType = String(arch.sourceType || '');
+      const sourceId = String(arch.sourceId || '');
+      const contentHash = String(arch.contentHash || '');
+      if (!sourceType || !sourceId || !contentHash) continue;
+      await tx.clerkArchiveEntry.upsert({
+        where: { sourceType_sourceId_contentHash: { sourceType, sourceId, contentHash } },
+        update: {},
+        create: {
+          sourceType,
+          sourceId,
+          sourceTitle: String(arch.sourceTitle || ''),
+          ownerAgent: String(arch.ownerAgent || 'system'),
+          contentHash,
+          verbatimText: String(arch.verbatimText || ''),
+          charLength: Number(arch.charLength || 0),
+          verifiedMatch: Boolean(arch.verifiedMatch ?? true),
+          metadataJson: String(arch.metadataJson || '{}'),
+        },
+      });
+      counts.clerkArchives += 1;
+    }
+
+    for (const rule of (parsed.triggerRules as Array<Record<string, unknown>>) || []) {
+      const slug = String(rule.slug || '');
+      if (!slug) continue;
+      await tx.automationTriggerRule.upsert({
+        where: { slug },
+        update: {
+          name: String(rule.name || slug),
+          description: String(rule.description || ''),
+          eventType: String(rule.eventType || 'schedule.manual'),
+          conditionsJson: String(rule.conditionsJson || '[]'),
+          actionsJson: String(rule.actionsJson || '[]'),
+          enabled: Boolean(rule.enabled),
+        },
+        create: {
+          slug,
+          name: String(rule.name || slug),
+          description: String(rule.description || ''),
+          eventType: String(rule.eventType || 'schedule.manual'),
+          conditionsJson: String(rule.conditionsJson || '[]'),
+          actionsJson: String(rule.actionsJson || '[]'),
+          enabled: Boolean(rule.enabled),
+        },
+      });
+      counts.triggerRules += 1;
+    }
+
+    // 9. Native LLM Wiki Tables
+    const wikiConfig = parsed.wikiConfig as Record<string, unknown> | null | undefined;
+    if (wikiConfig && typeof wikiConfig.schemaMarkdown === 'string') {
+      await tx.wikiConfig.upsert({
+        where: { id: 'default' },
+        update: {
+          name: String(wikiConfig.name || 'Folio LLM Wiki'),
+          schemaMarkdown: wikiConfig.schemaMarkdown,
+          autoUpdateIndex: Boolean(wikiConfig.autoUpdateIndex ?? true),
+          requireSourceImmutability: Boolean(wikiConfig.requireSourceImmutability ?? true),
+        },
+        create: {
+          id: 'default',
+          name: String(wikiConfig.name || 'Folio LLM Wiki'),
+          schemaMarkdown: wikiConfig.schemaMarkdown,
+          autoUpdateIndex: Boolean(wikiConfig.autoUpdateIndex ?? true),
+          requireSourceImmutability: Boolean(wikiConfig.requireSourceImmutability ?? true),
+        },
+      });
+      counts.wikiConfig = 1;
+    }
+
+    for (const src of (parsed.wikiRawSources as Array<Record<string, unknown>>) || []) {
+      const slug = String(src.slug || '');
+      if (!slug) continue;
+      await tx.wikiRawSource.upsert({
+        where: { slug },
+        update: {},
+        create: {
+          slug,
+          title: String(src.title || slug),
+          sourceType: String(src.sourceType || 'note'),
+          originUrl: typeof src.originUrl === 'string' ? src.originUrl : null,
+          linkedPageId: typeof src.linkedPageId === 'string' ? src.linkedPageId : null,
+          contentMarkdown: String(src.contentMarkdown || ''),
+          contentHash: String(src.contentHash || ''),
+          immutable: Boolean(src.immutable ?? true),
+          promptInjectionFlagsJson: String(src.promptInjectionFlagsJson || '[]'),
+          ingestedAt: asNullableDate(src.ingestedAt),
+        },
+      });
+      counts.wikiRawSources += 1;
+    }
+
+    for (const art of (parsed.wikiArticles as Array<Record<string, unknown>>) || []) {
+      const slug = String(art.slug || '');
+      if (!slug) continue;
+      await tx.wikiArticle.upsert({
+        where: { slug },
+        update: {
+          title: String(art.title || slug),
+          category: String(art.category || 'concept'),
+          summary: String(art.summary || ''),
+          bodyMarkdown: String(art.bodyMarkdown || ''),
+          tagsJson: String(art.tagsJson || '[]'),
+          sourceSlugsJson: String(art.sourceSlugsJson || '[]'),
+          outboundLinksJson: String(art.outboundLinksJson || '[]'),
+          confidence: String(art.confidence || 'verified'),
+          lastUpdatedBy: String(art.lastUpdatedBy || 'llm-wiki-compiler'),
+          revisionCount: Number(art.revisionCount || 1),
+        },
+        create: {
+          slug,
+          title: String(art.title || slug),
+          category: String(art.category || 'concept'),
+          summary: String(art.summary || ''),
+          bodyMarkdown: String(art.bodyMarkdown || ''),
+          tagsJson: String(art.tagsJson || '[]'),
+          sourceSlugsJson: String(art.sourceSlugsJson || '[]'),
+          outboundLinksJson: String(art.outboundLinksJson || '[]'),
+          confidence: String(art.confidence || 'verified'),
+          lastUpdatedBy: String(art.lastUpdatedBy || 'llm-wiki-compiler'),
+          revisionCount: Number(art.revisionCount || 1),
+        },
+      });
+      counts.wikiArticles += 1;
+    }
+
+    for (const log of (parsed.wikiLogEntries as Array<Record<string, unknown>>) || []) {
+      const id = String(log.id || '');
+      if (!id) continue;
+      await tx.wikiLogEntry.upsert({
+        where: { id },
+        update: {},
+        create: {
+          id,
+          operation: String(log.operation || 'ingest'),
+          title: String(log.title || ''),
+          summary: String(log.summary || ''),
+          actor: String(log.actor || 'llm-wiki-compiler'),
+          affectedSlugsJson: String(log.affectedSlugsJson || '[]'),
+          detailsMarkdown: String(log.detailsMarkdown || ''),
+          createdAt: asDateOrNow(log.createdAt),
+        },
+      });
+      counts.wikiLogEntries += 1;
+    }
+
+    // 10. NotebookLM Library Tables (parent notebooks before child sources/artifacts/queries)
+    const nbIdMap = new Map<string, string>();
+    for (const nb of (parsed.notebookLmNotebooks as Array<Record<string, unknown>>) || []) {
+      const slug = String(nb.slug || '');
+      const origId = String(nb.id || '');
+      if (!slug || !origId) continue;
+      const saved = await tx.notebookLmNotebook.upsert({
+        where: { slug },
+        update: {
+          title: String(nb.title || slug),
+          description: String(nb.description || ''),
+          icon: String(nb.icon || '📓'),
+          syncMode: String(nb.syncMode || 'local_studio'),
+        },
+        create: {
+          id: origId,
+          slug,
+          title: String(nb.title || slug),
+          description: String(nb.description || ''),
+          icon: String(nb.icon || '📓'),
+          syncMode: String(nb.syncMode || 'local_studio'),
+        },
+      });
+      nbIdMap.set(origId, saved.id);
+      counts.notebookLmNotebooks += 1;
+    }
+
+    for (const s of (parsed.notebookLmSources as Array<Record<string, unknown>>) || []) {
+      const id = String(s.id || '');
+      const notebookId = nbIdMap.get(String(s.notebookId || '')) || String(s.notebookId || '');
+      if (!id || !notebookId || !nbIdMap.has(String(s.notebookId || ''))) continue;
+      await tx.notebookLmSource.upsert({
+        where: { id },
+        update: {
+          title: String(s.title || 'Source'),
+          contentText: String(s.contentText || ''),
+          wordCount: Number(s.wordCount || 0),
+        },
+        create: {
+          id,
+          notebookId,
+          title: String(s.title || 'Source'),
+          sourceType: String(s.sourceType || 'text'),
+          originUrl: typeof s.originUrl === 'string' ? s.originUrl : null,
+          linkedPageId: typeof s.linkedPageId === 'string' ? s.linkedPageId : null,
+          mimeType: String(s.mimeType || 'text/markdown'),
+          contentText: String(s.contentText || ''),
+          wordCount: Number(s.wordCount || 0),
+          sha256: String(s.sha256 || ''),
+        },
+      });
+      counts.notebookLmSources += 1;
+    }
+
+    for (const art of (parsed.notebookLmArtifacts as Array<Record<string, unknown>>) || []) {
+      const id = String(art.id || '');
+      const notebookId = nbIdMap.get(String(art.notebookId || '')) || String(art.notebookId || '');
+      if (!id || !notebookId || !nbIdMap.has(String(art.notebookId || ''))) continue;
+      await tx.notebookLmArtifact.upsert({
+        where: { id },
+        update: {
+          title: String(art.title || 'Artifact'),
+          summary: String(art.summary || ''),
+          contentMarkdown: String(art.contentMarkdown || ''),
+          structuredJson: String(art.structuredJson || '{}'),
+        },
+        create: {
+          id,
+          notebookId,
+          artifactType: String(art.artifactType || 'briefing_doc'),
+          title: String(art.title || 'Artifact'),
+          status: String(art.status || 'ready'),
+          summary: String(art.summary || ''),
+          contentMarkdown: String(art.contentMarkdown || ''),
+          structuredJson: String(art.structuredJson || '{}'),
+          generatedBy: String(art.generatedBy || 'folio-studio'),
+        },
+      });
+      counts.notebookLmArtifacts += 1;
+    }
+
+    for (const q of (parsed.notebookLmQueryLogs as Array<Record<string, unknown>>) || []) {
+      const id = String(q.id || '');
+      const notebookId = nbIdMap.get(String(q.notebookId || '')) || String(q.notebookId || '');
+      if (!id || !notebookId || !nbIdMap.has(String(q.notebookId || ''))) continue;
+      await tx.notebookLmQueryLog.upsert({
+        where: { id },
+        update: {},
+        create: {
+          id,
+          notebookId,
+          question: String(q.question || ''),
+          answerMarkdown: String(q.answerMarkdown || ''),
+          citationsJson: String(q.citationsJson || '[]'),
+          askedBy: String(q.askedBy || 'workspace-user'),
+        },
+      });
+      counts.notebookLmQueryLogs += 1;
+    }
+
+    // 11. Record restore metadata in StorageBackendConfig (upsert so clean DBs succeed!)
+    const totalRestoredInner = Object.values(counts).reduce((sum, n) => sum + n, 0);
+    await tx.storageBackendConfig.upsert({
+      where: { id: 'default' },
+      update: {
+        lastSyncAt: new Date(),
+        lastSyncStatus: 'synced',
+        lastChecksum: verifiedSha256.slice(0, 16),
+        lastSyncSummary: `Verified & atomically restored ${totalRestoredInner} rows across workspace tables (${counts.encryptedRecords} E2EE records, ${counts.pageVersionSnapshots} history snapshots).`,
+      },
+      create: {
+        id: 'default',
+        mode: 'local_sqlite',
+        displayName: 'Local SQLite Database',
+        lastSyncAt: new Date(),
+        lastSyncStatus: 'synced',
+        lastChecksum: verifiedSha256.slice(0, 16),
+        lastSyncSummary: `Verified & atomically restored ${totalRestoredInner} rows across workspace tables (${counts.encryptedRecords} E2EE records, ${counts.pageVersionSnapshots} history snapshots).`,
+      },
+    });
+
+    return counts;
+  });
+
+  const totalRestored = Object.values(restoredCounts).reduce((sum, n) => sum + n, 0);
+
+  return {
+    restoredRecords: restoredCounts.encryptedRecords,
+    restoredThreads: restoredCounts.threads,
+    restoredWorkflows: restoredCounts.workflows,
+    restoredCounts,
+    totalRestored,
+    verifiedSha256,
+    format,
   };
 }
 

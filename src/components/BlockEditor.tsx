@@ -1,5 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
   ArrowDown,
   ArrowUp,
   Bold,
@@ -8,6 +11,7 @@ import {
   ChevronRight,
   Code,
   Code2,
+  Columns2,
   Copy,
   Database,
   GripVertical,
@@ -20,16 +24,32 @@ import {
   List,
   ListChecks,
   ListOrdered,
+  Lock,
   MessageSquareQuote,
   Minus,
+  PenTool,
   Plus,
+  RefreshCw,
   Smile,
   Sparkles,
   Strikethrough,
+  Tag,
   Trash2,
   Type,
+  Unlock,
+  X,
+  Zap,
 } from 'lucide-react';
-import type { BlockType, CollaboratorPresence, NotionBlock, NotionPage } from '../types/notion';
+import type {
+  BlockType,
+  ButtonAutomationSpec,
+  CollaboratorPresence,
+  NotionBlock,
+  NotionPage,
+  ObjectTypeId,
+  PropertyValue,
+  TextAlignment,
+} from '../types/notion';
 import { getBacklinks, getOrderedBlocks } from '../lib/crdt';
 import {
   detectMarkdownShortcut,
@@ -52,9 +72,38 @@ import {
   computeLocalSmartContext,
   type SmartContextSuggestion,
 } from '../lib/smartContext';
+import {
+  addPageTag,
+  collectWorkspaceTagStats,
+  removePageTag,
+  suggestTagsForInput,
+} from '../lib/pageTags';
+import {
+  DndContext,
+  DragOverlay,
+  KeyboardSensor,
+  PointerSensor,
+  closestCenter,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+  type DragStartEvent,
+} from '@dnd-kit/core';
+import {
+  SortableContext,
+  sortableKeyboardCoordinates,
+  verticalListSortingStrategy,
+} from '@dnd-kit/sortable';
 import { anonymizeText } from '../lib/privacy';
 import { BlockSelectionToolbar } from './BlockSelectionToolbar';
 import { AttachmentStrip } from './AttachmentStrip';
+import { SortableBlockRow } from './SortableBlockRow';
+import { SketchBlock } from './SketchBlock';
+import {
+  OBJECT_TYPE_DEFINITIONS,
+  findSyncedBlockLocations,
+  getObjectTypeDefinition,
+} from '../lib/beyondNotion';
 
 interface BlockEditorProps {
   page: NotionPage;
@@ -66,7 +115,20 @@ interface BlockEditorProps {
   onAttachInlineDatabase?: () => void;
   onOpenAiForBlock?: (blockId: string, text: string) => void;
   onUpdatePageMeta: (
-    patch: Partial<Pick<NotionPage, 'title' | 'icon' | 'cover' | 'mcpExposed' | 'tags'>>
+    patch: Partial<
+      Pick<
+        NotionPage,
+        | 'title'
+        | 'icon'
+        | 'cover'
+        | 'mcpExposed'
+        | 'tags'
+        | 'isReadOnly'
+        | 'objectType'
+        | 'objectProperties'
+        | 'dailyDate'
+      >
+    >
   ) => void;
   onAddBlock: (
     afterBlockId: string | null,
@@ -82,6 +144,11 @@ interface BlockEditorProps {
   onReplaceBlocksFromMarkdown: (md: string) => void;
   onNavigatePage: (pageId: string) => void;
   onOpenInSplit?: (pageId: string) => void;
+  onSelectTag?: (tag: string) => void;
+  onCreateSyncedMirror?: (sourceBlockId: string, targetPageId: string) => string | null;
+  onExecuteBlockButton?: (
+    spec: ButtonAutomationSpec
+  ) => { matched: boolean; executedCount: number; summary: string };
   children?: React.ReactNode;
 }
 
@@ -106,6 +173,10 @@ const SLASH_OPTIONS: SlashOption[] = [
   { type: 'toggle', label: 'Toggle list', description: 'Collapsible block to hide/reveal details', shortcut: '>', icon: <ChevronRight className="h-4 w-4" /> },
   { type: 'quote', label: 'Quote', description: 'Capture a citation or key principle', shortcut: '"', icon: <MessageSquareQuote className="h-4 w-4" /> },
   { type: 'callout', label: 'Callout', description: 'Highlighted note with an icon', shortcut: '!note', icon: <Sparkles className="h-4 w-4" /> },
+  { type: 'columns', label: 'Columns (2–4)', description: 'Side-by-side multi-column layout', shortcut: 'cols', icon: <Columns2 className="h-4 w-4" /> },
+  { type: 'synced_block', label: 'Synced Block', description: 'Live CRDT transclusion synced across pages', shortcut: 'sync', icon: <RefreshCw className="h-4 w-4" /> },
+  { type: 'button', label: 'Action Button', description: 'Programmable workflow button (zero-eval)', shortcut: 'btn', icon: <Zap className="h-4 w-4" /> },
+  { type: 'sketch', label: 'Freehand Sketch', description: 'Inline SVG whiteboard & diagram sketch', shortcut: 'draw', icon: <PenTool className="h-4 w-4" /> },
   { type: 'code', label: 'Code block', description: 'Monospace syntax snippet with copy', shortcut: '```', icon: <Code2 className="h-4 w-4" /> },
   { type: 'image', label: 'Image', description: 'Embed an image with caption (E2EE synced)', shortcut: 'img', icon: <ImageIcon className="h-4 w-4" /> },
   { type: 'database', label: 'Inline Database', description: 'Embed a live Table/Board/List database here', shortcut: 'db', icon: <Database className="h-4 w-4" /> },
@@ -133,8 +204,12 @@ export function BlockEditor({
   onReplaceBlocksFromMarkdown,
   onNavigatePage,
   onOpenInSplit,
+  onSelectTag,
+  onCreateSyncedMirror,
+  onExecuteBlockButton,
   children,
 }: BlockEditorProps) {
+  const isReadOnly = Boolean(page.isReadOnly);
   const orderedBlocks = useMemo(() => getOrderedBlocks(page), [page]);
   const orderedBlockIds = useMemo(() => orderedBlocks.map((b) => b.id), [orderedBlocks]);
   const backlinks = useMemo(() => getBacklinks(allPages, page), [allPages, page]);
@@ -157,11 +232,32 @@ export function BlockEditor({
     activeIndex: number;
   } | null>(null);
   const [blockMenuId, setBlockMenuId] = useState<string | null>(null);
-  const [dragBlockId, setDragBlockId] = useState<string | null>(null);
+  const [activeDragId, setActiveDragId] = useState<string | null>(null);
   const [showIconPicker, setShowIconPicker] = useState(false);
+
+  const dndSensors = useSensors(
+    useSensor(PointerSensor, {
+      activationConstraint: { distance: 6 },
+    }),
+    useSensor(KeyboardSensor, {
+      coordinateGetter: sortableKeyboardCoordinates,
+    })
+  );
   const [showCoverPicker, setShowCoverPicker] = useState(false);
   const [coverFailed, setCoverFailed] = useState(false);
   const [copiedBlockId, setCopiedBlockId] = useState<string | null>(null);
+
+  // Page metadata tagging state
+  const [tagInput, setTagInput] = useState('');
+  const [tagInputFocused, setTagInputFocused] = useState(false);
+  // Local-only toggle collapse state when reviewing a read-only page
+  const [localToggleCollapsed, setLocalToggleCollapsed] = useState<Record<string, boolean>>({});
+
+  const workspaceTags = useMemo(() => collectWorkspaceTagStats(allPages), [allPages]);
+  const tagSuggestions = useMemo(
+    () => suggestTagsForInput(tagInput, page.tags ?? [], workspaceTags),
+    [tagInput, page.tags, workspaceTags]
+  );
 
   // Raw Markdown split editor state
   const [rawMarkdown, setRawMarkdown] = useState<string>(() => pageToMarkdown(page));
@@ -189,7 +285,35 @@ export function BlockEditor({
     setSelectedBlockIds([]);
     setSelectionAnchorId(null);
     setMarqueeRect(null);
+    setTagInput('');
+    setLocalToggleCollapsed({});
   }, [page.id, editorMode]);
+
+  useEffect(() => {
+    if (isReadOnly) {
+      setFocusedBlockId(null);
+      setSelectedBlockIds([]);
+      setSlashState(null);
+      setBlockMenuId(null);
+      setShowIconPicker(false);
+      setShowCoverPicker(false);
+      setMarqueeRect(null);
+    }
+  }, [isReadOnly]);
+
+  const handleCommitTag = (raw: string) => {
+    if (isReadOnly) return;
+    const nextTags = addPageTag(page.tags ?? [], raw);
+    if (nextTags.length !== (page.tags ?? []).length) {
+      onUpdatePageMeta({ tags: nextTags });
+    }
+    setTagInput('');
+  };
+
+  const handleRemoveTag = (tag: string) => {
+    if (isReadOnly) return;
+    onUpdatePageMeta({ tags: removePageTag(page.tags ?? [], tag) });
+  };
 
   // Prune any selected block IDs that no longer exist on the page
   useEffect(() => {
@@ -281,7 +405,7 @@ export function BlockEditor({
 
   // Cmd+Drag / Ctrl+Drag marquee box selection + Cmd+Click toggle
   const startMarqueeOrToggle = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!(e.metaKey || e.ctrlKey) || e.button !== 0 || editorMode !== 'blocks') return;
+    if (isReadOnly || !(e.metaKey || e.ctrlKey) || e.button !== 0 || editorMode !== 'blocks') return;
 
     const targetEl = e.target as HTMLElement | null;
     if (targetEl?.closest('[data-testid="block-selection-toolbar"]')) return;
@@ -374,6 +498,7 @@ export function BlockEditor({
   }, [slashState]);
 
   const focusBlock = (blockId: string) => {
+    if (isReadOnly) return;
     setSelectedBlockIds([]);
     setSelectionAnchorId(blockId);
     setFocusedBlockId(blockId);
@@ -419,9 +544,44 @@ export function BlockEditor({
       language: type === 'code' ? 'typescript' : undefined,
       icon: type === 'callout' ? '💡' : undefined,
       imageUrl: type === 'image' ? '' : undefined,
+      columns:
+        type === 'columns'
+          ? [
+              { id: 'col_1', content: '' },
+              { id: 'col_2', content: '' },
+            ]
+          : undefined,
+      syncGroupId:
+        type === 'synced_block'
+          ? `sync_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+          : undefined,
+      buttonConfig:
+        type === 'button'
+          ? {
+              label: 'Log Action to Today',
+              style: 'primary',
+              condition: { operator: 'always' },
+              actions: [
+                {
+                  kind: 'append_block_to_page',
+                  targetPageId: 'daily_today',
+                  blockType: 'todo',
+                  template: 'Follow up from {{page.title}} ({{date}})',
+                },
+              ],
+            }
+          : undefined,
+      sketchStrokes: type === 'sketch' ? [] : undefined,
+      sketchHeight: type === 'sketch' ? 220 : undefined,
     });
     setSlashState(null);
-    if (type !== 'divider' && type !== 'image') {
+    if (
+      type !== 'divider' &&
+      type !== 'image' &&
+      type !== 'sketch' &&
+      type !== 'columns' &&
+      type !== 'button'
+    ) {
       focusBlock(blockId);
     }
   };
@@ -750,7 +910,30 @@ export function BlockEditor({
   let numberedCounter = 0;
 
   return (
-    <div className={`min-h-full pb-28 ${fontClass}`}>
+    <div className={`min-h-full pb-28 ${fontClass}`} data-readonly={isReadOnly ? 'true' : 'false'}>
+      {/* Subtle Read-Only View Mode Banner */}
+      {isReadOnly && (
+        <div
+          data-testid="readonly-banner"
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-600/20 bg-amber-50/80 px-6 py-2 text-xs text-amber-900 dark:border-amber-400/20 dark:bg-amber-950/35 dark:text-amber-200"
+        >
+          <span className="flex items-center gap-2 font-medium">
+            <Lock className="h-3.5 w-3.5 shrink-0 text-amber-700 dark:text-amber-300" />
+            Read-only view — block editor controls are disabled for reviewing static or shared content.
+          </span>
+          <button
+            type="button"
+            data-testid="readonly-unlock-btn"
+            onClick={() => onUpdatePageMeta({ isReadOnly: false })}
+            className="inline-flex items-center gap-1 rounded-md border border-amber-700/25 bg-white px-2.5 py-1 text-[11.5px] font-medium text-amber-900 transition-colors hover:bg-amber-100/70 dark:border-amber-400/30 dark:bg-[#232018] dark:text-amber-200 dark:hover:bg-amber-900/40"
+          >
+            <Unlock className="h-3 w-3" />
+            Unlock page
+          </button>
+        </div>
+      )}
+
       {/* Page Cover Banner */}
       {page.cover && (
         <div className="group relative h-[210px] w-full overflow-hidden bg-[#F1F1EF] dark:bg-[#252525]">
@@ -766,22 +949,24 @@ export function BlockEditor({
             <div className="h-full w-full bg-gradient-to-r from-[#E8E7E3] via-[#F4F3F0] to-[#E2E4E8] dark:from-[#262626] dark:via-[#2C2C2C] dark:to-[#222428]" />
           )}
 
-          <div className="absolute right-6 bottom-3 flex items-center gap-1.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-            <button
-              type="button"
-              onClick={() => setShowCoverPicker((v) => !v)}
-              className="rounded-md border border-black/10 bg-white/90 px-2.5 py-1 text-xs font-medium text-[#37352F] shadow-xs backdrop-blur-xs hover:bg-white dark:border-white/15 dark:bg-[#252525]/90 dark:text-[#E6E5E1]"
-            >
-              Change cover
-            </button>
-            <button
-              type="button"
-              onClick={() => onUpdatePageMeta({ cover: null })}
-              className="rounded-md border border-black/10 bg-white/90 px-2.5 py-1 text-xs font-medium text-[#37352F] shadow-xs backdrop-blur-xs hover:bg-white dark:border-white/15 dark:bg-[#252525]/90 dark:text-[#E6E5E1]"
-            >
-              Remove
-            </button>
-          </div>
+          {!isReadOnly && (
+            <div className="absolute right-6 bottom-3 flex items-center gap-1.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+              <button
+                type="button"
+                onClick={() => setShowCoverPicker((v) => !v)}
+                className="rounded-md border border-black/10 bg-white/90 px-2.5 py-1 text-xs font-medium text-[#37352F] shadow-xs backdrop-blur-xs hover:bg-white dark:border-white/15 dark:bg-[#252525]/90 dark:text-[#E6E5E1]"
+              >
+                Change cover
+              </button>
+              <button
+                type="button"
+                onClick={() => onUpdatePageMeta({ cover: null })}
+                className="rounded-md border border-black/10 bg-white/90 px-2.5 py-1 text-xs font-medium text-[#37352F] shadow-xs backdrop-blur-xs hover:bg-white dark:border-white/15 dark:bg-[#252525]/90 dark:text-[#E6E5E1]"
+              >
+                Remove
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -791,41 +976,49 @@ export function BlockEditor({
         <div className={`relative ${page.cover ? '-mt-9' : 'pt-10'}`}>
           <div className="group/header">
             <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setShowIconPicker((v) => !v)}
-                aria-label="Change page icon"
-                className="flex h-16 w-16 items-center justify-center rounded-xl bg-white/80 text-[46px] leading-none transition-colors hover:bg-black/[0.05] dark:bg-[#191919]/80 dark:hover:bg-white/[0.07]"
-              >
-                {page.icon}
-              </button>
-
-              <div className="flex items-center gap-1.5 opacity-0 transition-opacity group-hover/header:opacity-100 focus-within:opacity-100">
+              {isReadOnly ? (
+                <div className="flex h-16 w-16 items-center justify-center rounded-xl bg-white/80 text-[46px] leading-none dark:bg-[#191919]/80">
+                  {page.icon}
+                </div>
+              ) : (
                 <button
                   type="button"
                   onClick={() => setShowIconPicker((v) => !v)}
-                  className="flex items-center gap-1 rounded px-2 py-1 text-xs text-[#787774] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white"
+                  aria-label="Change page icon"
+                  className="flex h-16 w-16 items-center justify-center rounded-xl bg-white/80 text-[46px] leading-none transition-colors hover:bg-black/[0.05] dark:bg-[#191919]/80 dark:hover:bg-white/[0.07]"
                 >
-                  <Smile className="h-3.5 w-3.5" />
-                  Icon
+                  {page.icon}
                 </button>
-                {!page.cover && (
+              )}
+
+              {!isReadOnly && (
+                <div className="flex items-center gap-1.5 opacity-0 transition-opacity group-hover/header:opacity-100 focus-within:opacity-100">
                   <button
                     type="button"
-                    onClick={() => {
-                      onUpdatePageMeta({ cover: COVER_GALLERY[0].url });
-                      setShowCoverPicker(true);
-                    }}
+                    onClick={() => setShowIconPicker((v) => !v)}
                     className="flex items-center gap-1 rounded px-2 py-1 text-xs text-[#787774] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white"
                   >
-                    <ImageIcon className="h-3.5 w-3.5" />
-                    Add cover
+                    <Smile className="h-3.5 w-3.5" />
+                    Icon
                   </button>
-                )}
-              </div>
+                  {!page.cover && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onUpdatePageMeta({ cover: COVER_GALLERY[0].url });
+                        setShowCoverPicker(true);
+                      }}
+                      className="flex items-center gap-1 rounded px-2 py-1 text-xs text-[#787774] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white"
+                    >
+                      <ImageIcon className="h-3.5 w-3.5" />
+                      Add cover
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
-            {showIconPicker && (
+            {!isReadOnly && showIconPicker && (
               <div className="mt-2 inline-flex flex-wrap gap-1 rounded-lg border border-black/[0.1] bg-white p-2 shadow-lg dark:border-white/[0.12] dark:bg-[#252525]">
                 {ICON_CHOICES.map((ic) => (
                   <button
@@ -843,7 +1036,7 @@ export function BlockEditor({
               </div>
             )}
 
-            {showCoverPicker && (
+            {!isReadOnly && showCoverPicker && (
               <div className="mt-2 rounded-lg border border-black/[0.1] bg-white p-3 shadow-lg dark:border-white/[0.12] dark:bg-[#252525]">
                 <div className="mb-2 flex items-center justify-between">
                   <span className="text-xs font-medium text-[#787774]">Choose editorial cover</span>
@@ -882,16 +1075,25 @@ export function BlockEditor({
             )}
 
             {/* Page H1 Title */}
-            <input
-              type="text"
-              aria-label="Page title"
-              value={page.title}
-              onChange={(e) => onUpdatePageMeta({ title: e.target.value })}
-              placeholder="Untitled"
-              className="mt-3 w-full bg-transparent text-[34px] leading-[1.2] font-bold tracking-[-0.02em] text-[#37352F] outline-none placeholder:text-[#37352F]/25 dark:text-[#ECEBE8] dark:placeholder:text-white/20 sm:text-[40px]"
-            />
+            {isReadOnly ? (
+              <h1
+                data-testid="readonly-page-title"
+                className="mt-3 text-[34px] leading-[1.2] font-bold tracking-[-0.02em] text-[#37352F] dark:text-[#ECEBE8] sm:text-[40px]"
+              >
+                {page.title || 'Untitled'}
+              </h1>
+            ) : (
+              <input
+                type="text"
+                aria-label="Page title"
+                value={page.title}
+                onChange={(e) => onUpdatePageMeta({ title: e.target.value })}
+                placeholder="Untitled"
+                className="mt-3 w-full bg-transparent text-[34px] leading-[1.2] font-bold tracking-[-0.02em] text-[#37352F] outline-none placeholder:text-[#37352F]/25 dark:text-[#ECEBE8] dark:placeholder:text-white/20 sm:text-[40px]"
+              />
+            )}
 
-            {/* Quiet Unboxed Page Metadata Line (Zero-Pill Rule) */}
+            {/* Quiet Unboxed Page Metadata Line */}
             <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-[#787774] dark:text-[#9B9A97]">
               <span>
                 Updated {new Date(page.updatedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}
@@ -941,6 +1143,218 @@ export function BlockEditor({
               )}
             </div>
 
+            {/* Page Metadata Tagging Bar */}
+            {((page.tags && page.tags.length > 0) || !isReadOnly) && (
+              <div
+                data-testid="page-tags-bar"
+                className="mt-2.5 flex flex-wrap items-center gap-1.5 text-xs"
+              >
+                <span className="inline-flex items-center gap-1 text-[11px] text-[#787774] dark:text-[#9B9A97]">
+                  <Tag className="h-3 w-3" />
+                  <span>Tags</span>
+                </span>
+                {(page.tags ?? []).map((tag) => (
+                  <span
+                    key={tag}
+                    data-testid={`page-tag-${tag}`}
+                    className="inline-flex items-center gap-1 rounded bg-black/[0.045] px-1.5 py-0.5 font-mono text-[11px] text-[#37352F] dark:bg-white/[0.07] dark:text-[#E6E5E1]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onSelectTag?.(tag)}
+                      title={`Filter pages by #${tag}`}
+                      className="hover:text-[#2383E2] hover:underline"
+                    >
+                      #{tag}
+                    </button>
+                    {!isReadOnly && (
+                      <button
+                        type="button"
+                        data-testid={`page-tag-remove-${tag}`}
+                        aria-label={`Remove tag ${tag}`}
+                        onClick={() => handleRemoveTag(tag)}
+                        className="rounded p-0.5 text-[#787774] hover:bg-black/[0.08] hover:text-[#37352F] dark:hover:bg-white/[0.12] dark:hover:text-white"
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </button>
+                    )}
+                  </span>
+                ))}
+
+                {!isReadOnly && (
+                  <div className="relative">
+                    <input
+                      type="text"
+                      data-testid="page-tag-input"
+                      aria-label="Add page tag"
+                      value={tagInput}
+                      onFocus={() => setTagInputFocused(true)}
+                      onBlur={() => {
+                        setTimeout(() => setTagInputFocused(false), 140);
+                      }}
+                      onChange={(e) => setTagInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ',') {
+                          e.preventDefault();
+                          if (tagInput.trim()) {
+                            handleCommitTag(tagInput);
+                          }
+                        } else if (e.key === 'Backspace' && !tagInput && (page.tags?.length ?? 0) > 0) {
+                          const last = page.tags[page.tags.length - 1];
+                          handleRemoveTag(last);
+                        }
+                      }}
+                      placeholder="+ Add tag"
+                      className="h-6 w-28 rounded border border-transparent bg-transparent px-1.5 font-mono text-[11px] text-[#37352F] outline-none placeholder:text-[#9B9A97] focus:w-36 focus:border-black/[0.14] focus:bg-white dark:text-[#E6E5E1] dark:focus:border-white/[0.16] dark:focus:bg-[#232323]"
+                    />
+                    {tagInputFocused && tagSuggestions.length > 0 && (
+                      <div
+                        data-testid="page-tag-suggestions"
+                        className="absolute left-0 top-7 z-30 w-44 rounded-lg border border-black/[0.1] bg-white p-1 shadow-lg dark:border-white/[0.12] dark:bg-[#252525]"
+                      >
+                        <div className="px-2 py-0.5 text-[10px] font-medium text-[#787774]">
+                          Workspace tags
+                        </div>
+                        {tagSuggestions.map((sug) => (
+                          <button
+                            key={sug}
+                            type="button"
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              handleCommitTag(sug);
+                            }}
+                            className="flex w-full items-center justify-between rounded px-2 py-1 text-left font-mono text-[11px] text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.08]"
+                          >
+                            <span>#{sug}</span>
+                            <Plus className="h-3 w-3 opacity-60" />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Typed Object Schema Header (Capacities-style structured page metadata) */}
+            {(!isReadOnly || (page.objectType && page.objectType !== 'page')) && (() => {
+              const activeObjectDef = getObjectTypeDefinition(page.objectType);
+              return (
+                <div
+                  data-testid="typed-object-schema-bar"
+                  className="mt-3 rounded-lg border border-black/[0.07] bg-[#FBFBFA] px-3 py-2 dark:border-white/[0.08] dark:bg-[#202020]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="text-[#787774] dark:text-[#9B9A97]">Object schema</span>
+                      <span aria-hidden="true" className="text-[#B4B3AE]">·</span>
+                      {isReadOnly ? (
+                        <span className="font-medium text-[#37352F] dark:text-[#E6E5E1]">
+                          {activeObjectDef ? `${activeObjectDef.icon} ${activeObjectDef.label}` : 'Standard Page'}
+                        </span>
+                      ) : (
+                        <select
+                          aria-label="Page object schema type"
+                          data-testid="page-object-type-select"
+                          value={page.objectType ?? 'page'}
+                          onChange={(e) => {
+                            const nextType = e.target.value as ObjectTypeId;
+                            const nextDef = getObjectTypeDefinition(nextType);
+                            const existingProps: Record<string, PropertyValue> = {
+                              ...(page.objectProperties ?? {}),
+                            };
+                            if (nextDef) {
+                              for (const f of nextDef.fields) {
+                                if (existingProps[f.key] === undefined) {
+                                  existingProps[f.key] =
+                                    f.inputType === 'select' && f.options?.[0] ? f.options[0] : '';
+                                }
+                              }
+                            }
+                            onUpdatePageMeta({
+                              objectType: nextType,
+                              objectProperties: existingProps,
+                            });
+                          }}
+                          className="rounded border border-black/[0.09] bg-white px-2 py-0.5 text-xs font-medium text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#262626] dark:text-[#E6E5E1]"
+                        >
+                          <option value="page">Standard Page</option>
+                          {OBJECT_TYPE_DEFINITIONS.map((def) => (
+                            <option key={def.id} value={def.id}>
+                              {def.icon} {def.label}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                    {activeObjectDef && (
+                      <span className="text-[11px] text-[#787774] dark:text-[#9B9A97]">
+                        {activeObjectDef.description}
+                      </span>
+                    )}
+                  </div>
+
+                  {activeObjectDef && (
+                    <div className="mt-2.5 grid grid-cols-1 gap-2 border-t border-black/[0.06] pt-2.5 sm:grid-cols-2 dark:border-white/[0.07]">
+                      {activeObjectDef.fields.map((field) => {
+                        const fieldVal = String(page.objectProperties?.[field.key] ?? '');
+                        return (
+                          <label key={field.key} className="flex items-center justify-between gap-2 text-xs">
+                            <span className="shrink-0 text-[#787774] dark:text-[#9B9A97]">
+                              {field.label}
+                            </span>
+                            {isReadOnly ? (
+                              <span className="truncate font-medium text-[#37352F] dark:text-[#E6E5E1]">
+                                {fieldVal || '—'}
+                              </span>
+                            ) : field.inputType === 'select' ? (
+                              <select
+                                aria-label={field.label}
+                                value={fieldVal}
+                                onChange={(e) =>
+                                  onUpdatePageMeta({
+                                    objectProperties: {
+                                      ...(page.objectProperties ?? {}),
+                                      [field.key]: e.target.value,
+                                    },
+                                  })
+                                }
+                                className="h-7 min-w-[130px] rounded border border-black/[0.08] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.1] dark:bg-[#262626] dark:text-[#E6E5E1]"
+                              >
+                                {(field.options ?? []).map((opt) => (
+                                  <option key={opt} value={opt}>
+                                    {opt}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <input
+                                type={field.inputType === 'date' ? 'date' : 'text'}
+                                aria-label={field.label}
+                                value={fieldVal}
+                                placeholder={field.placeholder || ''}
+                                onChange={(e) =>
+                                  onUpdatePageMeta({
+                                    objectProperties: {
+                                      ...(page.objectProperties ?? {}),
+                                      [field.key]: e.target.value,
+                                    },
+                                  })
+                                }
+                                className={`h-7 flex-1 rounded border border-black/[0.08] bg-white px-2 text-xs text-[#37352F] outline-none focus:border-[#2383E2] dark:border-white/[0.1] dark:bg-[#262626] dark:text-[#E6E5E1] ${
+                                  field.inputType === 'date' ? 'font-mono tabular-nums' : ''
+                                }`}
+                              />
+                            )}
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             {/* Online + Offline File Attachments for this Post / Page */}
             <div className="mt-3">
               <AttachmentStrip
@@ -948,6 +1362,7 @@ export function BlockEditor({
                 targetId={page.id}
                 compact
                 heading="Post Attachments"
+                readOnly={isReadOnly}
               />
             </div>
           </div>
@@ -958,32 +1373,39 @@ export function BlockEditor({
           <div className="mt-6">
             <div className="mb-2 flex items-center justify-between">
               <span className="text-xs font-medium text-[#787774] dark:text-[#9B9A97]">
-                Full Markdown Editor — edits convert directly to CRDT blocks
+                {isReadOnly
+                  ? 'Read-only Markdown Source'
+                  : 'Full Markdown Editor — edits convert directly to CRDT blocks'}
               </span>
-              <div className="flex items-center gap-2">
-                {markdownSyncedBadge && (
-                  <span className="text-xs text-emerald-700 dark:text-emerald-400">
-                    Applied to blocks
-                  </span>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    onReplaceBlocksFromMarkdown(rawMarkdown);
-                    setMarkdownSyncedBadge(true);
-                    setTimeout(() => setMarkdownSyncedBadge(false), 1800);
-                  }}
-                  className="rounded-md bg-[#37352F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#262520] dark:bg-[#E6E5E1] dark:text-[#191919] dark:hover:bg-white"
-                >
-                  Apply Markdown to Blocks
-                </button>
-              </div>
+              {!isReadOnly && (
+                <div className="flex items-center gap-2">
+                  {markdownSyncedBadge && (
+                    <span className="text-xs text-emerald-700 dark:text-emerald-400">
+                      Applied to blocks
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onReplaceBlocksFromMarkdown(rawMarkdown);
+                      setMarkdownSyncedBadge(true);
+                      setTimeout(() => setMarkdownSyncedBadge(false), 1800);
+                    }}
+                    className="rounded-md bg-[#37352F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#262520] dark:bg-[#E6E5E1] dark:text-[#191919] dark:hover:bg-white"
+                  >
+                    Apply Markdown to Blocks
+                  </button>
+                </div>
+              )}
             </div>
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
               <textarea
                 aria-label="Raw Markdown source"
+                readOnly={isReadOnly}
                 value={rawMarkdown}
-                onChange={(e) => setRawMarkdown(e.target.value)}
+                onChange={(e) => {
+                  if (!isReadOnly) setRawMarkdown(e.target.value);
+                }}
                 rows={18}
                 className="min-h-[420px] w-full rounded-lg border border-black/[0.1] bg-[#FAFAFA] p-4 font-mono text-[13px] leading-relaxed text-[#37352F] outline-none focus:border-[#2383E2] dark:border-white/[0.12] dark:bg-[#202020] dark:text-[#E6E5E1]"
               />
@@ -1025,6 +1447,37 @@ export function BlockEditor({
                 {batchNotice}
               </div>
             )}
+            <DndContext
+              sensors={dndSensors}
+              collisionDetection={closestCenter}
+              onDragStart={(event: DragStartEvent) => {
+                if (isReadOnly) return;
+                setBlockMenuId(null);
+                setSlashState(null);
+                setActiveDragId(String(event.active.id));
+              }}
+              onDragEnd={(event: DragEndEvent) => {
+                setActiveDragId(null);
+                if (isReadOnly) return;
+                const { active, over } = event;
+                if (!over || active.id === over.id) return;
+                const draggedId = String(active.id);
+                const overId = String(over.id);
+                const targetIndex = orderedBlockIds.indexOf(overId);
+                if (targetIndex === -1) return;
+                if (
+                  selectedBlockSet.has(draggedId) &&
+                  selectedBlockIds.length > 1 &&
+                  onBatchMoveBlocks
+                ) {
+                  onBatchMoveBlocks(selectedBlockIds, { kind: 'index', targetIndex });
+                } else {
+                  onMoveBlock(draggedId, targetIndex);
+                }
+              }}
+              onDragCancel={() => setActiveDragId(null)}
+            >
+              <SortableContext items={orderedBlockIds} strategy={verticalListSortingStrategy}>
             {orderedBlocks.map((block, index) => {
               if (block.type === 'numbered_list') {
                 numberedCounter += 1;
@@ -1037,17 +1490,32 @@ export function BlockEditor({
               const tintClass = getBlockTintClass(block.bgColor);
 
               return (
-                <div
+                <SortableBlockRow
                   key={block.id}
+                  id={block.id}
+                  disabled={isReadOnly || Boolean(marqueeRect)}
+                >
+                  {({
+                    setNodeRef,
+                    style: dndStyle,
+                    isDragging,
+                    isOver,
+                    handleAttributes,
+                    handleListeners,
+                  }) => (
+                <div
                   ref={(el) => {
+                    setNodeRef(el);
                     blockRowRefs.current[block.id] = el;
                   }}
                   data-block-id={block.id}
+                  data-block-order={block.order}
                   data-block-type={block.type}
                   data-block-color={block.bgColor ?? 'default'}
                   data-selected={isSelected ? 'true' : 'false'}
-                  draggable={!marqueeRect}
+                  data-dragging={isDragging ? 'true' : 'false'}
                   onMouseDownCapture={(e) => {
+                    if (isReadOnly) return;
                     if (e.shiftKey && e.button === 0) {
                       const target = e.target as HTMLElement | null;
                       if (target?.closest('[role="menu"]')) return;
@@ -1066,6 +1534,8 @@ export function BlockEditor({
                       return;
                     }
                     if (!e.metaKey && !e.ctrlKey && !e.shiftKey) {
+                      const target = e.target as HTMLElement | null;
+                      if (target?.closest('[data-dnd-handle="true"]')) return;
                       setSelectionAnchorId(block.id);
                       if (selectedBlockIds.length > 0) {
                         setSelectedBlockIds([]);
@@ -1073,93 +1543,80 @@ export function BlockEditor({
                     }
                   }}
                   onClickCapture={(e) => {
-                    if (e.shiftKey || e.metaKey || e.ctrlKey) {
+                    if (!isReadOnly && (e.shiftKey || e.metaKey || e.ctrlKey)) {
                       e.preventDefault();
                       e.stopPropagation();
                     }
                   }}
-                  onDragStart={(e) => {
-                    if (e.metaKey || e.ctrlKey || marqueeRect) {
-                      e.preventDefault();
-                      return;
-                    }
-                    setDragBlockId(block.id);
-                  }}
-                  onDragOver={(e) => e.preventDefault()}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    if (dragBlockId && dragBlockId !== block.id) {
-                      if (
-                        selectedBlockSet.has(dragBlockId) &&
-                        selectedBlockIds.length > 1 &&
-                        onBatchMoveBlocks
-                      ) {
-                        onBatchMoveBlocks(selectedBlockIds, { kind: 'index', targetIndex: index });
-                      } else {
-                        onMoveBlock(dragBlockId, index);
-                      }
-                    }
-                    setDragBlockId(null);
-                  }}
                   className={`group/block relative flex items-start gap-1 rounded-md px-1.5 py-0.5 transition-colors ${
-                    isSelected
-                      ? 'bg-[#2383E2]/[0.11] ring-1 ring-[#2383E2]/45 dark:bg-[#2383E2]/[0.18] dark:ring-[#2383E2]/55'
-                      : tintClass
+                    isDragging
+                      ? 'z-10 opacity-35 ring-1 ring-dashed ring-[#2383E2]/55 bg-[#2383E2]/[0.04]'
+                      : isOver && activeDragId && activeDragId !== block.id
+                        ? 'bg-[#2383E2]/[0.06] ring-1 ring-[#2383E2]/40'
+                        : isSelected
+                          ? 'bg-[#2383E2]/[0.11] ring-1 ring-[#2383E2]/45 dark:bg-[#2383E2]/[0.18] dark:ring-[#2383E2]/55'
+                          : tintClass
                   }`}
-                  style={{ paddingLeft: `${(block.indent ?? 0) * 24 + 6}px` }}
+                  style={{ ...dndStyle, paddingLeft: `${(block.indent ?? 0) * 24 + 6}px` }}
                 >
-                  {/* Left Notion Gutter (+ and drag/select handle overhanging left margin on desktop) */}
-                  <div
-                    className={`mt-0.5 flex shrink-0 items-center transition-opacity sm:absolute sm:-left-11 sm:top-0.5 sm:mt-0 ${
-                      isSelected
-                        ? 'opacity-100'
-                        : 'opacity-0 group-hover/block:opacity-100 focus-within:opacity-100'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const newId = onAddBlock(block.id, { type: 'paragraph', content: '' });
-                        focusBlock(newId);
-                      }}
-                      aria-label="Add block below"
-                      className="flex h-6 w-5 items-center justify-center rounded text-[#A09F9A] hover:bg-black/[0.06] hover:text-[#37352F] dark:hover:bg-white/[0.08] dark:hover:text-white"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        if (e.shiftKey) {
-                          const anchor = selectionAnchorId ?? focusedBlockId ?? block.id;
-                          setSelectedBlockIds(
-                            computeShiftSelectionRange(orderedBlockIds, anchor, block.id)
-                          );
-                          return;
-                        }
-                        if (e.metaKey || e.ctrlKey) {
-                          setSelectedBlockIds((prev) =>
-                            toggleBlockInSelection(orderedBlockIds, prev, block.id)
-                          );
-                          setSelectionAnchorId(block.id);
-                          return;
-                        }
-                        setBlockMenuId(blockMenuId === block.id ? null : block.id);
-                      }}
-                      aria-label="Block options and drag handle (Shift+Click to multi-select)"
-                      title="Drag to reorder · Click for options · Shift+Click to multi-select"
-                      className={`flex h-6 w-5 cursor-grab items-center justify-center rounded active:cursor-grabbing ${
-                        isSelected
-                          ? 'bg-[#2383E2]/15 text-[#2383E2]'
-                          : 'text-[#A09F9A] hover:bg-black/[0.06] hover:text-[#37352F] dark:hover:bg-white/[0.08] dark:hover:text-white'
+                  {/* Left Notion Gutter (+ and dnd-kit drag/select handle overhanging left margin on desktop) */}
+                  {!isReadOnly && (
+                    <div
+                      className={`mt-0.5 flex shrink-0 items-center transition-opacity sm:absolute sm:-left-11 sm:top-0.5 sm:mt-0 ${
+                        isSelected || isDragging
+                          ? 'opacity-100'
+                          : 'opacity-0 group-hover/block:opacity-100 focus-within:opacity-100'
                       }`}
                     >
-                      <GripVertical className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const newId = onAddBlock(block.id, { type: 'paragraph', content: '' });
+                          focusBlock(newId);
+                        }}
+                        aria-label="Add block below"
+                        className="flex h-6 w-5 items-center justify-center rounded text-[#A09F9A] hover:bg-black/[0.06] hover:text-[#37352F] dark:hover:bg-white/[0.08] dark:hover:text-white"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        data-dnd-handle="true"
+                        data-testid={`block-drag-handle-${block.id}`}
+                        {...handleAttributes}
+                        {...handleListeners}
+                        onClick={(e) => {
+                          if (e.shiftKey) {
+                            const anchor = selectionAnchorId ?? focusedBlockId ?? block.id;
+                            setSelectedBlockIds(
+                              computeShiftSelectionRange(orderedBlockIds, anchor, block.id)
+                            );
+                            return;
+                          }
+                          if (e.metaKey || e.ctrlKey) {
+                            setSelectedBlockIds((prev) =>
+                              toggleBlockInSelection(orderedBlockIds, prev, block.id)
+                            );
+                            setSelectionAnchorId(block.id);
+                            return;
+                          }
+                          setBlockMenuId(blockMenuId === block.id ? null : block.id);
+                        }}
+                        aria-label="Block options and drag handle (Shift+Click to multi-select)"
+                        title="Drag to reorder · Click for options · Shift+Click to multi-select"
+                        className={`flex h-6 w-5 touch-none cursor-grab items-center justify-center rounded active:cursor-grabbing ${
+                          isSelected || isDragging
+                            ? 'bg-[#2383E2]/15 text-[#2383E2]'
+                            : 'text-[#A09F9A] hover:bg-black/[0.06] hover:text-[#37352F] dark:hover:bg-white/[0.08] dark:hover:text-white'
+                        }`}
+                      >
+                        <GripVertical className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
 
                   {/* Block Action Menu */}
-                  {blockMenuId === block.id && (
+                  {!isReadOnly && blockMenuId === block.id && (
                     <div
                       role="menu"
                       className="absolute left-8 top-7 z-40 w-48 rounded-lg border border-black/[0.1] bg-white p-1 shadow-xl dark:border-white/[0.12] dark:bg-[#252525]"
@@ -1242,7 +1699,8 @@ export function BlockEditor({
                       ))}
 
                     {/* Floating Contextual Inline Formatting & AI Toolbar when text block is focused */}
-                    {isFocused &&
+                    {!isReadOnly &&
+                      isFocused &&
                       block.type !== 'code' &&
                       block.type !== 'divider' &&
                       block.type !== 'image' &&
@@ -1324,6 +1782,32 @@ export function BlockEditor({
                           >
                             [[Link]]
                           </button>
+                          <span className="mx-0.5 h-3.5 w-px bg-black/[0.1] dark:bg-white/[0.12]" />
+                          {(
+                            [
+                              { align: 'left', icon: <AlignLeft className="h-3.5 w-3.5" />, label: 'Align left' },
+                              { align: 'center', icon: <AlignCenter className="h-3.5 w-3.5" />, label: 'Align center' },
+                              { align: 'right', icon: <AlignRight className="h-3.5 w-3.5" />, label: 'Align right' },
+                            ] as Array<{ align: TextAlignment; icon: React.ReactNode; label: string }>
+                          ).map((item) => (
+                            <button
+                              key={item.align}
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                onUpdateBlock(block.id, { textAlign: item.align });
+                              }}
+                              aria-label={item.label}
+                              title={item.label}
+                              className={`flex h-6 w-6 items-center justify-center rounded transition-colors ${
+                                (block.textAlign ?? 'left') === item.align
+                                  ? 'bg-[#2383E2]/12 text-[#2383E2]'
+                                  : 'text-[#37352F] hover:bg-black/[0.06] dark:text-[#E6E5E1] dark:hover:bg-white/[0.08]'
+                              }`}
+                            >
+                              {item.icon}
+                            </button>
+                          ))}
                           {onOpenAiForBlock && (
                             <>
                               <span className="mx-0.5 h-3.5 w-px bg-black/[0.1] dark:bg-white/[0.12]" />
@@ -1357,24 +1841,32 @@ export function BlockEditor({
                               referrerPolicy="no-referrer"
                               className="max-h-[380px] w-full rounded-md object-cover"
                             />
-                            <div className="flex items-center gap-2">
-                              <input
-                                type="text"
-                                aria-label="Image caption"
-                                value={block.content}
-                                onChange={(e) => onUpdateBlock(block.id, { content: e.target.value })}
-                                placeholder="Add a caption..."
-                                className="flex-1 bg-transparent text-xs text-[#787774] outline-none"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => onUpdateBlock(block.id, { imageUrl: '' })}
-                                className="text-[11px] text-[#787774] hover:text-[#37352F] dark:hover:text-white"
-                              >
-                                Change URL
-                              </button>
-                            </div>
+                            {isReadOnly ? (
+                              block.content ? (
+                                <p className="text-xs text-[#787774]">{block.content}</p>
+                              ) : null
+                            ) : (
+                              <div className="flex items-center gap-2">
+                                <input
+                                  type="text"
+                                  aria-label="Image caption"
+                                  value={block.content}
+                                  onChange={(e) => onUpdateBlock(block.id, { content: e.target.value })}
+                                  placeholder="Add a caption..."
+                                  className="flex-1 bg-transparent text-xs text-[#787774] outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => onUpdateBlock(block.id, { imageUrl: '' })}
+                                  className="text-[11px] text-[#787774] hover:text-[#37352F] dark:hover:text-white"
+                                >
+                                  Change URL
+                                </button>
+                              </div>
+                            )}
                           </div>
+                        ) : isReadOnly ? (
+                          <div className="text-xs text-[#787774]">No image URL configured.</div>
                         ) : (
                           <div className="flex flex-wrap items-center gap-2">
                             <ImageIcon className="h-4 w-4 text-[#787774]" />
@@ -1404,19 +1896,25 @@ export function BlockEditor({
                     ) : block.type === 'code' ? (
                       <div className="my-1.5 overflow-hidden rounded-lg border border-black/[0.08] bg-[#F7F6F3] dark:border-white/[0.08] dark:bg-[#232323]">
                         <div className="flex items-center justify-between border-b border-black/[0.06] px-3 py-1.5 dark:border-white/[0.06]">
-                          <select
-                            aria-label="Code language"
-                            value={block.language || 'typescript'}
-                            onChange={(e) => onUpdateBlock(block.id, { language: e.target.value })}
-                            className="bg-transparent font-mono text-xs text-[#787774] outline-none dark:text-[#9B9A97]"
-                          >
-                            <option value="typescript">typescript</option>
-                            <option value="json">json</option>
-                            <option value="sql">sql</option>
-                            <option value="bash">bash</option>
-                            <option value="markdown">markdown</option>
-                            <option value="python">python</option>
-                          </select>
+                          {isReadOnly ? (
+                            <span className="font-mono text-xs text-[#787774] dark:text-[#9B9A97]">
+                              {block.language || 'typescript'}
+                            </span>
+                          ) : (
+                            <select
+                              aria-label="Code language"
+                              value={block.language || 'typescript'}
+                              onChange={(e) => onUpdateBlock(block.id, { language: e.target.value })}
+                              className="bg-transparent font-mono text-xs text-[#787774] outline-none dark:text-[#9B9A97]"
+                            >
+                              <option value="typescript">typescript</option>
+                              <option value="json">json</option>
+                              <option value="sql">sql</option>
+                              <option value="bash">bash</option>
+                              <option value="markdown">markdown</option>
+                              <option value="python">python</option>
+                            </select>
+                          )}
                           <button
                             type="button"
                             onClick={() => {
@@ -1437,37 +1935,49 @@ export function BlockEditor({
                             )}
                           </button>
                         </div>
-                        <textarea
-                          ref={(el) => {
-                            inputRefs.current[block.id] = el;
-                          }}
-                          aria-label="Code block"
-                          value={block.content}
-                          onChange={(e) => handleBlockChange(block, e.target.value)}
-                          onFocus={() => setFocusedBlockId(block.id)}
-                          onBlur={() => setFocusedBlockId(null)}
-                          onKeyDown={(e) => handleBlockKeyDown(e, block, index)}
-                          rows={Math.max(3, block.content.split('\n').length)}
-                          className="w-full resize-none bg-transparent p-3.5 font-mono text-[13px] leading-relaxed text-[#37352F] outline-none dark:text-[#E6E5E1]"
-                        />
+                        {isReadOnly ? (
+                          <pre className="overflow-x-auto p-3.5 font-mono text-[13px] leading-relaxed text-[#37352F] dark:text-[#E6E5E1]">
+                            <code>{block.content}</code>
+                          </pre>
+                        ) : (
+                          <textarea
+                            ref={(el) => {
+                              inputRefs.current[block.id] = el;
+                            }}
+                            aria-label="Code block"
+                            value={block.content}
+                            onChange={(e) => handleBlockChange(block, e.target.value)}
+                            onFocus={() => setFocusedBlockId(block.id)}
+                            onBlur={() => setFocusedBlockId(null)}
+                            onKeyDown={(e) => handleBlockKeyDown(e, block, index)}
+                            rows={Math.max(3, block.content.split('\n').length)}
+                            className="w-full resize-none bg-transparent p-3.5 font-mono text-[13px] leading-relaxed text-[#37352F] outline-none dark:text-[#E6E5E1]"
+                          />
+                        )}
                       </div>
                     ) : block.type === 'callout' ? (
                       <div className="my-1.5 flex items-start gap-3 rounded-lg border border-black/[0.07] bg-[#F7F6F3] px-4 py-3.5 dark:border-white/[0.08] dark:bg-[#242424]">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const curIdx = CALLOUT_ICONS.indexOf(block.icon || '💡');
-                            const nextIcon = CALLOUT_ICONS[(curIdx + 1) % CALLOUT_ICONS.length];
-                            onUpdateBlock(block.id, { icon: nextIcon });
-                          }}
-                          title="Click to cycle callout icon"
-                          aria-label="Change callout icon"
-                          className="mt-0.5 shrink-0 rounded p-0.5 text-lg leading-none hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
-                        >
-                          {block.icon || '💡'}
-                        </button>
+                        {isReadOnly ? (
+                          <span className="mt-0.5 shrink-0 p-0.5 text-lg leading-none">
+                            {block.icon || '💡'}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const curIdx = CALLOUT_ICONS.indexOf(block.icon || '💡');
+                              const nextIcon = CALLOUT_ICONS[(curIdx + 1) % CALLOUT_ICONS.length];
+                              onUpdateBlock(block.id, { icon: nextIcon });
+                            }}
+                            title="Click to cycle callout icon"
+                            aria-label="Change callout icon"
+                            className="mt-0.5 shrink-0 rounded p-0.5 text-lg leading-none hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
+                          >
+                            {block.icon || '💡'}
+                          </button>
+                        )}
                         <div className="min-w-0 flex-1">
-                          {isFocused ? (
+                          {!isReadOnly && isFocused ? (
                             <textarea
                               ref={(el) => {
                                 inputRefs.current[block.id] = el;
@@ -1483,10 +1993,10 @@ export function BlockEditor({
                           ) : (
                             <div
                               onClick={(e) => {
-                                if (e.shiftKey || e.metaKey || e.ctrlKey) return;
+                                if (isReadOnly || e.shiftKey || e.metaKey || e.ctrlKey) return;
                                 focusBlock(block.id);
                               }}
-                              className="cursor-text leading-relaxed text-[#37352F] dark:text-[#E6E5E1]"
+                              className={`${isReadOnly ? 'cursor-default' : 'cursor-text'} leading-relaxed text-[#37352F] dark:text-[#E6E5E1]`}
                             >
                               {block.content ? renderInlineContent(block.content) : <span className="text-[#9B9A97]">Callout note...</span>}
                             </div>
@@ -1494,48 +2004,297 @@ export function BlockEditor({
                         </div>
                       </div>
                     ) : block.type === 'toggle' ? (
-                      <div className="my-1 rounded-md py-0.5">
-                        <div className="flex items-start gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => onUpdateBlock(block.id, { collapsed: !block.collapsed })}
-                            aria-label={block.collapsed ? 'Expand toggle' : 'Collapse toggle'}
-                            aria-expanded={!block.collapsed}
-                            className="mt-1 flex h-5 w-5 shrink-0 items-center justify-center rounded text-[#787774] hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
+                      (() => {
+                        const toggleCollapsed = isReadOnly
+                          ? (localToggleCollapsed[block.id] ?? Boolean(block.collapsed))
+                          : Boolean(block.collapsed);
+                        return (
+                          <div className="my-1 rounded-md py-0.5">
+                            <div className="flex items-start gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (isReadOnly) {
+                                    setLocalToggleCollapsed((prev) => ({
+                                      ...prev,
+                                      [block.id]: !toggleCollapsed,
+                                    }));
+                                  } else {
+                                    onUpdateBlock(block.id, { collapsed: !block.collapsed });
+                                  }
+                                }}
+                                aria-label={toggleCollapsed ? 'Expand toggle' : 'Collapse toggle'}
+                                aria-expanded={!toggleCollapsed}
+                                className="mt-1 flex h-5 w-5 shrink-0 items-center justify-center rounded text-[#787774] hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
+                              >
+                                {toggleCollapsed ? (
+                                  <ChevronRight className="h-4 w-4" />
+                                ) : (
+                                  <ChevronDown className="h-4 w-4" />
+                                )}
+                              </button>
+                              <div className="min-w-0 flex-1">
+                                {isReadOnly ? (
+                                  <div className="font-medium leading-relaxed text-[#37352F] dark:text-[#E6E5E1]">
+                                    {renderInlineContent(block.content)}
+                                  </div>
+                                ) : (
+                                  <textarea
+                                    ref={(el) => {
+                                      inputRefs.current[block.id] = el;
+                                    }}
+                                    aria-label="Toggle title"
+                                    value={block.content}
+                                    onChange={(e) => handleBlockChange(block, e.target.value)}
+                                    onFocus={() => setFocusedBlockId(block.id)}
+                                    onBlur={() => setFocusedBlockId(null)}
+                                    onKeyDown={(e) => handleBlockKeyDown(e, block, index)}
+                                    rows={1}
+                                    placeholder="Toggle heading..."
+                                    className="w-full resize-none bg-transparent font-medium leading-relaxed text-[#37352F] outline-none dark:text-[#E6E5E1]"
+                                  />
+                                )}
+                                {!toggleCollapsed &&
+                                  (isReadOnly ? (
+                                    block.toggleBody ? (
+                                      <div className="mt-1 whitespace-pre-wrap rounded-md bg-[#FAFAFA] px-3 py-2 text-[14px] leading-relaxed text-[#5A5852] dark:bg-[#222222] dark:text-[#B4B3AE]">
+                                        {renderInlineContent(block.toggleBody)}
+                                      </div>
+                                    ) : null
+                                  ) : (
+                                    <textarea
+                                      aria-label="Toggle body"
+                                      value={block.toggleBody ?? ''}
+                                      onChange={(e) => onUpdateBlock(block.id, { toggleBody: e.target.value })}
+                                      rows={Math.max(2, (block.toggleBody ?? '').split('\n').length)}
+                                      placeholder="Add nested details inside this toggle..."
+                                      className="mt-1 w-full resize-none rounded-md bg-[#FAFAFA] px-3 py-2 text-[14px] leading-relaxed text-[#5A5852] outline-none focus:bg-[#F5F5F3] dark:bg-[#222222] dark:text-[#B4B3AE] dark:focus:bg-[#262626]"
+                                    />
+                                  ))}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })()
+                    ) : block.type === 'columns' ? (
+                      (() => {
+                        const cols =
+                          block.columns && block.columns.length >= 2
+                            ? block.columns
+                            : [
+                                { id: 'col_1', content: block.content || '' },
+                                { id: 'col_2', content: '' },
+                              ];
+                        const gridCls =
+                          cols.length === 4
+                            ? 'md:grid-cols-4'
+                            : cols.length === 3
+                              ? 'md:grid-cols-3'
+                              : 'md:grid-cols-2';
+                        return (
+                          <div
+                            data-testid={`columns-block-${block.id}`}
+                            className="my-2 rounded-lg border border-black/[0.08] bg-[#FBFBFA] p-3 dark:border-white/[0.09] dark:bg-[#202020]"
                           >
-                            {block.collapsed ? (
-                              <ChevronRight className="h-4 w-4" />
-                            ) : (
-                              <ChevronDown className="h-4 w-4" />
+                            {!isReadOnly && (
+                              <div className="mb-2 flex items-center justify-between text-[11px] text-[#787774]">
+                                <span>Multi-column layout · {cols.length} columns</span>
+                                <div className="flex items-center gap-2">
+                                  {cols.length < 4 && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onUpdateBlock(block.id, {
+                                          columns: [
+                                            ...cols,
+                                            { id: `col_${cols.length + 1}_${Date.now().toString(36)}`, content: '' },
+                                          ],
+                                        })
+                                      }
+                                      className="font-medium text-[#2383E2] hover:underline"
+                                    >
+                                      + Add column
+                                    </button>
+                                  )}
+                                  {cols.length > 2 && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onUpdateBlock(block.id, {
+                                          columns: cols.slice(0, -1),
+                                        })
+                                      }
+                                      className="text-[#787774] hover:text-[#37352F] dark:hover:text-white"
+                                    >
+                                      Remove last
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
                             )}
-                          </button>
-                          <div className="min-w-0 flex-1">
-                            <textarea
-                              ref={(el) => {
-                                inputRefs.current[block.id] = el;
-                              }}
-                              aria-label="Toggle title"
-                              value={block.content}
-                              onChange={(e) => handleBlockChange(block, e.target.value)}
-                              onFocus={() => setFocusedBlockId(block.id)}
-                              onBlur={() => setFocusedBlockId(null)}
-                              onKeyDown={(e) => handleBlockKeyDown(e, block, index)}
-                              rows={1}
-                              placeholder="Toggle heading..."
-                              className="w-full resize-none bg-transparent font-medium leading-relaxed text-[#37352F] outline-none dark:text-[#E6E5E1]"
-                            />
-                            {!block.collapsed && (
+                            <div className={`grid grid-cols-1 gap-3 ${gridCls}`}>
+                              {cols.map((col, colIdx) => (
+                                <div
+                                  key={col.id}
+                                  className="rounded-md border border-black/[0.06] bg-white p-2.5 dark:border-white/[0.07] dark:bg-[#191919]"
+                                >
+                                  {isReadOnly ? (
+                                    <div className="whitespace-pre-wrap text-[14px] leading-relaxed text-[#37352F] dark:text-[#E6E5E1]">
+                                      {col.content ? renderInlineContent(col.content) : '—'}
+                                    </div>
+                                  ) : (
+                                    <textarea
+                                      aria-label={`Column ${colIdx + 1}`}
+                                      value={col.content}
+                                      rows={Math.max(2, col.content.split('\n').length)}
+                                      placeholder={`Column ${colIdx + 1}...`}
+                                      onChange={(e) => {
+                                        const nextCols = cols.map((c, idx) =>
+                                          idx === colIdx ? { ...c, content: e.target.value } : c
+                                        );
+                                        onUpdateBlock(block.id, { columns: nextCols });
+                                      }}
+                                      className="w-full resize-none bg-transparent text-[14px] leading-relaxed text-[#37352F] outline-none dark:text-[#E6E5E1]"
+                                    />
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        );
+                      })()
+                    ) : block.type === 'synced_block' ? (
+                      (() => {
+                        const locations = findSyncedBlockLocations(allPages, block.syncGroupId);
+                        return (
+                          <div
+                            data-testid={`synced-block-${block.id}`}
+                            className="my-2 rounded-lg border border-[#D9730D]/35 bg-[#FFFDF8] p-3 dark:border-[#D9730D]/40 dark:bg-[#241E17]"
+                          >
+                            <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                              <div className="flex flex-wrap items-center gap-1.5 text-[#9A5209] dark:text-[#F2A65A]">
+                                <RefreshCw className="h-3.5 w-3.5 shrink-0" />
+                                <span className="font-medium tabular-nums">
+                                  Synced across {Math.max(1, locations.length)} page{locations.length === 1 ? '' : 's'}
+                                </span>
+                                {locations
+                                  .filter((loc) => loc.pageId !== page.id)
+                                  .map((loc) => (
+                                    <React.Fragment key={`${loc.pageId}:${loc.blockId}`}>
+                                      <span aria-hidden="true">·</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => onNavigatePage(loc.pageId)}
+                                        className="underline hover:opacity-80"
+                                      >
+                                        {loc.pageIcon} {loc.pageTitle}
+                                      </button>
+                                    </React.Fragment>
+                                  ))}
+                              </div>
+                              {!isReadOnly && onCreateSyncedMirror && otherPages.length > 0 && (
+                                <select
+                                  aria-label="Mirror synced block to another page"
+                                  value=""
+                                  onChange={(e) => {
+                                    const destId = e.target.value;
+                                    if (!destId) return;
+                                    const created = onCreateSyncedMirror(block.id, destId);
+                                    if (created) {
+                                      const destTitle = allPages[destId]?.title || 'page';
+                                      showTemporaryNotice(`Mirrored synced block to "${destTitle}"`);
+                                    }
+                                  }}
+                                  className="h-6 rounded border border-[#D9730D]/30 bg-white px-2 text-[11px] text-[#37352F] outline-none dark:bg-[#2A231C] dark:text-[#E6E5E1]"
+                                >
+                                  <option value="">Mirror to page...</option>
+                                  {otherPages.map((op) => (
+                                    <option key={op.id} value={op.id}>
+                                      {op.icon} {op.title}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                            </div>
+                            {isReadOnly ? (
+                              <div className="whitespace-pre-wrap text-[14.5px] leading-relaxed text-[#37352F] dark:text-[#E6E5E1]">
+                                {block.content ? renderInlineContent(block.content) : '—'}
+                              </div>
+                            ) : (
                               <textarea
-                                aria-label="Toggle body"
-                                value={block.toggleBody ?? ''}
-                                onChange={(e) => onUpdateBlock(block.id, { toggleBody: e.target.value })}
-                                rows={Math.max(2, (block.toggleBody ?? '').split('\n').length)}
-                                placeholder="Add nested details inside this toggle..."
-                                className="mt-1 w-full resize-none rounded-md bg-[#FAFAFA] px-3 py-2 text-[14px] leading-relaxed text-[#5A5852] outline-none focus:bg-[#F5F5F3] dark:bg-[#222222] dark:text-[#B4B3AE] dark:focus:bg-[#262626]"
+                                aria-label="Synced block content"
+                                value={block.content}
+                                rows={Math.max(2, block.content.split('\n').length)}
+                                onFocus={() => setFocusedBlockId(block.id)}
+                                onChange={(e) => onUpdateBlock(block.id, { content: e.target.value })}
+                                placeholder="Write live synced content — edits propagate everywhere..."
+                                className="w-full resize-none bg-transparent text-[14.5px] leading-relaxed text-[#37352F] outline-none dark:text-[#E6E5E1]"
                               />
                             )}
                           </div>
-                        </div>
+                        );
+                      })()
+                    ) : block.type === 'button' ? (
+                      (() => {
+                        const spec: ButtonAutomationSpec = block.buttonConfig ?? {
+                          label: block.content || 'Log Action to Today',
+                          style: 'primary',
+                          condition: { operator: 'always' },
+                          actions: [
+                            {
+                              kind: 'append_block_to_page',
+                              targetPageId: 'daily_today',
+                              blockType: 'todo',
+                              template: 'Follow up from {{page.title}} ({{date}})',
+                            },
+                          ],
+                        };
+                        return (
+                          <div className="my-2 flex flex-wrap items-center gap-2.5 rounded-lg border border-black/[0.07] bg-[#FBFBFA] px-3 py-2.5 dark:border-white/[0.08] dark:bg-[#202020]">
+                            <button
+                              type="button"
+                              data-testid={`editor-action-btn-${block.id}`}
+                              disabled={isReadOnly}
+                              onClick={() => {
+                                if (!onExecuteBlockButton) return;
+                                const res = onExecuteBlockButton(spec);
+                                showTemporaryNotice(res.summary);
+                              }}
+                              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#2383E2] px-3 text-xs font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#1B6EC2] disabled:opacity-50"
+                            >
+                              <Zap className="h-3.5 w-3.5" />
+                              <span>{spec.label}</span>
+                            </button>
+                            {!isReadOnly && (
+                              <input
+                                type="text"
+                                aria-label="Action button label"
+                                value={spec.label}
+                                onChange={(e) =>
+                                  onUpdateBlock(block.id, {
+                                    buttonConfig: { ...spec, label: e.target.value },
+                                  })
+                                }
+                                placeholder="Button label..."
+                                className="h-7 w-44 rounded border border-black/[0.09] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#262626] dark:text-[#E6E5E1]"
+                              />
+                            )}
+                            <span className="text-[11px] text-[#787774] dark:text-[#9B9A97]">
+                              Runs {spec.actions.length} rule action{spec.actions.length === 1 ? '' : 's'}
+                            </span>
+                          </div>
+                        );
+                      })()
+                    ) : block.type === 'sketch' ? (
+                      <div className="my-2">
+                        <SketchBlock
+                          blockId={block.id}
+                          strokes={block.sketchStrokes ?? []}
+                          height={block.sketchHeight}
+                          caption={block.content}
+                          readOnly={isReadOnly}
+                          onChange={(patch) => onUpdateBlock(block.id, patch)}
+                        />
                       </div>
                     ) : (
                       <div
@@ -1548,10 +2307,13 @@ export function BlockEditor({
                         {block.type === 'todo' && (
                           <input
                             type="checkbox"
+                            disabled={isReadOnly}
                             aria-label={`Mark "${block.content || 'task'}" complete`}
                             checked={Boolean(block.checked)}
-                            onChange={(e) => onUpdateBlock(block.id, { checked: e.target.checked })}
-                            className="mt-1.5 h-4 w-4 shrink-0 cursor-pointer rounded accent-[#2383E2]"
+                            onChange={(e) => {
+                              if (!isReadOnly) onUpdateBlock(block.id, { checked: e.target.checked });
+                            }}
+                            className={`mt-1.5 h-4 w-4 shrink-0 rounded accent-[#2383E2] ${isReadOnly ? 'cursor-default opacity-75' : 'cursor-pointer'}`}
                           />
                         )}
                         {block.type === 'bulleted_list' && (
@@ -1566,7 +2328,7 @@ export function BlockEditor({
                         )}
 
                         <div className="min-w-0 flex-1">
-                          {isFocused || !block.content ? (
+                          {!isReadOnly && (isFocused || !block.content) ? (
                             <textarea
                               ref={(el) => {
                                 inputRefs.current[block.id] = el;
@@ -1595,6 +2357,12 @@ export function BlockEditor({
                                         : "Type '/' for commands..."
                               }
                               className={`w-full resize-none bg-transparent outline-none placeholder:text-[#37352F]/28 dark:placeholder:text-white/22 ${
+                                block.textAlign === 'center'
+                                  ? 'text-center'
+                                  : block.textAlign === 'right'
+                                    ? 'text-right'
+                                    : 'text-left'
+                              } ${
                                 block.type === 'heading1'
                                   ? 'mt-4 text-[28px] font-bold leading-tight tracking-[-0.02em] text-[#37352F] dark:text-white'
                                   : block.type === 'heading2'
@@ -1609,10 +2377,16 @@ export function BlockEditor({
                           ) : (
                             <div
                               onClick={(e) => {
-                                if (e.shiftKey || e.metaKey || e.ctrlKey) return;
+                                if (isReadOnly || e.shiftKey || e.metaKey || e.ctrlKey) return;
                                 focusBlock(block.id);
                               }}
-                              className={`cursor-text whitespace-pre-wrap ${
+                              className={`${isReadOnly ? 'cursor-default' : 'cursor-text'} whitespace-pre-wrap ${
+                                block.textAlign === 'center'
+                                  ? 'text-center'
+                                  : block.textAlign === 'right'
+                                    ? 'text-right'
+                                    : 'text-left'
+                              } ${
                                 block.type === 'heading1'
                                   ? 'mt-4 text-[28px] font-bold leading-tight tracking-[-0.02em] text-[#37352F] dark:text-white'
                                   : block.type === 'heading2'
@@ -1624,7 +2398,7 @@ export function BlockEditor({
                                         : 'leading-relaxed text-[#37352F] dark:text-[#E6E5E1]'
                               }`}
                             >
-                              {renderInlineContent(block.content)}
+                              {block.content ? renderInlineContent(block.content) : null}
                             </div>
                           )}
                         </div>
@@ -1632,7 +2406,7 @@ export function BlockEditor({
                     )}
 
                     {/* Slash Command Palette */}
-                    {slashState && slashState.blockId === block.id && (
+                    {!isReadOnly && slashState && slashState.blockId === block.id && (
                       <div
                         role="listbox"
                         aria-label="Slash command blocks"
@@ -1680,7 +2454,8 @@ export function BlockEditor({
                       </div>
                     )}
                     {/* Smart Context Next-Block Suggestion Strip (instant local + optional AI) */}
-                    {isFocused &&
+                    {!isReadOnly &&
+                      isFocused &&
                       !slashState &&
                       block.content.trim().length >= 4 &&
                       (() => {
@@ -1742,27 +2517,68 @@ export function BlockEditor({
                       })()}
                   </div>
                 </div>
+                  )}
+                </SortableBlockRow>
               );
             })}
+              </SortableContext>
+
+              <DragOverlay
+                dropAnimation={{
+                  duration: 160,
+                  easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
+                }}
+              >
+                {activeDragId ? (() => {
+                  const activeBlock = page.blocks[activeDragId];
+                  if (!activeBlock) return null;
+                  const batchCount =
+                    selectedBlockSet.has(activeDragId) && selectedBlockIds.length > 1
+                      ? selectedBlockIds.length
+                      : 1;
+                  return (
+                    <div
+                      data-testid="block-drag-overlay"
+                      className="flex max-w-xl items-center gap-2.5 rounded-lg border border-[#2383E2]/45 bg-white/95 px-3 py-2 text-sm text-[#37352F] shadow-lg backdrop-blur-xs dark:border-[#2383E2]/55 dark:bg-[#252525]/95 dark:text-[#E6E5E1]"
+                    >
+                      <GripVertical className="h-4 w-4 shrink-0 text-[#2383E2]" />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium">
+                          {activeBlock.content?.trim() || `${activeBlock.type.replace('_', ' ')} block`}
+                        </div>
+                        <div className="text-[11px] text-[#787774] dark:text-[#9B9A97]">
+                          {batchCount > 1
+                            ? `Reordering ${batchCount} selected blocks`
+                            : activeBlock.type.replace('_', ' ')}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })() : null}
+              </DragOverlay>
+            </DndContext>
 
             {/* Click-below-to-add-block affordance */}
-            <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  const last = orderedBlocks[orderedBlocks.length - 1];
-                  const id = onAddBlock(last?.id ?? null, { type: 'paragraph', content: '' });
-                  focusBlock(id);
-                }}
-                className="flex items-center gap-2 rounded-md py-2 text-left text-xs text-[#9B9A97] opacity-75 transition-opacity hover:opacity-100"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                Click to add a block, or type &ldquo;/&rdquo; for commands
-              </button>
-              <span className="text-[11px] text-[#9B9A97]/80">
-                Shift+Click or ⌘/Ctrl+Drag to multi-select · ⌘/ for shortcuts
-              </span>
-            </div>
+            {!isReadOnly && (
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  data-testid="add-block-bottom-btn"
+                  onClick={() => {
+                    const last = orderedBlocks[orderedBlocks.length - 1];
+                    const id = onAddBlock(last?.id ?? null, { type: 'paragraph', content: '' });
+                    focusBlock(id);
+                  }}
+                  className="flex items-center gap-2 rounded-md py-2 text-left text-xs text-[#9B9A97] opacity-75 transition-opacity hover:opacity-100"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Click to add a block, or type &ldquo;/&rdquo; for commands
+                </button>
+                <span className="text-[11px] text-[#9B9A97]/80">
+                  Shift+Click or ⌘/Ctrl+Drag to multi-select · ⌘/ for shortcuts
+                </span>
+              </div>
+            )}
           </div>
         )}
 
@@ -1771,7 +2587,7 @@ export function BlockEditor({
       </div>
 
       {/* Cmd+Drag / Ctrl+Drag Marquee Selection Box */}
-      {marqueeRect && (
+      {!isReadOnly && marqueeRect && (
         <div
           data-testid="block-marquee-box"
           aria-hidden="true"
@@ -1786,17 +2602,19 @@ export function BlockEditor({
       )}
 
       {/* Floating Batch Action Toolbar */}
-      <BlockSelectionToolbar
-        selectedCount={selectedBlockIds.length}
-        canMoveUp={canBatchMoveUp}
-        canMoveDown={canBatchMoveDown}
-        otherPages={otherPages}
-        onApplyStyle={handleBatchStyle}
-        onMove={handleBatchMove}
-        onMoveToPage={handleBatchMoveToPage}
-        onDelete={handleBatchDelete}
-        onClear={() => setSelectedBlockIds([])}
-      />
+      {!isReadOnly && (
+        <BlockSelectionToolbar
+          selectedCount={selectedBlockIds.length}
+          canMoveUp={canBatchMoveUp}
+          canMoveDown={canBatchMoveDown}
+          otherPages={otherPages}
+          onApplyStyle={handleBatchStyle}
+          onMove={handleBatchMove}
+          onMoveToPage={handleBatchMoveToPage}
+          onDelete={handleBatchDelete}
+          onClear={() => setSelectedBlockIds([])}
+        />
+      )}
     </div>
   );
 }

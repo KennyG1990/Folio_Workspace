@@ -69,12 +69,13 @@ model AgentDocumentIndex {
 }
 
 model AgentIndexConsent {
-  pageId      String    @id
-  workspaceId String    @default("default")
-  mcpExposed  Boolean   @default(false)
-  lastHlc     String?
-  revokedAt   DateTime?
-  updatedAt   DateTime  @updatedAt
+  pageId         String    @id
+  workspaceId    String    @default("default")
+  mcpExposed     Boolean   @default(false)
+  lastHlc        String?
+  lastContentHlc String?
+  revokedAt      DateTime?
+  updatedAt      DateTime  @updatedAt
 
   @@index([workspaceId, updatedAt])
 }
@@ -558,15 +559,23 @@ model ScheduledWorkflowJob {
 // ---------------------------------------------------------------------------
 
 model PageVersionSnapshot {
-  id          String   @id @default(cuid())
-  pageId      String
-  title       String
-  icon        String   @default("📄")
-  markdown    String
-  authorName  String   @default("Workspace Author")
-  reason      String   @default("Manual checkpoint")
-  contentHash String
-  createdAt   DateTime @default(now())
+  id               String   @id @default(cuid())
+  pageId           String
+  title            String
+  icon             String   @default("📄")
+  markdown         String
+  authorName       String   @default("Workspace Author")
+  reason           String   @default("Manual checkpoint")
+  contentHash      String
+  snapshotMode     String   @default("plaintext_markdown") // encrypted_full | plaintext_markdown
+  triggerKind      String   @default("manual") // auto | manual | pre_restore | pre_trash
+  encryptedPayload String?
+  payloadIv        String?
+  keyVersion       Int      @default(1)
+  pageType         String   @default("page")
+  blockCount       Int      @default(0)
+  rowCount         Int      @default(0)
+  createdAt        DateTime @default(now())
 
   @@index([pageId, createdAt])
 }

@@ -17,6 +17,7 @@ export type CommandActionId =
   | 'redo'
   | 'new-page'
   | 'new-db'
+  | 'readonly'
   | 'help';
 
 export type CommandActionCategory = 'page' | 'workspace' | 'view' | 'history' | 'share';
@@ -136,6 +137,15 @@ export const COMMAND_ACTIONS: CommandActionItem[] = [
     category: 'view',
     requiresActivePage: true,
     aliases: ['full width', 'wide', 'layout'],
+  },
+  {
+    id: 'readonly',
+    command: '/lock',
+    label: 'Toggle Read-Only view mode',
+    description: 'Lock or unlock the current page to prevent accidental edits while reviewing.',
+    category: 'page',
+    requiresActivePage: true,
+    aliases: ['readonly', 'read-only', 'unlock', 'freeze', 'review'],
   },
   {
     id: 'undo',
