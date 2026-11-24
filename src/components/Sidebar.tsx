@@ -10,7 +10,10 @@ import {
   Database,
   Download,
   FilePlus2,
+  FolderKanban,
   GitBranch,
+  Home,
+  Inbox,
   LayoutTemplate,
   Lock,
   LogIn,
@@ -47,6 +50,8 @@ interface SidebarProps {
   pages: Record<string, NotionPage>;
   activePageId: string;
   activeView:
+    | 'home'
+    | 'projects'
     | 'page'
     | 'active-project-readiness'
     | 'daily-notes'
@@ -62,6 +67,7 @@ interface SidebarProps {
     | 'discord-bots'
     | 'api-registry';
   openAgentBlockers: number;
+  homeAttentionCount?: number;
   isOpen: boolean;
   syncStatus: SyncStatus;
   pendingCount: number;
@@ -69,6 +75,9 @@ interface SidebarProps {
   onRetryPendingAttachments?: () => void;
   onCloseMobile: () => void;
   onToggleCollapse: () => void;
+  onSelectHome: () => void;
+  onSelectProjects: () => void;
+  onOpenInbox: () => void;
   onSelectPage: (id: string) => void;
   onSelectActiveProjectReadiness: () => void;
   onSelectDailyNotes: () => void;
@@ -106,6 +115,7 @@ export function Sidebar({
   activePageId,
   activeView,
   openAgentBlockers,
+  homeAttentionCount = 0,
   isOpen,
   syncStatus,
   pendingCount,
@@ -113,6 +123,9 @@ export function Sidebar({
   onRetryPendingAttachments,
   onCloseMobile,
   onToggleCollapse,
+  onSelectHome,
+  onSelectProjects,
+  onOpenInbox,
   onSelectPage,
   onSelectActiveProjectReadiness,
   onSelectDailyNotes,
@@ -144,6 +157,8 @@ export function Sidebar({
   onLogout,
 }: SidebarProps) {
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({
+    page_proj_folio_rollout: true,
+    page_proj_kotor_switch: true,
     page_welcome: true,
     page_kotor_project_home: true,
   });
@@ -151,9 +166,10 @@ export function Sidebar({
     pinned: boolean;
     favorites: boolean;
     workspace: boolean;
+    tools: boolean;
   }>(() => {
     if (typeof window === 'undefined') {
-      return { pinned: true, favorites: true, workspace: true };
+      return { pinned: true, favorites: true, workspace: true, tools: false };
     }
     try {
       const raw = localStorage.getItem('folio_sidebar_sections_v1');
@@ -162,23 +178,25 @@ export function Sidebar({
           pinned: boolean;
           favorites: boolean;
           workspace: boolean;
+          tools: boolean;
         }>;
         return {
           pinned: parsed.pinned ?? true,
           favorites: parsed.favorites ?? true,
           workspace: parsed.workspace ?? true,
+          tools: parsed.tools ?? false,
         };
       }
     } catch {
       // Ignore corrupt localStorage
     }
-    return { pinned: true, favorites: true, workspace: true };
+    return { pinned: true, favorites: true, workspace: true, tools: false };
   });
   const [menuPageId, setMenuPageId] = useState<string | null>(null);
   const [showTrash, setShowTrash] = useState(false);
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
 
-  const toggleSection = (key: 'pinned' | 'favorites' | 'workspace') => {
+  const toggleSection = (key: 'pinned' | 'favorites' | 'workspace' | 'tools') => {
     setSectionOpen((prev) => {
       const next = { ...prev, [key]: !prev[key] };
       try {
@@ -435,16 +453,71 @@ export function Sidebar({
           </button>
         </div>
 
-        {/* Core Workspace Actions */}
-        <nav className="space-y-0.5 px-2 py-1">
+        {/* Primary Daily Navigation: Home, Projects, Inbox, Search */}
+        <nav aria-label="Primary navigation" className="space-y-0.5 px-2 py-1">
           <button
             type="button"
+            data-testid="sidebar-home-btn"
+            onClick={() => {
+              onSelectHome();
+              onCloseMobile();
+            }}
+            className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-[13.5px] transition-colors ${
+              activeView === 'home'
+                ? 'bg-black/[0.08] font-medium text-[#37352F] dark:bg-white/[0.1] dark:text-white'
+                : 'text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white'
+            }`}
+          >
+            <span className="flex items-center gap-2.5 whitespace-nowrap">
+              <Home className="h-4 w-4 text-[#2383E2]" />
+              Home
+            </span>
+            {homeAttentionCount > 0 && (
+              <span className="font-mono text-[11px] font-semibold tabular-nums text-[#2383E2]">
+                {homeAttentionCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            data-testid="sidebar-projects-btn"
+            onClick={() => {
+              onSelectProjects();
+              onCloseMobile();
+            }}
+            className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13.5px] whitespace-nowrap transition-colors ${
+              activeView === 'projects'
+                ? 'bg-black/[0.08] font-medium text-[#37352F] dark:bg-white/[0.1] dark:text-white'
+                : 'text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white'
+            }`}
+          >
+            <FolderKanban className="h-4 w-4 text-[#0F7B6C] dark:text-[#4DAB9A]" />
+            Projects
+          </button>
+
+          <button
+            type="button"
+            data-testid="sidebar-inbox-btn"
+            onClick={() => {
+              onOpenInbox();
+              onCloseMobile();
+            }}
+            className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13.5px] text-[#5A5852] whitespace-nowrap transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white"
+          >
+            <Inbox className="h-4 w-4 opacity-75" />
+            Inbox
+          </button>
+
+          <button
+            type="button"
+            data-testid="sidebar-search-btn"
             onClick={onOpenSearch}
             className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-[13.5px] text-[#5A5852] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white"
           >
-            <span className="flex items-center gap-2.5">
+            <span className="flex items-center gap-2.5 whitespace-nowrap">
               <Search className="h-4 w-4 opacity-75" />
-              Search &amp; Commands
+              Search
             </span>
             <kbd className="font-mono text-[11px] text-[#787774] dark:text-[#8E8D89]">⌘K</kbd>
           </button>
@@ -458,12 +531,41 @@ export function Sidebar({
             }}
             className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-[13.5px] text-[#5A5852] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white"
           >
-            <span className="flex items-center gap-2.5">
+            <span className="flex items-center gap-2.5 whitespace-nowrap">
               <Zap className="h-4 w-4 text-amber-500" />
               Quick Capture
             </span>
             <kbd className="font-mono text-[10.5px] text-[#787774] dark:text-[#8E8D89]">⌘⇧N</kbd>
           </button>
+        </nav>
+
+        {/* Secondary Tools & Integrations (Collapsible so Home/Projects/Pages remain front-and-center) */}
+        <div className="px-2 pt-1">
+          <button
+            type="button"
+            data-testid="sidebar-tools-toggle-btn"
+            onClick={() => toggleSection('tools')}
+            aria-expanded={sectionOpen.tools}
+            className="flex w-full items-center justify-between rounded-md px-2.5 py-1 text-left text-[11px] font-semibold text-[#787774] hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#8E8D89] dark:hover:bg-white/[0.05] dark:hover:text-white"
+          >
+            <span className="flex items-center gap-1 whitespace-nowrap">
+              {sectionOpen.tools ? (
+                <ChevronDown className="h-3 w-3" />
+              ) : (
+                <ChevronRight className="h-3 w-3" />
+              )}
+              Tools &amp; Integrations
+            </span>
+            {openAgentBlockers > 0 && (
+              <span className="font-mono text-[10.5px] font-semibold tabular-nums text-red-600 dark:text-red-400">
+                !{openAgentBlockers}
+              </span>
+            )}
+          </button>
+        </div>
+
+        {sectionOpen.tools && (
+          <nav aria-label="Tools and integrations" className="max-h-56 space-y-0.5 overflow-y-auto px-2 py-1">
 
           <button
             type="button"
@@ -722,7 +824,8 @@ export function Sidebar({
             <Settings className="h-4 w-4 opacity-75" />
             Settings, AI &amp; MCP
           </button>
-        </nav>
+          </nav>
+        )}
 
         {/* Scrollable Tree */}
         <div className="mt-2 flex-1 overflow-y-auto px-2 pb-4">

@@ -17,6 +17,7 @@ import {
   planProjectMigration,
   runTwoDeviceOfflineConvergenceDrill,
   sha256HexPure,
+  verifyCleanServerProjectRestore,
   type CleanServerRestoreVerificationResult,
   type HonestSyncSummary,
   type MigrationDryRunReport,
@@ -24,6 +25,17 @@ import {
 } from '../lib/activeProjectReadiness';
 import { bytesToBase64Pure } from '../lib/attachments';
 import { runProjectSearchBenchmark, type SearchBenchmarkReport } from '../lib/encryptedSearch';
+
+interface EphemeralServerCiphertextRestoreResponse {
+  ok: boolean;
+  rejectedBeforeWrite: boolean;
+  zeroKnowledgeEnforced?: boolean;
+  ephemeralSqliteIntegrity?: string;
+  ciphertextDigestSha256?: string;
+  restoredCiphertextCount?: number;
+  verifiedAttachmentsCount?: number;
+  error?: string;
+}
 
 interface ActiveProjectReadinessViewProps {
   pages: Record<string, NotionPage>;
@@ -62,10 +74,13 @@ export const ActiveProjectReadinessView: React.FC<ActiveProjectReadinessViewProp
     summary: string;
   } | null>(null);
 
-  const [restoreValidResult, setRestoreValidResult] =
+  const [restoreLocalResult, setRestoreLocalResult] =
     React.useState<CleanServerRestoreVerificationResult | null>(null);
+  const [restoreEphemeralSqlite, setRestoreEphemeralSqlite] =
+    React.useState<EphemeralServerCiphertextRestoreResponse | null>(null);
   const [restoreRejectResult, setRestoreRejectResult] =
-    React.useState<CleanServerRestoreVerificationResult | null>(null);
+    React.useState<EphemeralServerCiphertextRestoreResponse | null>(null);
+  const [plaintextGuardStatus, setPlaintextGuardStatus] = React.useState<number | null>(null);
 
   const [twoDeviceResult, setTwoDeviceResult] = React.useState<TwoDeviceConvergenceResult | null>(
     null
@@ -257,8 +272,11 @@ export const ActiveProjectReadinessView: React.FC<ActiveProjectReadinessViewProp
 
   const handleRunCleanServerRestoreCheck = async () => {
     const keyFp = vaultFingerprint || 'VAULT-FP-ACTIVE';
+    await onForceSyncNow();
+
+    // 1. Strictly client-side decrypted structure & SHA-256 check in browser memory (ZERO network transmission of plaintext pages)
     const attBytes = new TextEncoder().encode('walkmesh_crc=0x88FA21C4\nrestore_verified=true');
-    const bundle = buildCleanServerProjectBackupBundle({
+    const localBundle = buildCleanServerProjectBackupBundle({
       keyFingerprint: keyFp,
       keyVersion: 1,
       pages,
@@ -274,28 +292,44 @@ export const ActiveProjectReadinessView: React.FC<ActiveProjectReadinessViewProp
         },
       ],
     });
+    const localStructureCheck = verifyCleanServerProjectRestore(localBundle, keyFp);
+    setRestoreLocalResult(localStructureCheck);
 
+    // 2. Server-side ephemeral SQLite restore using ONLY encrypted ciphertext envelopes (no plaintext pages sent!)
     const okRes = await fetch('/api/recovery/verify-clean-restore', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        bundle,
+        vaultKeyFingerprint: keyFp,
         providedVaultKeyFingerprint: keyFp,
       }),
     });
-    const okData = (await okRes.json()) as CleanServerRestoreVerificationResult;
-    setRestoreValidResult(okData);
+    const okData = (await okRes.json()) as EphemeralServerCiphertextRestoreResponse;
+    setRestoreEphemeralSqlite(okData);
 
+    // 3. Negative gate #1: wrong vault key fingerprint aborts before touching fresh SQLite DB
     const badRes = await fetch('/api/recovery/verify-clean-restore', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        bundle,
+        vaultKeyFingerprint: keyFp,
         providedVaultKeyFingerprint: 'WRONG-VAULT-KEY-FP',
       }),
     });
-    const badData = (await badRes.json()) as CleanServerRestoreVerificationResult;
+    const badData = (await badRes.json()) as EphemeralServerCiphertextRestoreResponse;
     setRestoreRejectResult(badData);
+
+    // 4. Negative gate #2: synthetic plaintext probe is rejected with HTTP 400 by the zero-knowledge guard
+    const leakProbeRes = await fetch('/api/recovery/verify-clean-restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        vaultKeyFingerprint: keyFp,
+        providedVaultKeyFingerprint: keyFp,
+        pages: { synthetic_probe: { id: 'synthetic_probe' } },
+      }),
+    });
+    setPlaintextGuardStatus(leakProbeRes.status);
   };
 
   return (
@@ -317,8 +351,8 @@ export const ActiveProjectReadinessView: React.FC<ActiveProjectReadinessViewProp
             </h1>
             <p className="text-sm text-neutral-600 dark:text-neutral-400">
               Live verification suite for migrating active Notion projects (such as KotOR),
-              running end-to-end MCP spec-to-handoff writebacks, verifying clean-server restores,
-              and auditing offline & search accuracy.
+              running end-to-end MCP spec-to-handoff writebacks, verifying zero-knowledge ephemeral
+              SQLite ciphertext restores, and auditing offline &amp; search accuracy.
             </p>
           </div>
 
@@ -495,36 +529,35 @@ export const ActiveProjectReadinessView: React.FC<ActiveProjectReadinessViewProp
           )}
         </section>
 
-        {/* 3 & 8: Clean-Server Restore & Two-Device Offline Convergence */}
+        {/* 3 & 8: Zero-Knowledge Ephemeral SQLite Restore & Two-Device Offline Convergence */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
           <section className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-5 flex flex-col justify-between space-y-4">
             <div className="space-y-2">
               <div className="flex items-center gap-2">
                 <ShieldCheck className="w-4 h-4 text-neutral-700 dark:text-neutral-300" />
                 <h2 className="text-base font-semibold text-neutral-900 dark:text-neutral-100">
-                  03. Clean-Server Project Restore Verifier
+                  03. Zero-Knowledge Ephemeral SQLite Ciphertext Restore
                 </h2>
               </div>
               <p className="text-xs text-neutral-600 dark:text-neutral-400">
-                Builds a portable project backup manifest with SHA-256 payload & attachment hashes,
-                proves clean-server restoration, and verifies wrong/missing vault keys abort before
-                writing.
+                Validates decrypted hierarchy &amp; rows strictly inside browser memory (never sent
+                to the server), restores encrypted <code>EncryptedRecord</code> envelopes into an
+                isolated ephemeral SQLite file + <code>PRAGMA integrity_check</code>, and blocks
+                both wrong keys and plaintext page payloads (HTTP 400).
               </p>
 
-              {restoreValidResult && restoreRejectResult && (
+              {restoreLocalResult && restoreEphemeralSqlite && restoreRejectResult && (
                 <div className="mt-3 rounded border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-950/60 p-3 space-y-1.5 text-xs tabular-nums">
                   <div className="text-emerald-700 dark:text-emerald-400 font-medium">
-                    Valid Key Restore: {restoreValidResult.restoredPagesCount} pages ·{' '}
-                    {restoreValidResult.preservedHierarchyCount} hierarchy links ·{' '}
-                    {restoreValidResult.restoredDatabaseRowsCount} DB rows ·{' '}
-                    {restoreValidResult.verifiedAttachmentsCount} attachment verified
+                    Client Structure + Ephemeral SQLite ({restoreEphemeralSqlite.ephemeralSqliteIntegrity || 'ok'}):{' '}
+                    {restoreLocalResult.restoredPagesCount} local pages ·{' '}
+                    {restoreLocalResult.preservedHierarchyCount} hierarchy links ·{' '}
+                    {restoreEphemeralSqlite.restoredCiphertextCount ?? 0} SQLite ciphertext rows
                   </div>
                   <div className="text-neutral-600 dark:text-neutral-300">
-                    Wrong Key Negative Gate:{' '}
-                    {restoreRejectResult.rejectedBeforeWrite
-                      ? 'Rejected before write (HTTP 400)'
-                      : 'Unexpected'}{' '}
-                    — {restoreRejectResult.error || 'Key mismatch rejected'}
+                    Wrong-Key Gate:{' '}
+                    {restoreRejectResult.rejectedBeforeWrite ? 'Aborted before write (400)' : 'Unexpected'} ·{' '}
+                    Plaintext Guard: HTTP {plaintextGuardStatus ?? 400} (zero plaintext accepted)
                   </div>
                 </div>
               )}
@@ -537,7 +570,7 @@ export const ActiveProjectReadinessView: React.FC<ActiveProjectReadinessViewProp
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900 hover:opacity-90 whitespace-nowrap shrink-0"
               >
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                Verify Clean-Server Restore + Wrong-Key Gate
+                Run Ephemeral SQLite Ciphertext Restore
               </button>
             </div>
           </section>

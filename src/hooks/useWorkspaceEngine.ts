@@ -4,6 +4,7 @@ import type {
   CanvasEdge,
   CanvasInkStroke,
   CanvasViewport,
+  ChangeProposalItem,
   CollaboratorPresence,
   DatabaseProperty,
   DatabaseRow,
@@ -92,6 +93,68 @@ import {
   subscribeAttachmentUpdates,
   syncAllPendingAttachments,
 } from '../lib/attachmentStore';
+import { applyVerifiedProposalMutation } from '../lib/workspaceSwitchContinuity';
+
+const CONTINUITY_SEED_IDS = [
+  'page_proj_folio_rollout',
+  'page_runtime_check_spec',
+  'page_dec_compile_only',
+  'page_dec_live_gate',
+  'page_proj_kotor_switch',
+  'page_dec_kotor_round',
+] as const;
+
+function mergeUpgradedContinuitySeedPages(
+  current: WorkspaceState,
+  deviceId: string
+): { updated: WorkspaceState; addedPages: NotionPage[] } {
+  if (typeof window !== 'undefined' && window.localStorage.getItem('folio_empty_workspace_mode') === '1') {
+    return { updated: current, addedPages: [] };
+  }
+  const freshSeed = createInitialWorkspace(deviceId);
+  const nextPages: Record<string, NotionPage> = { ...current.pages };
+  const addedPages: NotionPage[] = [];
+
+  for (const id of CONTINUITY_SEED_IDS) {
+    const seedPage = freshSeed.pages[id];
+    if (seedPage && !nextPages[id]) {
+      nextPages[id] = seedPage;
+      addedPages.push(seedPage);
+    }
+  }
+
+  // Ensure existing Sprint Execution page carries continuity project metadata if missing
+  const existingSprints = nextPages.page_sprints;
+  const seedSprints = freshSeed.pages.page_sprints;
+  if (
+    existingSprints &&
+    seedSprints &&
+    (!existingSprints.objectType || !existingSprints.objectProperties?.outcome)
+  ) {
+    const enriched: NotionPage = {
+      ...existingSprints,
+      objectType: 'project',
+      isPinnedProject: existingSprints.isPinnedProject ?? true,
+      objectProperties: {
+        ...(seedSprints.objectProperties ?? {}),
+        ...(existingSprints.objectProperties ?? {}),
+      },
+    };
+    nextPages.page_sprints = enriched;
+    addedPages.push(enriched);
+  }
+
+  if (addedPages.length === 0) {
+    return { updated: current, addedPages: [] };
+  }
+  return {
+    updated: {
+      ...current,
+      pages: nextPages,
+    },
+    addedPages,
+  };
+}
 
 export interface VaultClientState {
   ready: boolean;
@@ -735,7 +798,9 @@ export function useWorkspaceEngine() {
 
       if (cancelled) return;
 
-      const initialWs = localWs ?? createInitialWorkspace(deviceIdRef.current);
+      const rawWs = localWs ?? createInitialWorkspace(deviceIdRef.current);
+      const { updated: initialWs, addedPages: upgradedSeedPages } =
+        mergeUpgradedContinuitySeedPages(rawWs, deviceIdRef.current);
       if (initialWs.lastHlc) {
         hlcRef.current = receiveHlc(hlcRef.current, initialWs.lastHlc, Date.now()).next;
       }
@@ -861,11 +926,30 @@ export function useWorkspaceEngine() {
         }
         outboxRef.current = [...outboxRef.current, ...seedEnvelopes];
         setPendingCount(outboxRef.current.length);
+      } else if (upgradedSeedPages.length > 0) {
+        const upgradeEnvelopes: EncryptedEnvelope[] = [];
+        for (const page of upgradedSeedPages) {
+          const { iv, ciphertext } = await encryptJson(key, page);
+          upgradeEnvelopes.push({
+            id: `rec_${page.id}`,
+            opId: `${page.id}:${page.hlc}`,
+            entityType: 'page',
+            entityId: page.id,
+            hlc: page.hlc,
+            deviceId: deviceIdRef.current,
+            keyVersion: serverVaultMeta?.keyVersion ?? 1,
+            iv,
+            ciphertext,
+            deleted: page.isTrashed,
+          });
+        }
+        outboxRef.current = [...outboxRef.current, ...upgradeEnvelopes];
+        setPendingCount(outboxRef.current.length);
       }
 
       await saveLocalWorkspace(initialWs);
       await flushOutboxAndPull(initialWs);
-      await syncAgentIndex(initialWs.pages);
+      await syncAgentIndex(workspacePagesRef.current);
     }
 
     void init();
@@ -2472,7 +2556,7 @@ export function useWorkspaceEngine() {
     (
       text: string,
       mode: 'note' | 'todo' | 'link' = 'note',
-      destination: 'inbox' | 'daily_today' = 'inbox'
+      destination: string = 'inbox'
     ): string => {
       const cleaned = text.trim();
       if (!cleaned) return '';
@@ -2482,10 +2566,6 @@ export function useWorkspaceEngine() {
         return appendToDailyNote(todayKey, cleaned, mode === 'todo');
       }
 
-      const existingInbox = Object.values(workspace.pages).find(
-        (p) => !p.isTrashed && p.title.toLowerCase() === 'daily inbox'
-      );
-
       const stamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
       const blockInit: Partial<Omit<NotionBlock, 'id' | 'order' | 'hlc'>> =
         mode === 'todo'
@@ -2493,6 +2573,19 @@ export function useWorkspaceEngine() {
           : mode === 'link'
             ? { type: 'callout', icon: '🔗', content: `${cleaned} — captured ${stamp}` }
             : { type: 'bulleted_list', content: `${cleaned} (${stamp})` };
+
+      if (destination.startsWith('project:')) {
+        const targetProjId = destination.slice('project:'.length).trim();
+        const targetProj = workspace.pages[targetProjId];
+        if (targetProj && !targetProj.isTrashed) {
+          addBlock(targetProj.id, null, blockInit);
+          return targetProj.id;
+        }
+      }
+
+      const existingInbox = Object.values(workspace.pages).find(
+        (p) => !p.isTrashed && p.title.toLowerCase() === 'daily inbox'
+      );
 
       if (existingInbox) {
         addBlock(existingInbox.id, null, blockInit);
@@ -3337,6 +3430,119 @@ export function useWorkspaceEngine() {
     vaultKeyMismatch,
   });
 
+  const applyProposalLocally = useCallback(
+    async (
+      proposal: ChangeProposalItem
+    ): Promise<{ ok: boolean; resultingRevision: string | null }> => {
+      const targetPage = workspacePagesRef.current[proposal.targetPageId];
+      if (!targetPage || targetPage.isTrashed) {
+        return { ok: false, resultingRevision: null };
+      }
+      const resultingRevision = nextHlc();
+      let updatedTarget: NotionPage | null = null;
+
+      setWorkspace((prev) => {
+        pushUndoSnapshot(
+          prev.pages,
+          proposal.targetPageId,
+          `Apply proposal: ${proposal.title}`,
+          false
+        );
+        const nextPages = applyVerifiedProposalMutation(
+          prev.pages,
+          proposal,
+          resultingRevision,
+          Date.now()
+        );
+        updatedTarget = nextPages[proposal.targetPageId] ?? null;
+        workspacePagesRef.current = nextPages;
+        const nextWs: WorkspaceState = {
+          ...prev,
+          pages: nextPages,
+          lastHlc: resultingRevision,
+        };
+        void saveLocalWorkspace(nextWs);
+        syncChannelRef.current?.post({
+          type: 'CRDT_WORKSPACE_UPDATE',
+          deviceId: deviceIdRef.current,
+          senderTabId: tabIdRef.current,
+          state: nextWs,
+        });
+        if (updatedTarget) {
+          void enqueueEncryptedPage(updatedTarget, nextPages);
+        }
+        return nextWs;
+      });
+
+      return { ok: true, resultingRevision };
+    },
+    [enqueueEncryptedPage, nextHlc, pushUndoSnapshot]
+  );
+
+  const startEmptyWorkspace = useCallback(() => {
+    try {
+      window.localStorage.setItem('folio_empty_workspace_mode', '1');
+    } catch {
+      // Ignore storage error
+    }
+    const hlc = nextHlc();
+    setWorkspace((prev) => {
+      pushUndoSnapshot(prev.pages, activePageIdRef.current, 'Switch to empty workspace', false);
+      const nextPages: Record<string, NotionPage> = {};
+      const touched: NotionPage[] = [];
+      for (const [id, p] of Object.entries(prev.pages)) {
+        if (p.objectType === 'project' && !p.isTrashed) {
+          const trashedProj: NotionPage = { ...p, isTrashed: true, updatedAt: Date.now(), hlc };
+          nextPages[id] = trashedProj;
+          touched.push(trashedProj);
+        } else {
+          nextPages[id] = p;
+        }
+      }
+      workspacePagesRef.current = nextPages;
+      const nextWs: WorkspaceState = { ...prev, pages: nextPages, lastHlc: hlc };
+      void saveLocalWorkspace(nextWs);
+      for (const tp of touched) {
+        void enqueueEncryptedPage(tp, nextPages);
+      }
+      return nextWs;
+    });
+  }, [enqueueEncryptedPage, nextHlc, pushUndoSnapshot]);
+
+  const loadSampleContinuityProjects = useCallback(() => {
+    try {
+      window.localStorage.removeItem('folio_empty_workspace_mode');
+    } catch {
+      // Ignore storage error
+    }
+    const hlc = nextHlc();
+    const freshSeed = createInitialWorkspace(deviceIdRef.current);
+    setWorkspace((prev) => {
+      const nextPages: Record<string, NotionPage> = { ...prev.pages };
+      const touched: NotionPage[] = [];
+      for (const id of [...CONTINUITY_SEED_IDS, 'page_sprints']) {
+        const seedPage = freshSeed.pages[id];
+        if (!seedPage) continue;
+        const restored: NotionPage = {
+          ...(nextPages[id] ?? seedPage),
+          ...seedPage,
+          isTrashed: false,
+          updatedAt: Date.now(),
+          hlc,
+        };
+        nextPages[id] = restored;
+        touched.push(restored);
+      }
+      workspacePagesRef.current = nextPages;
+      const nextWs: WorkspaceState = { ...prev, pages: nextPages, lastHlc: hlc };
+      void saveLocalWorkspace(nextWs);
+      for (const tp of touched) {
+        void enqueueEncryptedPage(tp, nextPages);
+      }
+      return nextWs;
+    });
+  }, [enqueueEncryptedPage, nextHlc]);
+
   return {
     workspace,
     activePageId,
@@ -3406,6 +3612,9 @@ export function useWorkspaceEngine() {
     linkAllUnlinkedMentions,
     importPagesBatch,
     applyProjectMigrationPlan,
+    applyProposalLocally,
+    startEmptyWorkspace,
+    loadSampleContinuityProjects,
     retryPendingAttachments,
     canUndo: historyMeta.canUndo,
     canRedo: historyMeta.canRedo,

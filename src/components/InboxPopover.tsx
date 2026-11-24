@@ -4,13 +4,24 @@ import type { WorkspaceNotificationRecord } from '../types/notion';
 
 interface InboxPopoverProps {
   refreshTick?: number;
+  externalOpenTick?: number;
   onSelectPage: (pageId: string) => void;
 }
 
-export const InboxPopover: React.FC<InboxPopoverProps> = ({ refreshTick = 0, onSelectPage }) => {
+export const InboxPopover: React.FC<InboxPopoverProps> = ({
+  refreshTick = 0,
+  externalOpenTick = 0,
+  onSelectPage,
+}) => {
   const [open, setOpen] = React.useState(false);
   const [unreadCount, setUnreadCount] = React.useState(0);
   const [items, setItems] = React.useState<WorkspaceNotificationRecord[]>([]);
+
+  React.useEffect(() => {
+    if (externalOpenTick > 0) {
+      setOpen(true);
+    }
+  }, [externalOpenTick]);
 
   const fetchNotifications = React.useCallback(async () => {
     try {
