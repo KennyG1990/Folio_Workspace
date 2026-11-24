@@ -8,22 +8,24 @@
     --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
     --notion-bg: #ffffff;
-    --notion-sidebar: #f7f7f5;
-    --notion-hover: rgba(55, 53, 47, 0.06);
-    --notion-active: rgba(55, 53, 47, 0.08);
-    --notion-ink: #37352f;
-    --notion-muted: #787774;
-    --notion-border: rgba(55, 53, 47, 0.09);
+    --notion-sidebar: #f6f6f4;
+    --notion-surface-soft: #f7f7f5;
+    --notion-hover: rgba(55, 53, 47, 0.055);
+    --notion-active: rgba(55, 53, 47, 0.085);
+    --notion-ink: #2c2b28;
+    --notion-muted: #757470;
+    --notion-border: rgba(55, 53, 47, 0.075);
   }
 
   .dark {
     --notion-bg: #191919;
     --notion-sidebar: #202020;
+    --notion-surface-soft: #222222;
     --notion-hover: rgba(255, 255, 255, 0.055);
-    --notion-active: rgba(255, 255, 255, 0.09);
-    --notion-ink: #e6e5e1;
+    --notion-active: rgba(255, 255, 255, 0.095);
+    --notion-ink: #ecebe7;
     --notion-muted: #9b9a97;
-    --notion-border: rgba(255, 255, 255, 0.09);
+    --notion-border: rgba(255, 255, 255, 0.08);
   }
 
   html,
@@ -48,10 +50,10 @@
   font-family: var(--font-mono);
 }
 
-/* Subtle Notion-style scrollbars */
+/* Soft, unobtrusive macOS-style scrollbars */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
 }
 
 ::-webkit-scrollbar-track {
@@ -59,18 +61,18 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(55, 53, 47, 0.16);
-  border-radius: 4px;
+  background: rgba(55, 53, 47, 0.14);
+  border-radius: 9999px;
 }
 
 .dark ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.15);
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(55, 53, 47, 0.28);
+  background: rgba(55, 53, 47, 0.26);
 }
 
 .dark ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.26);
 }

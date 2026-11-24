@@ -9,6 +9,7 @@ import {
   BarChart3,
   Calculator,
   CalendarRange,
+  ChevronDown,
   ChevronsRight,
   Columns2,
   Columns3,
@@ -55,6 +56,7 @@ import type {
 } from '../types/notion';
 import { getOrderedRows } from '../lib/crdt';
 import { computeDatabaseRollups, evaluateDatabaseFormula } from '../lib/notionFeatures';
+import { DATABASE_LAYOUT_OPTIONS, getDatabaseLayoutMeta } from '../lib/friendlyUi';
 import {
   buildRowFormulaContext,
   computeVirtualWindow,
@@ -235,6 +237,8 @@ export function DatabaseView({
   const [autoTargetPropId, setAutoTargetPropId] = useState<string>('');
   const [autoTargetValue, setAutoTargetValue] = useState<string>('@qa-lead');
   const [csvNotice, setCsvNotice] = useState<string | null>(null);
+  const [showLayoutMenu, setShowLayoutMenu] = useState(false);
+  const [showToolsMenu, setShowToolsMenu] = useState(false);
 
   // Column header property menu state
   const [colMenuState, setColMenuState] = useState<{
@@ -255,6 +259,8 @@ export function DatabaseView({
   const csvInputRef = useRef<HTMLInputElement>(null);
   const colMenuRef = useRef<HTMLDivElement | null>(null);
   const rowMenuRef = useRef<HTMLDivElement | null>(null);
+  const layoutMenuRef = useRef<HTMLDivElement | null>(null);
+  const toolsMenuRef = useRef<HTMLDivElement | null>(null);
   const commentInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -266,21 +272,34 @@ export function DatabaseView({
     setPeekRowId(null);
     setShowFilterBuilder(false);
     setShowSortBuilder(false);
+    setShowLayoutMenu(false);
+    setShowToolsMenu(false);
   }, [database.id]);
 
-  // Dismiss portaled column / row menus on outside click or Escape
+  // Dismiss portaled column / row / toolbar menus on outside click or Escape
   useEffect(() => {
-    if (!colMenuState && !rowMenuState) return;
+    if (!colMenuState && !rowMenuState && !showLayoutMenu && !showToolsMenu) return;
     const onPointerDown = (e: MouseEvent) => {
       const t = e.target as Node;
-      if (colMenuRef.current?.contains(t) || rowMenuRef.current?.contains(t)) return;
+      if (
+        colMenuRef.current?.contains(t) ||
+        rowMenuRef.current?.contains(t) ||
+        layoutMenuRef.current?.contains(t) ||
+        toolsMenuRef.current?.contains(t)
+      ) {
+        return;
+      }
       setColMenuState(null);
       setRowMenuState(null);
+      setShowLayoutMenu(false);
+      setShowToolsMenu(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setColMenuState(null);
         setRowMenuState(null);
+        setShowLayoutMenu(false);
+        setShowToolsMenu(false);
       }
     };
     document.addEventListener('mousedown', onPointerDown);
@@ -289,7 +308,7 @@ export function DatabaseView({
       document.removeEventListener('mousedown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [colMenuState, rowMenuState]);
+  }, [colMenuState, rowMenuState, showLayoutMenu, showToolsMenu]);
 
   const stealthMode = Boolean(database.canvasConfig?.stealthMode);
 
@@ -1376,13 +1395,14 @@ export function DatabaseView({
               : 'w-full'
           }
         >
-          {/* Persisted Named Database Views + Compound Filter & Multi-Sort Controls */}
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.07] pb-1.5 dark:border-white/[0.08]">
-            <div className="flex flex-wrap items-center gap-1">
+          {/* Simplified 4-Group macOS-Style Database Toolbar */}
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2.5 border-b border-black/[0.06] pb-2.5 dark:border-white/[0.07]">
+            {/* GROUP 1: Saved Views + Compact Layout Picker Dropdown */}
+            <div className="flex flex-wrap items-center gap-1.5">
               <div
                 role="tablist"
                 aria-label="Saved database views"
-                className="flex flex-wrap items-center gap-0.5"
+                className="flex flex-wrap items-center gap-1"
               >
                 {savedViews.map((sv) => {
                   const isActiveSv = sv.id === activeSavedView.id;
@@ -1410,10 +1430,10 @@ export function DatabaseView({
                       data-testid={`db-saved-view-tab-${sv.id}`}
                       aria-selected={isActiveSv}
                       onClick={() => selectSavedView(sv)}
-                      className={`inline-flex items-center gap-1.5 rounded px-2 py-1 text-[12px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+                      className={`inline-flex h-8 items-center gap-1.5 rounded-xl px-2.5 text-[12.5px] font-medium whitespace-nowrap shrink-0 transition-colors ${
                         isActiveSv
-                          ? 'bg-black/[0.06] text-[#37352F] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
-                          : 'text-[#787774] hover:bg-black/[0.035] hover:text-[#37352F] dark:text-[#8E8D89] dark:hover:bg-white/[0.05] dark:hover:text-[#E6E5E1]'
+                          ? 'bg-black/[0.065] text-[#2F2E2B] dark:bg-white/[0.11] dark:text-[#F1F1EF]'
+                          : 'text-[#787774] hover:bg-black/[0.035] hover:text-[#2F2E2B] dark:text-[#8E8D89] dark:hover:bg-white/[0.05] dark:hover:text-[#E6E5E1]'
                       }`}
                     >
                       {layoutIcon}
@@ -1435,51 +1455,136 @@ export function DatabaseView({
                       setNewViewName(`View ${savedViews.length + 1}`);
                       setShowNewViewPrompt((prev) => !prev);
                     }}
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11.5px] text-[#787774] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
+                    className="inline-flex h-8 items-center gap-1 rounded-xl px-2 text-[12px] text-[#787774] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
                   >
-                    <Plus className="h-3 w-3" />
+                    <Plus className="h-3.5 w-3.5" />
                     <span>View</span>
                   </button>
                 )}
               </div>
-
-              {/* Compact Layout Switcher for Active Saved View */}
-              <span aria-hidden="true" className="mx-0.5 h-3.5 w-[1px] bg-black/[0.08] dark:bg-white/[0.1]" />
-              <div className="flex items-center gap-0.5" role="group" aria-label="View layout">
-                {(
-                  [
-                    { id: 'table', title: 'Table layout', icon: <Table2 className="h-3.5 w-3.5" /> },
-                    { id: 'board', title: 'Board layout', icon: <Columns3 className="h-3.5 w-3.5" /> },
-                    { id: 'list', title: 'List layout', icon: <ListIcon className="h-3.5 w-3.5" /> },
-                    { id: 'gallery', title: 'Gallery layout', icon: <LayoutGrid className="h-3.5 w-3.5" /> },
-                    { id: 'timeline', title: 'Timeline layout', icon: <CalendarRange className="h-3.5 w-3.5" /> },
-                    { id: 'canvas', title: 'Canvas layout', icon: <BarChart3 className="h-3.5 w-3.5" /> },
-                    { id: 'split', title: 'Sheet + Canvas layout', icon: <Columns2 className="h-3.5 w-3.5" /> },
-                  ] as const
-                ).map((tab) => (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    data-testid={`db-view-tab-${tab.id}`}
-                    aria-label={tab.title}
-                    title={tab.title}
-                    onClick={() => {
-                      setView(tab.id);
-                      persistUpdatedSavedView((cur) => ({ ...cur, layout: tab.id }));
-                    }}
-                    className={`flex h-6.5 w-6.5 items-center justify-center rounded shrink-0 transition-colors ${
-                      view === tab.id
-                        ? 'bg-black/[0.07] text-[#37352F] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
-                        : 'text-[#9B9A97] hover:bg-black/[0.035] hover:text-[#37352F] dark:text-[#787774] dark:hover:bg-white/[0.05] dark:hover:text-[#E6E5E1]'
-                    }`}
-                  >
-                    {tab.icon}
-                  </button>
-                ))}
-              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1">
+            {/* RIGHT SIDE: Layout Switcher + Grouped Search·Filter·Sort Island + ··· Tools Menu + Soft New CTA */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {/* Compact Layout Switcher Dropdown (replaces 7 loose icons) */}
+              <div ref={layoutMenuRef} className="relative">
+                <button
+                  type="button"
+                  data-testid="db-layout-picker-btn"
+                  aria-expanded={showLayoutMenu}
+                  aria-label="Switch database layout"
+                  onClick={() => {
+                    setShowLayoutMenu((v) => !v);
+                    setShowToolsMenu(false);
+                  }}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-black/[0.06] bg-[#F6F6F4] px-2.5 text-[12px] font-medium text-[#5A5852] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#2F2E2B] dark:border-white/[0.08] dark:bg-[#222221] dark:text-[#C8C7C3] dark:hover:bg-white/[0.08] dark:hover:text-white"
+                >
+                  {view === 'board' ? (
+                    <Columns3 className="h-3.5 w-3.5 opacity-80" />
+                  ) : view === 'list' ? (
+                    <ListIcon className="h-3.5 w-3.5 opacity-80" />
+                  ) : view === 'gallery' ? (
+                    <LayoutGrid className="h-3.5 w-3.5 opacity-80" />
+                  ) : view === 'timeline' ? (
+                    <CalendarRange className="h-3.5 w-3.5 opacity-80" />
+                  ) : view === 'canvas' ? (
+                    <BarChart3 className="h-3.5 w-3.5 opacity-80" />
+                  ) : view === 'split' ? (
+                    <Columns2 className="h-3.5 w-3.5 opacity-80" />
+                  ) : (
+                    <Table2 className="h-3.5 w-3.5 opacity-80" />
+                  )}
+                  <span>{getDatabaseLayoutMeta(view).label}</span>
+                  <ChevronDown className="h-3 w-3 opacity-65" />
+                </button>
+
+                {showLayoutMenu && (
+                  <div
+                    role="menu"
+                    aria-label="Database layout options"
+                    data-testid="db-layout-picker-popover"
+                    className="absolute left-0 top-9.5 z-40 w-64 rounded-2xl border border-black/[0.08] bg-white p-1.5 shadow-xl dark:border-white/[0.11] dark:bg-[#252524]"
+                  >
+                    <div className="px-2.5 py-1 text-[11px] font-medium text-[#787774] dark:text-[#9B9A97]">
+                      Layout style
+                    </div>
+                    {DATABASE_LAYOUT_OPTIONS.map((opt) => {
+                      const isSelected = view === opt.id;
+                      const icon =
+                        opt.id === 'board' ? (
+                          <Columns3 className="h-4 w-4 shrink-0 opacity-80" />
+                        ) : opt.id === 'list' ? (
+                          <ListIcon className="h-4 w-4 shrink-0 opacity-80" />
+                        ) : opt.id === 'gallery' ? (
+                          <LayoutGrid className="h-4 w-4 shrink-0 opacity-80" />
+                        ) : opt.id === 'timeline' ? (
+                          <CalendarRange className="h-4 w-4 shrink-0 opacity-80" />
+                        ) : opt.id === 'canvas' ? (
+                          <BarChart3 className="h-4 w-4 shrink-0 opacity-80" />
+                        ) : opt.id === 'split' ? (
+                          <Columns2 className="h-4 w-4 shrink-0 opacity-80" />
+                        ) : (
+                          <Table2 className="h-4 w-4 shrink-0 opacity-80" />
+                        );
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={isSelected}
+                          data-testid={`db-view-tab-${opt.id}`}
+                          onClick={() => {
+                            setView(opt.id);
+                            persistUpdatedSavedView((cur) => ({ ...cur, layout: opt.id }));
+                            setShowLayoutMenu(false);
+                          }}
+                          className={`flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors ${
+                            isSelected
+                              ? 'bg-[#2383E2]/10 text-[#2383E2] dark:bg-[#2383E2]/18 dark:text-[#7EB9F0]'
+                              : 'text-[#2F2E2B] hover:bg-black/[0.045] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]'
+                          }`}
+                        >
+                          <span className="mt-0.5">{icon}</span>
+                          <span className="min-w-0 flex-1">
+                            <span className="block text-[12.5px] font-medium leading-tight">
+                              {opt.label}
+                            </span>
+                            <span className="mt-0.5 block text-[11px] leading-snug text-[#787774] dark:text-[#9B9A97]">
+                              {opt.description}
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+              {/* Hidden CSV input stays permanently mounted so file dialog never unmounts */}
+              {!readOnly && onImportCsv && (
+                <input
+                  ref={csvInputRef}
+                  type="file"
+                  accept=".csv,text/csv"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    const reader = new FileReader();
+                    reader.onload = () => {
+                      const text = typeof reader.result === 'string' ? reader.result : '';
+                      const added = onImportCsv(text);
+                      setCsvNotice(
+                        added > 0
+                          ? `Imported ${added} row${added === 1 ? '' : 's'} from ${file.name}.`
+                          : `No rows found in ${file.name}.`
+                      );
+                    };
+                    reader.readAsText(file);
+                    e.target.value = '';
+                  }}
+                />
+              )}
+
               {hiddenProperties.length > 0 && (
                 <button
                   type="button"
@@ -1488,163 +1593,191 @@ export function DatabaseView({
                       onUpdateProperty?.(hp.id, { hidden: false });
                     }
                   }}
-                  className="inline-flex h-6.5 items-center gap-1 rounded px-1.5 text-[11.5px] tabular-nums text-[#2383E2] whitespace-nowrap shrink-0 hover:bg-[#2383E2]/[0.08] dark:text-[#6CB2F7]"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-xl px-2.5 text-[11.5px] font-medium tabular-nums text-[#2383E2] whitespace-nowrap shrink-0 hover:bg-[#2383E2]/[0.08] dark:text-[#6CB2F7]"
                 >
-                  <Eye className="h-3 w-3" />
+                  <Eye className="h-3.5 w-3.5" />
                   <span>{hiddenProperties.length} hidden</span>
                 </button>
               )}
 
-              <div className="relative flex items-center">
-                <Search className="pointer-events-none absolute left-2 h-3.5 w-3.5 text-[#9B9A97]" />
-                <input
-                  type="search"
-                  aria-label="Filter database rows"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search..."
-                  className="h-6.5 w-24 rounded bg-transparent pl-7 pr-2 text-[12px] text-[#37352F] outline-none transition-all placeholder:text-[#9B9A97] focus:w-36 focus:bg-black/[0.04] dark:text-[#E6E5E1] dark:focus:bg-white/[0.06]"
-                />
+              {/* GROUP 2: Grouped Search · Filter · Sort Surface Island */}
+              <div className="flex items-center gap-0.5 rounded-xl border border-black/[0.06] bg-[#F6F6F4] p-0.5 dark:border-white/[0.08] dark:bg-[#222221]">
+                <div className="relative flex items-center">
+                  <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#9B9A97]" />
+                  <input
+                    type="search"
+                    aria-label="Filter database rows"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search..."
+                    className="h-7 w-28 rounded-lg bg-transparent pl-7.5 pr-2 text-[12px] text-[#2F2E2B] outline-none transition-all placeholder:text-[#9B9A97] focus:w-40 focus:bg-white dark:text-[#E6E5E1] dark:focus:bg-[#2C2C2A]"
+                  />
+                </div>
+
+                <span aria-hidden="true" className="h-3.5 w-[1px] bg-black/[0.07] dark:bg-white/[0.09]" />
+
+                <button
+                  type="button"
+                  data-testid="db-filter-popover-btn"
+                  aria-expanded={showFilterBuilder}
+                  onClick={() => {
+                    setShowFilterBuilder((v) => !v);
+                    setShowSortBuilder(false);
+                  }}
+                  className={`inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[12px] tabular-nums whitespace-nowrap shrink-0 transition-colors ${
+                    activeSavedView.filters.length > 0 || showFilterBuilder
+                      ? 'bg-white font-medium text-[#2383E2] shadow-2xs dark:bg-[#2E2E2C] dark:text-[#6CB2F7]'
+                      : 'text-[#6B6963] hover:text-[#2F2E2B] dark:text-[#A8A7A2] dark:hover:text-white'
+                  }`}
+                >
+                  <Filter className="h-3 w-3" />
+                  <span>
+                    Filter{activeSavedView.filters.length > 0 ? ` (${activeSavedView.filters.length})` : ''}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="db-sort-popover-btn"
+                  aria-expanded={showSortBuilder}
+                  onClick={() => {
+                    setShowSortBuilder((v) => !v);
+                    setShowFilterBuilder(false);
+                  }}
+                  className={`inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[12px] tabular-nums whitespace-nowrap shrink-0 transition-colors ${
+                    activeSavedView.sorts.length > 0 || showSortBuilder
+                      ? 'bg-white font-medium text-[#2383E2] shadow-2xs dark:bg-[#2E2E2C] dark:text-[#6CB2F7]'
+                      : 'text-[#6B6963] hover:text-[#2F2E2B] dark:text-[#A8A7A2] dark:hover:text-white'
+                  }`}
+                >
+                  <ArrowUpDown className="h-3 w-3" />
+                  <span>
+                    Sort{activeSavedView.sorts.length > 0 ? ` (${activeSavedView.sorts.length})` : ''}
+                  </span>
+                </button>
               </div>
 
-              <button
-                type="button"
-                data-testid="db-filter-popover-btn"
-                aria-expanded={showFilterBuilder}
-                onClick={() => {
-                  setShowFilterBuilder((v) => !v);
-                  setShowSortBuilder(false);
-                }}
-                className={`inline-flex h-6.5 items-center gap-1 rounded px-2 text-[12px] tabular-nums whitespace-nowrap shrink-0 transition-colors ${
-                  activeSavedView.filters.length > 0 || showFilterBuilder
-                    ? 'bg-[#2383E2]/[0.1] font-medium text-[#2383E2] dark:bg-[#2383E2]/[0.18] dark:text-[#6CB2F7]'
-                    : 'text-[#787774] hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white'
-                }`}
-              >
-                <Filter className="h-3 w-3" />
-                <span>
-                  Filter{activeSavedView.filters.length > 0 ? ` (${activeSavedView.filters.length})` : ''}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                data-testid="db-sort-popover-btn"
-                aria-expanded={showSortBuilder}
-                onClick={() => {
-                  setShowSortBuilder((v) => !v);
-                  setShowFilterBuilder(false);
-                }}
-                className={`inline-flex h-6.5 items-center gap-1 rounded px-2 text-[12px] tabular-nums whitespace-nowrap shrink-0 transition-colors ${
-                  activeSavedView.sorts.length > 0 || showSortBuilder
-                    ? 'bg-[#2383E2]/[0.1] font-medium text-[#2383E2] dark:bg-[#2383E2]/[0.18] dark:text-[#6CB2F7]'
-                    : 'text-[#787774] hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white'
-                }`}
-              >
-                <ArrowUpDown className="h-3 w-3" />
-                <span>
-                  Sort{activeSavedView.sorts.length > 0 ? ` (${activeSavedView.sorts.length})` : ''}
-                </span>
-              </button>
-
-              {!readOnly && onUpdateDatabaseMeta && !isPeekOpen && (
-                <button
-                  type="button"
-                  data-testid="db-automations-btn"
-                  aria-expanded={showAutomations}
-                  title="Database automations"
-                  onClick={() => {
-                    if (!autoTriggerPropId) {
-                      const defaultTrigger =
-                        statusProp?.id || database.properties[0]?.id || '';
-                      setAutoTriggerPropId(defaultTrigger);
-                    }
-                    if (!autoTargetPropId) {
-                      const nonTrigger = database.properties.find(
-                        (p) => p.id !== (statusProp?.id || '') && p.type !== 'title'
-                      );
-                      setAutoTargetPropId(nonTrigger?.id || database.properties[0]?.id || '');
-                    }
-                    setShowAutomations((prev) => !prev);
-                  }}
-                  className="inline-flex h-6.5 items-center gap-1 rounded px-1.5 text-[12px] text-[#787774] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
-                >
-                  <Zap className="h-3.5 w-3.5" />
-                  <span className="hidden 2xl:inline">Automations</span>
-                </button>
-              )}
-
-              {view === 'table' && !isPeekOpen && (
-                <button
-                  type="button"
-                  data-testid="convert-to-canvas-btn"
-                  title="Convert to Canvas"
-                  onClick={() => {
-                    const nextCfg = database.canvasConfig ?? generateDefaultCanvasConfig(database);
-                    onUpdateDatabaseMeta?.({ canvasConfig: nextCfg, defaultView: 'split' });
-                    setView('split');
-                  }}
-                  className="inline-flex h-6.5 items-center gap-1 rounded px-1.5 text-[12px] text-[#787774] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
-                >
-                  <Sparkles className="h-3.5 w-3.5" />
-                  <span className="hidden 2xl:inline">Canvas</span>
-                </button>
-              )}
-
-              {!readOnly && onImportCsv && !isPeekOpen && (
-                <>
-                  <input
-                    ref={csvInputRef}
-                    type="file"
-                    accept=".csv,text/csv"
-                    className="hidden"
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (!file) return;
-                      const reader = new FileReader();
-                      reader.onload = () => {
-                        const text = typeof reader.result === 'string' ? reader.result : '';
-                        const added = onImportCsv(text);
-                        setCsvNotice(
-                          added > 0
-                            ? `Imported ${added} row${added === 1 ? '' : 's'} from ${file.name}.`
-                            : `No rows found in ${file.name}.`
-                        );
-                      };
-                      reader.readAsText(file);
-                      e.target.value = '';
-                    }}
-                  />
+              {/* GROUP 3: Single "···" Database Tools Menu (Automations, CSV, Canvas, 10k) */}
+              {(!readOnly || view === 'table') && !isPeekOpen && (
+                <div ref={toolsMenuRef} className="relative">
                   <button
                     type="button"
-                    data-testid="db-import-csv-btn"
-                    title="Import CSV"
-                    onClick={() => csvInputRef.current?.click()}
-                    className="inline-flex h-6.5 items-center gap-1 rounded px-1.5 text-[12px] text-[#787774] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
+                    data-testid="db-tools-menu-btn"
+                    aria-label="Database tools and actions"
+                    aria-expanded={showToolsMenu}
+                    onClick={() => {
+                      setShowToolsMenu((v) => !v);
+                      setShowLayoutMenu(false);
+                    }}
+                    className={`flex h-8 w-8 items-center justify-center rounded-xl border border-black/[0.06] transition-colors dark:border-white/[0.08] ${
+                      showToolsMenu || showAutomations
+                        ? 'bg-black/[0.07] text-[#2F2E2B] dark:bg-white/[0.12] dark:text-white'
+                        : 'bg-[#F6F6F4] text-[#6B6963] hover:bg-black/[0.05] hover:text-[#2F2E2B] dark:bg-[#222221] dark:text-[#A8A7A2] dark:hover:bg-white/[0.08] dark:hover:text-white'
+                    }`}
                   >
-                    <Upload className="h-3.5 w-3.5" />
-                    <span className="hidden 2xl:inline">CSV</span>
+                    <MoreHorizontal className="h-4 w-4" />
                   </button>
-                </>
+
+                  {showToolsMenu && (
+                    <div
+                      role="menu"
+                      aria-label="Database tools"
+                      data-testid="db-tools-menu-popover"
+                      className="absolute right-0 top-9.5 z-40 w-60 rounded-2xl border border-black/[0.08] bg-white p-1.5 text-[12.5px] shadow-xl dark:border-white/[0.11] dark:bg-[#252524]"
+                    >
+                      <div className="px-2.5 py-1 text-[11px] font-medium text-[#787774] dark:text-[#9B9A97]">
+                        Database tools
+                      </div>
+
+                      {!readOnly && onUpdateDatabaseMeta && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          data-testid="db-automations-btn"
+                          onClick={() => {
+                            if (!autoTriggerPropId) {
+                              const defaultTrigger =
+                                statusProp?.id || database.properties[0]?.id || '';
+                              setAutoTriggerPropId(defaultTrigger);
+                            }
+                            if (!autoTargetPropId) {
+                              const nonTrigger = database.properties.find(
+                                (p) => p.id !== (statusProp?.id || '') && p.type !== 'title'
+                              );
+                              setAutoTargetPropId(nonTrigger?.id || database.properties[0]?.id || '');
+                            }
+                            setShowAutomations((prev) => !prev);
+                            setShowToolsMenu(false);
+                          }}
+                          className="flex h-8.5 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+                        >
+                          <Zap className="h-3.5 w-3.5 text-[#787774]" />
+                          <span>Automations</span>
+                        </button>
+                      )}
+
+                      {!readOnly && onImportCsv && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          data-testid="db-import-csv-btn"
+                          onClick={() => {
+                            setShowToolsMenu(false);
+                            csvInputRef.current?.click();
+                          }}
+                          className="flex h-8.5 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+                        >
+                          <Upload className="h-3.5 w-3.5 text-[#787774]" />
+                          <span>Import CSV</span>
+                        </button>
+                      )}
+
+                      {view === 'table' && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          data-testid="convert-to-canvas-btn"
+                          onClick={() => {
+                            const nextCfg =
+                              database.canvasConfig ?? generateDefaultCanvasConfig(database);
+                            onUpdateDatabaseMeta?.({ canvasConfig: nextCfg, defaultView: 'split' });
+                            setView('split');
+                            setShowToolsMenu(false);
+                          }}
+                          className="flex h-8.5 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+                        >
+                          <Sparkles className="h-3.5 w-3.5 text-[#787774]" />
+                          <span>Open Sheet + Canvas</span>
+                        </button>
+                      )}
+
+                      {!readOnly && onBulkGenerateRows && (
+                        <>
+                          <div className="my-1 border-t border-black/[0.06] dark:border-white/[0.08]" />
+                          <button
+                            type="button"
+                            role="menuitem"
+                            data-testid="db-generate-10k-btn"
+                            onClick={() => {
+                              const added = onBulkGenerateRows(10000);
+                              setCsvNotice(
+                                `Generated ${added.toLocaleString()} rows — virtualized table window active.`
+                              );
+                              setShowToolsMenu(false);
+                            }}
+                            className="flex h-8.5 w-full items-center justify-between rounded-xl px-2.5 text-left text-[#5A5852] hover:bg-black/[0.05] dark:text-[#A8A7A2] dark:hover:bg-white/[0.07]"
+                          >
+                            <span>Load 10k benchmark rows</span>
+                            <span className="font-mono text-[10.5px] opacity-70">10k</span>
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
               )}
 
-              {!readOnly && onBulkGenerateRows && !isPeekOpen && (
-                <button
-                  type="button"
-                  data-testid="db-generate-10k-btn"
-                  title="Generate 10k benchmark rows"
-                  onClick={() => {
-                    const added = onBulkGenerateRows(10000);
-                    setCsvNotice(
-                      `Generated ${added.toLocaleString()} rows — virtualized table window active.`
-                    );
-                  }}
-                  className="inline-flex h-6.5 items-center gap-1 rounded px-1.5 text-[11.5px] text-[#787774] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
-                >
-                  10k
-                </button>
-              )}
-
+              {/* GROUP 4: Primary Soft New Button */}
               {!readOnly && (
                 <button
                   type="button"
@@ -1652,9 +1785,10 @@ export function DatabaseView({
                     const id = onAddRow();
                     setPeekRowId(id);
                   }}
-                  className="ml-1 flex h-7 items-center gap-1 rounded-[5px] bg-[#2383E2] px-2.5 text-[12px] font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#1B70C5]"
+                  className="inline-flex h-8 items-center gap-1 rounded-xl bg-[#2383E2] px-3 text-[12.5px] font-medium text-white whitespace-nowrap shrink-0 shadow-2xs transition-colors hover:bg-[#1B70C5]"
                 >
-                  New
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>New</span>
                 </button>
               )}
             </div>

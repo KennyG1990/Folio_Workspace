@@ -225,6 +225,13 @@ export function Sidebar({
   const [hubsOpen, setHubsOpen] = useState(false);
   const [customizeOpen, setCustomizeOpen] = useState(false);
   const [spaceMenuOpen, setSpaceMenuOpen] = useState(false);
+  const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({
+    calendar: false,
+    favorites: false,
+    recents: false,
+    shared: false,
+    pages: false,
+  });
   const [sectionVis, setSectionVis] = useState<SidebarSectionVisibility>(() =>
     loadSectionVisibility()
   );
@@ -244,6 +251,10 @@ export function Sidebar({
   const customizeFlyoutRef = useRef<HTMLDivElement | null>(null);
   const spaceMenuRef = useRef<HTMLDivElement | null>(null);
   const dragStartRef = useRef<{ startX: number; startWidth: number; moved: boolean } | null>(null);
+
+  const toggleFolderCollapse = (folderKey: string) => {
+    setCollapsedFolders((prev) => ({ ...prev, [folderKey]: !prev[folderKey] }));
+  };
 
   useEffect(() => {
     try {
@@ -369,7 +380,7 @@ export function Sidebar({
     () =>
       [...visiblePages]
         .sort((a, b) => (b.lastVisitedAt ?? b.updatedAt) - (a.lastVisitedAt ?? a.updatedAt))
-        .slice(0, 8),
+        .slice(0, 5),
     [visiblePages]
   );
 
@@ -402,7 +413,7 @@ export function Sidebar({
   }, [pages, visiblePages]);
 
   const formattedGoogleEvents = useMemo(
-    () => formatCompactSidebarEvents(calendarEvents).slice(0, 6),
+    () => formatCompactSidebarEvents(calendarEvents).slice(0, 5),
     [calendarEvents]
   );
 
@@ -437,7 +448,7 @@ export function Sidebar({
     const rect = asideRef.current?.getBoundingClientRect();
     setMoreAnchorRect({
       left: rect ? Math.max(12, rect.right - 20) : 244,
-      bottom: 44,
+      bottom: 52,
     });
     setMoreOpen((v) => !v);
     setHubsOpen(false);
@@ -466,10 +477,10 @@ export function Sidebar({
     return (
       <div key={page.id} className="relative">
         <div
-          className={`group flex h-[27px] items-center gap-1 rounded-[5px] pr-1.5 text-[12.5px] transition-colors ${
+          className={`group flex h-[29px] items-center gap-1 rounded-lg pr-1.5 text-[12.5px] transition-colors ${
             isActive
-              ? 'bg-black/[0.065] font-medium text-[#37352F] dark:bg-white/[0.09] dark:text-[#F1F1EF]'
-              : 'text-[#5A5852] hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#A8A7A2] dark:hover:bg-white/[0.05] dark:hover:text-[#E6E5E1]'
+              ? 'bg-black/[0.065] font-medium text-[#2F2E2B] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
+              : 'text-[#5A5852] hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#A8A7A2] dark:hover:bg-white/[0.055] dark:hover:text-[#E6E5E1]'
           }`}
           style={{ paddingLeft: `${6 + depth * 12}px` }}
         >
@@ -477,7 +488,7 @@ export function Sidebar({
             type="button"
             onClick={() => toggleExpand(page.id)}
             aria-label={isExpanded ? `Collapse ${page.title}` : `Expand ${page.title}`}
-            className={`flex h-4 w-4 shrink-0 items-center justify-center rounded hover:bg-black/[0.06] dark:hover:bg-white/[0.08] ${
+            className={`flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-md hover:bg-black/[0.06] dark:hover:bg-white/[0.08] ${
               hasChildren ? 'opacity-65' : 'opacity-0 group-hover:opacity-35'
             }`}
           >
@@ -491,7 +502,7 @@ export function Sidebar({
           <button
             type="button"
             onClick={() => handleActivateSidebarPage(page)}
-            className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+            className="flex min-w-0 flex-1 items-center gap-2 text-left"
           >
             {renderPageIcon(page)}
             <span className="truncate">{page.title || 'Untitled'}</span>
@@ -507,7 +518,7 @@ export function Sidebar({
                 onClick={() => onOpenPageInSidePeek(page.id)}
                 title="Open to side"
                 aria-label={`Open ${page.title} to side`}
-                className="flex h-5 w-5 items-center justify-center rounded hover:bg-black/[0.08] dark:hover:bg-white/[0.1]"
+                className="flex h-5.5 w-5.5 items-center justify-center rounded-md hover:bg-black/[0.08] dark:hover:bg-white/[0.1]"
               >
                 <Columns2 className="h-3 w-3" />
               </button>
@@ -516,7 +527,7 @@ export function Sidebar({
               type="button"
               onClick={() => setMenuPageId(menuPageId === page.id ? null : page.id)}
               aria-label={`Page actions for ${page.title}`}
-              className="flex h-5 w-5 items-center justify-center rounded hover:bg-black/[0.08] dark:hover:bg-white/[0.1]"
+              className="flex h-5.5 w-5.5 items-center justify-center rounded-md hover:bg-black/[0.08] dark:hover:bg-white/[0.1]"
             >
               <MoreHorizontal className="h-3 w-3" />
             </button>
@@ -527,7 +538,7 @@ export function Sidebar({
                 onCreatePage(page.id, 'page');
               }}
               aria-label={`Add sub-page inside ${page.title}`}
-              className="flex h-5 w-5 items-center justify-center rounded hover:bg-black/[0.08] dark:hover:bg-white/[0.1]"
+              className="flex h-5.5 w-5.5 items-center justify-center rounded-md hover:bg-black/[0.08] dark:hover:bg-white/[0.1]"
             >
               <Plus className="h-3 w-3" />
             </button>
@@ -537,7 +548,7 @@ export function Sidebar({
         {menuPageId === page.id && (
           <div
             role="menu"
-            className="absolute right-2 top-7 z-40 w-48 rounded-lg border border-black/[0.09] bg-white p-1 shadow-xl dark:border-white/[0.12] dark:bg-[#252525]"
+            className="absolute right-2 top-8 z-40 w-48 rounded-2xl border border-black/[0.08] bg-white p-1.5 shadow-xl dark:border-white/[0.11] dark:bg-[#252524]"
           >
             {onOpenPageInSidePeek && (
               <button
@@ -546,7 +557,7 @@ export function Sidebar({
                   onOpenPageInSidePeek(page.id);
                   setMenuPageId(null);
                 }}
-                className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
               >
                 <Columns2 className="h-3.5 w-3.5" />
                 Open to side
@@ -559,7 +570,7 @@ export function Sidebar({
                 setMenuPageId(null);
                 onCloseMobile();
               }}
-              className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <FileText className="h-3.5 w-3.5" />
               Open full page
@@ -571,7 +582,7 @@ export function Sidebar({
                   onTogglePinProject(page.id, !page.isPinnedProject);
                   setMenuPageId(null);
                 }}
-                className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
               >
                 <Pin className="h-3.5 w-3.5" />
                 {page.isPinnedProject ? 'Unpin from Projects' : 'Pin to Projects'}
@@ -583,7 +594,7 @@ export function Sidebar({
                 onToggleFavorite(page.id, !page.isFavorite);
                 setMenuPageId(null);
               }}
-              className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <Star className="h-3.5 w-3.5" />
               {page.isFavorite ? 'Remove from Favorites' : 'Add to Favorites'}
@@ -594,7 +605,7 @@ export function Sidebar({
                 onDuplicatePage(page.id);
                 setMenuPageId(null);
               }}
-              className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <Copy className="h-3.5 w-3.5" />
               Duplicate
@@ -602,7 +613,7 @@ export function Sidebar({
             <button
               type="button"
               onClick={() => handleExportMarkdown(page)}
-              className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <Download className="h-3.5 w-3.5" />
               Export Markdown (.md)
@@ -614,7 +625,7 @@ export function Sidebar({
                 onTrashPage(page.id);
                 setMenuPageId(null);
               }}
-              className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
             >
               <Trash2 className="h-3.5 w-3.5" />
               Move to Trash
@@ -662,23 +673,32 @@ export function Sidebar({
         ref={asideRef}
         aria-label="Workspace navigation"
         style={{ ['--sidebar-w' as string]: `${width}px` }}
-        className={`fixed inset-y-0 left-0 z-40 flex w-[264px] shrink-0 select-none flex-col border-r border-black/[0.07] bg-[#F7F7F5] transition-transform duration-150 dark:border-white/[0.07] dark:bg-[#202020] lg:relative lg:w-[var(--sidebar-w)] ${
+        className={`fixed inset-y-0 left-0 z-40 flex w-[264px] shrink-0 select-none flex-col border-r border-black/[0.06] bg-[#F6F6F4] transition-transform duration-150 dark:border-white/[0.07] dark:bg-[#1E1E1D] lg:relative lg:w-[var(--sidebar-w)] ${
           isOpen ? 'translate-x-0' : '-translate-x-full lg:hidden'
         }`}
       >
-        {/* 1. Top Notion Icon Bar: Collapse on left, Inbox + New Page on right */}
-        <div className="flex h-10 shrink-0 items-center justify-between px-2.5">
-          <div className="flex min-w-0 items-center gap-1">
-            <button
-              type="button"
-              onClick={onToggleCollapse}
-              aria-label="Collapse sidebar"
-              title="Close sidebar (Ctrl+\)"
-              className="flex h-6.5 w-6.5 shrink-0 items-center justify-center rounded-[5px] text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-[#F1F1EF]"
-            >
-              <PanelLeftClose className="h-4 w-4" />
-            </button>
-          </div>
+        {/* 1. Unified Workspace Header: Space Switcher on left, Inbox + Collapse on right */}
+        <div className="flex h-11 shrink-0 items-center justify-between gap-1 px-2.5 pt-1">
+          <button
+            type="button"
+            data-testid="sidebar-workspace-space-btn"
+            onClick={() => {
+              setSpaceMenuOpen((v) => !v);
+              setMoreOpen(false);
+              setHubsOpen(false);
+              setCustomizeOpen(false);
+            }}
+            aria-expanded={spaceMenuOpen}
+            className="flex min-w-0 flex-1 items-center gap-2 rounded-xl px-2 py-1.5 text-left transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.06]"
+          >
+            <span className="flex h-5.5 w-5.5 shrink-0 items-center justify-center rounded-lg bg-[#2F2E2B] text-[11px] font-semibold text-white dark:bg-[#EAE9E5] dark:text-[#191918]">
+              {spaceInitial}
+            </span>
+            <span className="truncate text-[13px] font-semibold text-[#2F2E2B] dark:text-[#F1F1EF]">
+              {spaceDisplayLabel}
+            </span>
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#787774] dark:text-[#8E8D89]" />
+          </button>
 
           <div className="flex shrink-0 items-center gap-0.5">
             <button
@@ -690,39 +710,49 @@ export function Sidebar({
               }}
               aria-label="Inbox"
               title="Inbox"
-              className="flex h-6.5 w-6.5 items-center justify-center rounded-[5px] text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-[#F1F1EF]"
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-[#787774] transition-colors hover:bg-black/[0.06] hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-[#F1F1EF]"
             >
               <Inbox className="h-4 w-4" />
             </button>
             <button
               type="button"
-              onClick={() => onCreatePage(null, 'page')}
-              aria-label="Compose new page"
-              title="New page"
-              className="flex h-6.5 w-6.5 items-center justify-center rounded-[5px] text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-[#F1F1EF]"
+              onClick={onToggleCollapse}
+              aria-label="Collapse sidebar"
+              title="Close sidebar (Ctrl+\)"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[#787774] transition-colors hover:bg-black/[0.06] hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-[#F1F1EF]"
             >
-              <SquarePen className="h-4 w-4" />
+              <PanelLeftClose className="h-4 w-4" />
             </button>
           </div>
         </div>
 
-        {/* 2. "Search or ask" Input Trigger */}
-        <div className="px-2.5 pb-1.5">
+        {/* 2. Unified Search + Single Compose Row (eliminates triplicate New Page buttons) */}
+        <div className="flex items-center gap-1.5 px-2.5 py-1.5">
           <button
             type="button"
             data-testid="sidebar-search-btn"
             onClick={onOpenSearch}
-            className="flex h-8 w-full items-center justify-between rounded-md border border-black/[0.07] bg-black/[0.025] px-2.5 text-[12.5px] text-[#787774] transition-colors hover:bg-black/[0.045] dark:border-white/[0.07] dark:bg-white/[0.035] dark:text-[#8E8D89] dark:hover:bg-white/[0.06]"
+            className="flex h-8.5 min-w-0 flex-1 items-center justify-between rounded-xl border border-black/[0.06] bg-white/80 px-3 text-[12.5px] text-[#787774] shadow-2xs transition-colors hover:bg-white dark:border-white/[0.07] dark:bg-white/[0.045] dark:text-[#9B9A97] dark:hover:bg-white/[0.07]"
           >
-            <span className="truncate">Search or ask</span>
-            <kbd className="rounded bg-black/[0.05] px-1.5 py-0.5 font-mono text-[10.5px] text-[#787774] dark:bg-white/[0.07] dark:text-[#9B9A97]">
+            <span className="truncate">Search</span>
+            <kbd className="rounded-md bg-black/[0.045] px-1.5 py-0.5 font-mono text-[10.5px] text-[#787774] dark:bg-white/[0.07] dark:text-[#9B9A97]">
               Ctrl+K
             </kbd>
           </button>
+
+          <button
+            type="button"
+            onClick={() => onCreatePage(null, 'page')}
+            aria-label="New page"
+            title="New page"
+            className="flex h-8.5 w-8.5 shrink-0 items-center justify-center rounded-xl border border-black/[0.06] bg-white/80 text-[#2F2E2B] shadow-2xs transition-colors hover:bg-white dark:border-white/[0.07] dark:bg-white/[0.045] dark:text-[#EAE9E5] dark:hover:bg-white/[0.09]"
+          >
+            <SquarePen className="h-4 w-4" />
+          </button>
         </div>
 
-        {/* 3. Compact Horizontal Quick Strip: Home · Chat · Meetings */}
-        <div className="flex items-center gap-0.5 px-2 py-1">
+        {/* 3. Unified Cohesive Navigation Group (replaces split horizontal pills + vertical list) */}
+        <nav aria-label="Primary navigation" className="space-y-0.5 px-2.5 py-1 text-[13px]">
           <button
             type="button"
             data-testid="sidebar-home-btn"
@@ -730,94 +760,21 @@ export function Sidebar({
               onSelectHome();
               onCloseMobile();
             }}
-            className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2 text-[12px] whitespace-nowrap transition-colors ${
+            className={`flex h-[31px] w-full items-center justify-between rounded-lg px-2.5 transition-colors ${
               activeView === 'home'
-                ? 'bg-black/[0.075] font-semibold text-[#37352F] dark:bg-white/[0.11] dark:text-[#F1F1EF]'
-                : 'text-[#5A5852] hover:bg-black/[0.045] hover:text-[#37352F] dark:text-[#A8A7A2] dark:hover:bg-white/[0.06] dark:hover:text-[#F1F1EF]'
+                ? 'bg-black/[0.07] font-semibold text-[#2F2E2B] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
+                : 'text-[#5A5852] hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#B4B3AE] dark:hover:bg-white/[0.055] dark:hover:text-[#F1F1EF]'
             }`}
           >
-            <Home className="h-3.5 w-3.5 shrink-0" />
-            <span>Home</span>
+            <span className="flex items-center gap-2.5">
+              <Home className="h-4 w-4 shrink-0 opacity-85" />
+              <span>Home</span>
+            </span>
             {homeAttentionCount > 0 && (
-              <span className="font-mono text-[10.5px] font-semibold tabular-nums text-[#2383E2] dark:text-[#68B5F8]">
+              <span className="font-mono text-[11px] font-medium tabular-nums text-[#2383E2] dark:text-[#68B5F8]">
                 {homeAttentionCount}
               </span>
             )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              onSelectAgentBoard();
-              onCloseMobile();
-            }}
-            className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2 text-[12px] whitespace-nowrap transition-colors ${
-              activeView === 'agent-board'
-                ? 'bg-black/[0.075] font-semibold text-[#37352F] dark:bg-white/[0.11] dark:text-[#F1F1EF]'
-                : 'text-[#5A5852] hover:bg-black/[0.045] hover:text-[#37352F] dark:text-[#A8A7A2] dark:hover:bg-white/[0.06] dark:hover:text-[#F1F1EF]'
-            }`}
-          >
-            <MessageCircle className="h-3.5 w-3.5 shrink-0" />
-            <span>Chat</span>
-          </button>
-
-          <button
-            type="button"
-            data-testid="sidebar-meetings-btn"
-            onClick={() => {
-              onSelectMeetings();
-              onCloseMobile();
-            }}
-            className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2 text-[12px] whitespace-nowrap transition-colors ${
-              activeView === 'meetings'
-                ? 'bg-black/[0.075] font-semibold text-[#37352F] dark:bg-white/[0.11] dark:text-[#F1F1EF]'
-                : 'text-[#5A5852] hover:bg-black/[0.045] hover:text-[#37352F] dark:text-[#A8A7A2] dark:hover:bg-white/[0.06] dark:hover:text-[#F1F1EF]'
-            }`}
-          >
-            <Calendar className="h-3.5 w-3.5" />
-            <span>Meetings</span>
-          </button>
-        </div>
-
-        {/* 4. Core Actions: New page, New chat, Library, Projects */}
-        <nav aria-label="Primary actions" className="space-y-0.5 px-2 py-1 text-[12.5px]">
-          <button
-            type="button"
-            onClick={() => onCreatePage(null, 'page')}
-            className="flex h-[28px] w-full items-center gap-2 rounded-[5px] px-2 text-[#5A5852] transition-colors hover:bg-black/[0.045] hover:text-[#37352F] dark:text-[#B4B3AE] dark:hover:bg-white/[0.055] dark:hover:text-[#F1F1EF]"
-          >
-            <SquarePen className="h-3.5 w-3.5 shrink-0 opacity-80" />
-            <span>New page</span>
-          </button>
-
-          <button
-            type="button"
-            data-testid="sidebar-quick-capture-btn"
-            onClick={() => {
-              onOpenQuickCapture();
-              onCloseMobile();
-            }}
-            className="flex h-[28px] w-full items-center gap-2 rounded-[5px] px-2 text-[#5A5852] transition-colors hover:bg-black/[0.045] hover:text-[#37352F] dark:text-[#B4B3AE] dark:hover:bg-white/[0.055] dark:hover:text-[#F1F1EF]"
-          >
-            <MessageSquarePlus className="h-3.5 w-3.5 shrink-0 opacity-80" />
-            <span>New chat</span>
-          </button>
-
-          <button
-            type="button"
-            data-testid="sidebar-library-btn"
-            onClick={() => {
-              onSelectLibrary();
-              onCloseMobile();
-            }}
-            className={`flex h-[28px] w-full items-center gap-2 rounded-[5px] px-2 transition-colors ${
-              activeView === 'library'
-                ? 'bg-black/[0.07] font-semibold text-[#37352F] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
-                : 'text-[#5A5852] hover:bg-black/[0.045] hover:text-[#37352F] dark:text-[#B4B3AE] dark:hover:bg-white/[0.055] dark:hover:text-[#F1F1EF]'
-            }`}
-          >
-            <Library className="h-3.5 w-3.5 shrink-0 opacity-85" />
-            <span>Library</span>
           </button>
 
           <button
@@ -827,89 +784,181 @@ export function Sidebar({
               onSelectProjects();
               onCloseMobile();
             }}
-            className={`flex h-[28px] w-full items-center gap-2 rounded-[5px] px-2 transition-colors ${
+            className={`flex h-[31px] w-full items-center gap-2.5 rounded-lg px-2.5 transition-colors ${
               activeView === 'projects'
-                ? 'bg-black/[0.07] font-semibold text-[#37352F] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
-                : 'text-[#5A5852] hover:bg-black/[0.045] hover:text-[#37352F] dark:text-[#B4B3AE] dark:hover:bg-white/[0.055] dark:hover:text-[#F1F1EF]'
+                ? 'bg-black/[0.07] font-semibold text-[#2F2E2B] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
+                : 'text-[#5A5852] hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#B4B3AE] dark:hover:bg-white/[0.055] dark:hover:text-[#F1F1EF]'
             }`}
           >
-            <FolderKanban className="h-3.5 w-3.5 shrink-0 opacity-85" />
+            <FolderKanban className="h-4 w-4 shrink-0 opacity-85" />
             <span>Projects</span>
           </button>
+
+          <button
+            type="button"
+            data-testid="sidebar-library-btn"
+            onClick={() => {
+              onSelectLibrary();
+              onCloseMobile();
+            }}
+            className={`flex h-[31px] w-full items-center gap-2.5 rounded-lg px-2.5 transition-colors ${
+              activeView === 'library'
+                ? 'bg-black/[0.07] font-semibold text-[#2F2E2B] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
+                : 'text-[#5A5852] hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#B4B3AE] dark:hover:bg-white/[0.055] dark:hover:text-[#F1F1EF]'
+            }`}
+          >
+            <Library className="h-4 w-4 shrink-0 opacity-85" />
+            <span>Library</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="sidebar-meetings-btn"
+            onClick={() => {
+              onSelectMeetings();
+              onCloseMobile();
+            }}
+            className={`flex h-[31px] w-full items-center gap-2.5 rounded-lg px-2.5 transition-colors ${
+              activeView === 'meetings'
+                ? 'bg-black/[0.07] font-semibold text-[#2F2E2B] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
+                : 'text-[#5A5852] hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#B4B3AE] dark:hover:bg-white/[0.055] dark:hover:text-[#F1F1EF]'
+            }`}
+          >
+            <Calendar className="h-4 w-4 shrink-0 opacity-85" />
+            <span>Meetings</span>
+          </button>
+
+          <div
+            className={`group flex h-[31px] w-full items-center justify-between rounded-lg pr-1.5 transition-colors ${
+              activeView === 'agent-board'
+                ? 'bg-black/[0.07] font-semibold text-[#2F2E2B] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
+                : 'text-[#5A5852] hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#B4B3AE] dark:hover:bg-white/[0.055] dark:hover:text-[#F1F1EF]'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                onSelectAgentBoard();
+                onCloseMobile();
+              }}
+              className="flex h-full min-w-0 flex-1 items-center gap-2.5 px-2.5 text-left"
+            >
+              <MessageCircle className="h-4 w-4 shrink-0 opacity-85" />
+              <span className="truncate">Chat &amp; Handoffs</span>
+            </button>
+            <button
+              type="button"
+              data-testid="sidebar-quick-capture-btn"
+              onClick={() => {
+                onOpenQuickCapture();
+                onCloseMobile();
+              }}
+              aria-label="Quick capture note or handoff"
+              title="Quick capture"
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#787774] opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100 hover:bg-black/[0.07] hover:text-[#2F2E2B] dark:hover:bg-white/[0.1] dark:hover:text-white"
+            >
+              <MessageSquarePlus className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </nav>
 
-        {/* 5. Scrollable Notion Sections: Upcoming events -> Recents -> Favorites -> Shared -> Private -> More */}
-        <div className="mt-1 flex-1 space-y-4 overflow-y-auto px-2 pb-2 text-[12.5px]">
-          {/* Upcoming events (Google Calendar) */}
+        {/* 4. Scrollable Click-to-Collapse Content Folders */}
+        <div className="mt-2 flex-1 space-y-3.5 overflow-y-auto px-2.5 pb-2 text-[12.5px]">
+          {/* Calendar / Upcoming events */}
           {sectionVis.upcomingEvents && (
             <section aria-label="Upcoming events" data-testid="sidebar-upcoming-events">
-              <div className="flex items-center justify-between px-2 pb-1">
-                <span className="text-[11px] font-medium text-[#787774] dark:text-[#8E8D89]">
-                  Upcoming events
-                </span>
-              </div>
+              <button
+                type="button"
+                onClick={() => toggleFolderCollapse('calendar')}
+                aria-expanded={!collapsedFolders.calendar}
+                className="flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[11.5px] font-medium text-[#787774] transition-colors hover:bg-black/[0.035] hover:text-[#2F2E2B] dark:text-[#8E8D89] dark:hover:bg-white/[0.045] dark:hover:text-[#E6E5E1]"
+              >
+                <span>Calendar</span>
+                {collapsedFolders.calendar ? (
+                  <ChevronRight className="h-3 w-3 opacity-70" />
+                ) : (
+                  <ChevronDown className="h-3 w-3 opacity-70" />
+                )}
+              </button>
 
-              {calNeedsAuth ? (
-                <div className="space-y-1.5 px-2 pt-0.5">
-                  <GoogleSignInButton
-                    compact
-                    disabled={calSigningIn}
-                    onClick={handleSidebarGoogleSignIn}
-                    testId="sidebar-google-calendar-signin-btn"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onSelectMeetings();
-                      onCloseMobile();
-                    }}
-                    className="flex h-[24px] w-full items-center gap-2 rounded-[5px] px-0.5 text-[11.5px] text-[#787774] hover:text-[#37352F] dark:text-[#8E8D89] dark:hover:text-[#E6E5E1]"
-                  >
-                    <MoreHorizontal className="h-3.5 w-3.5 shrink-0 opacity-70" />
-                    <span>View all</span>
-                  </button>
-                </div>
-              ) : formattedGoogleEvents.length === 0 ? (
-                <div className="px-2 py-1 text-[11.5px] text-[#787774] dark:text-[#8E8D89]">
-                  No upcoming Google Calendar events.
-                </div>
-              ) : (
-                <div className="space-y-0.5">
-                  {formattedGoogleEvents.map((ev) => (
-                    <button
-                      key={ev.id}
-                      type="button"
-                      onClick={() => {
-                        onSelectMeetings();
-                        onCloseMobile();
-                      }}
-                      className="flex h-[26px] w-full items-center justify-between gap-2 rounded-[5px] px-2 text-left transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
-                    >
-                      <span className="flex min-w-0 items-center gap-2">
-                        <span
-                          className="h-2 w-2 shrink-0 rounded-[2px]"
-                          style={{ backgroundColor: ev.colorHex }}
-                        />
-                        <span className="truncate text-[#37352F] dark:text-[#D9D8D4]">
-                          {ev.title}
+              {!collapsedFolders.calendar &&
+                (calNeedsAuth ? (
+                  <div className="space-y-1.5 px-2 pt-1">
+                    <GoogleSignInButton
+                      compact
+                      disabled={calSigningIn}
+                      onClick={handleSidebarGoogleSignIn}
+                      testId="sidebar-google-calendar-signin-btn"
+                    />
+                  </div>
+                ) : formattedGoogleEvents.length === 0 ? (
+                  <div className="px-2 py-1 text-[11.5px] text-[#787774] dark:text-[#8E8D89]">
+                    No upcoming events.
+                  </div>
+                ) : (
+                  <div className="mt-0.5 space-y-0.5">
+                    {formattedGoogleEvents.map((ev) => (
+                      <button
+                        key={ev.id}
+                        type="button"
+                        onClick={() => {
+                          onSelectMeetings();
+                          onCloseMobile();
+                        }}
+                        className="flex h-[27px] w-full items-center justify-between gap-2 rounded-lg px-2 text-left transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <span
+                            className="h-2 w-2 shrink-0 rounded-full"
+                            style={{ backgroundColor: ev.colorHex }}
+                          />
+                          <span className="truncate text-[#2F2E2B] dark:text-[#D9D8D4]">
+                            {ev.title}
+                          </span>
                         </span>
-                      </span>
-                      <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[#787774] dark:text-[#8E8D89]">
-                        {ev.compactTimeLabel}
-                      </span>
+                        <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[#787774] dark:text-[#8E8D89]">
+                          {ev.compactTimeLabel}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                ))}
+            </section>
+          )}
+
+          {/* Favorites */}
+          {sectionVis.favorites && favoritePages.length > 0 && (
+            <section aria-label="Favorites">
+              <button
+                type="button"
+                onClick={() => toggleFolderCollapse('favorites')}
+                aria-expanded={!collapsedFolders.favorites}
+                className="flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[11.5px] font-medium text-[#787774] transition-colors hover:bg-black/[0.035] hover:text-[#2F2E2B] dark:text-[#8E8D89] dark:hover:bg-white/[0.045] dark:hover:text-[#E6E5E1]"
+              >
+                <span>Favorites</span>
+                {collapsedFolders.favorites ? (
+                  <ChevronRight className="h-3 w-3 opacity-70" />
+                ) : (
+                  <ChevronDown className="h-3 w-3 opacity-70" />
+                )}
+              </button>
+              {!collapsedFolders.favorites && (
+                <div className="mt-0.5 space-y-0.5">
+                  {favoritePages.map((page) => (
+                    <button
+                      key={`fav_${page.id}`}
+                      type="button"
+                      onClick={() => handleActivateSidebarPage(page)}
+                      className={`flex h-[28px] w-full items-center gap-2 rounded-lg px-2 text-left transition-colors ${
+                        activePageId === page.id
+                          ? 'bg-black/[0.065] font-medium text-[#2F2E2B] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
+                          : 'text-[#5A5852] hover:bg-black/[0.04] dark:text-[#B4B3AE] dark:hover:bg-white/[0.05]'
+                      }`}
+                    >
+                      {renderPageIcon(page)}
+                      <span className="truncate">{page.title || 'Untitled'}</span>
                     </button>
                   ))}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onSelectMeetings();
-                      onCloseMobile();
-                    }}
-                    className="flex h-[25px] w-full items-center gap-2 rounded-[5px] px-2 text-[11.5px] text-[#787774] hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#8E8D89] dark:hover:bg-white/[0.05] dark:hover:text-[#E6E5E1]"
-                  >
-                    <MoreHorizontal className="h-3.5 w-3.5 shrink-0 opacity-75" />
-                    <span>View all</span>
-                  </button>
                 </div>
               )}
             </section>
@@ -918,196 +967,170 @@ export function Sidebar({
           {/* Recents */}
           {sectionVis.recents && (
             <section aria-label="Recents" data-testid="sidebar-recents-section">
-              <div className="px-2 pb-1 text-[11px] font-medium text-[#787774] dark:text-[#8E8D89]">
-                Recents
-              </div>
-              <div className="space-y-0.5">
-                {recentPages.map((page) => {
-                  const isActive =
-                    (activeView === 'page' && activePageId === page.id) ||
-                    activeSidePeekPageId === page.id;
-                  return (
-                    <button
-                      key={`rec_${page.id}`}
-                      type="button"
-                      data-testid={`sidebar-recent-${page.id}`}
-                      onClick={() => handleActivateSidebarPage(page)}
-                      className={`flex h-[27px] w-full items-center gap-2 rounded-[5px] px-2 text-left transition-colors ${
-                        isActive
-                          ? 'bg-black/[0.065] font-medium text-[#37352F] dark:bg-white/[0.09] dark:text-[#F1F1EF]'
-                          : 'text-[#5A5852] hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#B4B3AE] dark:hover:bg-white/[0.05] dark:hover:text-[#E6E5E1]'
-                      }`}
-                    >
-                      {renderPageIcon(page)}
-                      <span className="truncate">{page.title || 'Untitled'}</span>
-                    </button>
-                  );
-                })}
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSelectLibrary();
-                    onCloseMobile();
-                  }}
-                  className="flex h-[25px] w-full items-center gap-2 rounded-[5px] px-2 text-[11.5px] text-[#787774] hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#8E8D89] dark:hover:bg-white/[0.05] dark:hover:text-[#E6E5E1]"
-                >
-                  <MoreHorizontal className="h-3.5 w-3.5 shrink-0 opacity-75" />
-                  <span>View all</span>
-                </button>
-              </div>
-            </section>
-          )}
-
-          {/* Favorites */}
-          {sectionVis.favorites && favoritePages.length > 0 && (
-            <section aria-label="Favorites">
-              <div className="px-2 pb-1 text-[11px] font-medium text-[#787774] dark:text-[#8E8D89]">
-                Favorites
-              </div>
-              <div className="space-y-0.5">
-                {favoritePages.map((page) => (
-                  <button
-                    key={`fav_${page.id}`}
-                    type="button"
-                    onClick={() => handleActivateSidebarPage(page)}
-                    className={`flex h-[27px] w-full items-center gap-2 rounded-[5px] px-2 text-left transition-colors ${
-                      activePageId === page.id
-                        ? 'bg-black/[0.065] font-medium text-[#37352F] dark:bg-white/[0.09] dark:text-[#F1F1EF]'
-                        : 'text-[#5A5852] hover:bg-black/[0.04] dark:text-[#B4B3AE] dark:hover:bg-white/[0.05]'
-                    }`}
-                  >
-                    {renderPageIcon(page)}
-                    <span className="truncate">{page.title || 'Untitled'}</span>
-                  </button>
-                ))}
-              </div>
+              <button
+                type="button"
+                onClick={() => toggleFolderCollapse('recents')}
+                aria-expanded={!collapsedFolders.recents}
+                className="flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[11.5px] font-medium text-[#787774] transition-colors hover:bg-black/[0.035] hover:text-[#2F2E2B] dark:text-[#8E8D89] dark:hover:bg-white/[0.045] dark:hover:text-[#E6E5E1]"
+              >
+                <span>Recents</span>
+                {collapsedFolders.recents ? (
+                  <ChevronRight className="h-3 w-3 opacity-70" />
+                ) : (
+                  <ChevronDown className="h-3 w-3 opacity-70" />
+                )}
+              </button>
+              {!collapsedFolders.recents && (
+                <div className="mt-0.5 space-y-0.5">
+                  {recentPages.map((page) => {
+                    const isActive =
+                      (activeView === 'page' && activePageId === page.id) ||
+                      activeSidePeekPageId === page.id;
+                    return (
+                      <button
+                        key={`rec_${page.id}`}
+                        type="button"
+                        data-testid={`sidebar-recent-${page.id}`}
+                        onClick={() => handleActivateSidebarPage(page)}
+                        className={`flex h-[28px] w-full items-center gap-2 rounded-lg px-2 text-left transition-colors ${
+                          isActive
+                            ? 'bg-black/[0.065] font-medium text-[#2F2E2B] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
+                            : 'text-[#5A5852] hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#B4B3AE] dark:hover:bg-white/[0.05] dark:hover:text-[#E6E5E1]'
+                        }`}
+                      >
+                        {renderPageIcon(page)}
+                        <span className="truncate">{page.title || 'Untitled'}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </section>
           )}
 
           {/* Shared (MCP/Agent-Exposed Pages) */}
           {sectionVis.shared && sharedPages.length > 0 && (
             <section aria-label="Shared">
-              <div className="px-2 pb-1 text-[11px] font-medium text-[#787774] dark:text-[#8E8D89]">
-                Shared
-              </div>
-              <div className="space-y-0.5">
-                {sharedPages.map((page) => (
-                  <button
-                    key={`shr_${page.id}`}
-                    type="button"
-                    onClick={() => handleActivateSidebarPage(page)}
-                    className={`flex h-[27px] w-full items-center gap-2 rounded-[5px] px-2 text-left transition-colors ${
-                      activePageId === page.id
-                        ? 'bg-black/[0.065] font-medium text-[#37352F] dark:bg-white/[0.09] dark:text-[#F1F1EF]'
-                        : 'text-[#5A5852] hover:bg-black/[0.04] dark:text-[#B4B3AE] dark:hover:bg-white/[0.05]'
-                    }`}
-                  >
-                    {renderPageIcon(page)}
-                    <span className="truncate">{page.title || 'Untitled'}</span>
-                  </button>
-                ))}
-              </div>
+              <button
+                type="button"
+                onClick={() => toggleFolderCollapse('shared')}
+                aria-expanded={!collapsedFolders.shared}
+                className="flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[11.5px] font-medium text-[#787774] transition-colors hover:bg-black/[0.035] hover:text-[#2F2E2B] dark:text-[#8E8D89] dark:hover:bg-white/[0.045] dark:hover:text-[#E6E5E1]"
+              >
+                <span>Shared</span>
+                {collapsedFolders.shared ? (
+                  <ChevronRight className="h-3 w-3 opacity-70" />
+                ) : (
+                  <ChevronDown className="h-3 w-3 opacity-70" />
+                )}
+              </button>
+              {!collapsedFolders.shared && (
+                <div className="mt-0.5 space-y-0.5">
+                  {sharedPages.map((page) => (
+                    <button
+                      key={`shr_${page.id}`}
+                      type="button"
+                      onClick={() => handleActivateSidebarPage(page)}
+                      className={`flex h-[28px] w-full items-center gap-2 rounded-lg px-2 text-left transition-colors ${
+                        activePageId === page.id
+                          ? 'bg-black/[0.065] font-medium text-[#2F2E2B] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
+                          : 'text-[#5A5852] hover:bg-black/[0.04] dark:text-[#B4B3AE] dark:hover:bg-white/[0.05]'
+                      }`}
+                    >
+                      {renderPageIcon(page)}
+                      <span className="truncate">{page.title || 'Untitled'}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
             </section>
           )}
 
-          {/* Private Root Page Tree */}
+          {/* Pages Tree (formerly Private) */}
           {sectionVis.privatePages && (
-            <section aria-label="Private">
-              <div className="group flex items-center justify-between px-2 pb-1">
-                <span className="text-[11px] font-medium text-[#787774] dark:text-[#8E8D89]">
-                  Private
-                </span>
+            <section aria-label="Pages">
+              <div className="group flex items-center justify-between rounded-md px-2 py-1 hover:bg-black/[0.035] dark:hover:bg-white/[0.045]">
+                <button
+                  type="button"
+                  onClick={() => toggleFolderCollapse('pages')}
+                  aria-expanded={!collapsedFolders.pages}
+                  className="flex flex-1 items-center gap-1.5 text-left text-[11.5px] font-medium text-[#787774] hover:text-[#2F2E2B] dark:text-[#8E8D89] dark:hover:text-[#E6E5E1]"
+                >
+                  <span>Pages</span>
+                  {collapsedFolders.pages ? (
+                    <ChevronRight className="h-3 w-3 opacity-70" />
+                  ) : (
+                    <ChevronDown className="h-3 w-3 opacity-70" />
+                  )}
+                </button>
                 <button
                   type="button"
                   onClick={() => onCreatePage(null, 'page')}
                   aria-label="New root page"
-                  className="flex h-4.5 w-4.5 items-center justify-center rounded text-[#787774] opacity-0 transition-opacity group-hover:opacity-100 hover:bg-black/[0.06] hover:text-[#37352F] dark:hover:bg-white/[0.08] dark:hover:text-white"
+                  className="flex h-5 w-5 items-center justify-center rounded-md text-[#787774] opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100 hover:bg-black/[0.07] hover:text-[#2F2E2B] dark:hover:bg-white/[0.09] dark:hover:text-white"
                 >
                   <Plus className="h-3 w-3" />
                 </button>
               </div>
-              <div className="space-y-0.5">
-                {(childrenMap.__root__ ?? []).map((page) => renderPageNode(page, 0))}
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSelectLibrary();
-                    onCloseMobile();
-                  }}
-                  className="flex h-[25px] w-full items-center gap-2 rounded-[5px] px-2 text-[11.5px] text-[#787774] hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#8E8D89] dark:hover:bg-white/[0.05] dark:hover:text-[#E6E5E1]"
-                >
-                  <MoreHorizontal className="h-3.5 w-3.5 shrink-0 opacity-75" />
-                  <span>View all</span>
-                </button>
-              </div>
+              {!collapsedFolders.pages && (
+                <div className="mt-0.5 space-y-0.5">
+                  {(childrenMap.__root__ ?? []).map((page) => renderPageNode(page, 0))}
+                </div>
+              )}
             </section>
           )}
 
-          {/* Notion "More" Trigger (opens clean floating flyout instead of 16 inline items) */}
+          {/* More Trigger (Templates, Skills, Tasks, Trash) */}
           <section aria-label="More workspace items">
             <button
               type="button"
               data-testid="sidebar-tools-toggle-btn"
               onClick={openMoreFlyout}
               aria-expanded={moreOpen}
-              className="flex h-[26px] w-full items-center justify-between rounded-[5px] px-2 text-[12px] text-[#787774] hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#8E8D89] dark:hover:bg-white/[0.05] dark:hover:text-[#E6E5E1]"
+              className="flex h-[29px] w-full items-center justify-between rounded-lg px-2 text-[12.5px] text-[#787774] transition-colors hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#8E8D89] dark:hover:bg-white/[0.05] dark:hover:text-[#E6E5E1]"
             >
               <span className="flex items-center gap-2">
                 <MoreHorizontal className="h-3.5 w-3.5 opacity-80" />
                 <span>More</span>
               </span>
               {openAgentBlockers > 0 && (
-                <span className="font-mono text-[10px] font-semibold tabular-nums text-red-600 dark:text-red-400">
-                  !{openAgentBlockers}
+                <span className="font-mono text-[10.5px] font-semibold tabular-nums text-red-600 dark:text-red-400">
+                  {openAgentBlockers} open
                 </span>
               )}
             </button>
           </section>
         </div>
 
-        {/* 6. Pinned "Customize sidebar" Row above Bottom Workspace Bar (`023251_d01feab1.png`) */}
-        <div className="shrink-0 px-2 pb-1.5 pt-0.5">
+        {/* 5. Friendly Labeled Bottom Bar: Apps & Hubs (with clear text label) + Customize + Help */}
+        <div className="flex h-11 shrink-0 items-center justify-between gap-1 border-t border-black/[0.06] px-2.5 text-[12px] dark:border-white/[0.07]">
           <button
             type="button"
-            data-testid="sidebar-customize-btn"
+            data-testid="sidebar-hubs-switcher-btn"
             onClick={() => {
-              setCustomizeOpen((v) => !v);
+              const rect = asideRef.current?.getBoundingClientRect();
+              setMoreAnchorRect({
+                left: rect ? Math.max(12, rect.right - 20) : 244,
+                bottom: 52,
+              });
+              setHubsOpen((v) => !v);
               setMoreOpen(false);
-              setHubsOpen(false);
+              setCustomizeOpen(false);
               setSpaceMenuOpen(false);
             }}
-            aria-expanded={customizeOpen}
-            className="flex h-[27px] w-full items-center gap-2 rounded-[5px] px-2 text-[12px] text-[#787774] transition-colors hover:bg-black/[0.045] hover:text-[#37352F] dark:text-[#8E8D89] dark:hover:bg-white/[0.055] dark:hover:text-[#E6E5E1]"
+            aria-label="Workspace apps and hubs"
+            aria-expanded={hubsOpen}
+            className={`inline-flex h-8 min-w-0 items-center gap-2 rounded-xl px-2.5 font-medium whitespace-nowrap transition-colors ${
+              hubsOpen
+                ? 'bg-black/[0.08] text-[#2F2E2B] dark:bg-white/[0.12] dark:text-white'
+                : 'text-[#5A5852] hover:bg-black/[0.05] hover:text-[#2F2E2B] dark:text-[#A8A7A2] dark:hover:bg-white/[0.07] dark:hover:text-[#F1F1EF]'
+            }`}
           >
-            <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 opacity-80" />
-            <span className="truncate">Customize sidebar</span>
-          </button>
-        </div>
-
-        {/* 7. Bottom Workspace Bar (`[K] Ken Smith's Space ⌄` on left + `[?]` + `[⊞]` on right) */}
-        <div className="flex h-10 shrink-0 items-center justify-between gap-1 border-t border-black/[0.07] px-2.5 text-[12.5px] dark:border-white/[0.07]">
-          <button
-            type="button"
-            data-testid="sidebar-workspace-space-btn"
-            onClick={() => {
-              setSpaceMenuOpen((v) => !v);
-              setMoreOpen(false);
-              setHubsOpen(false);
-              setCustomizeOpen(false);
-            }}
-            aria-expanded={spaceMenuOpen}
-            className="flex min-w-0 flex-1 items-center gap-2 rounded-[5px] px-1 py-1 text-left transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.06]"
-          >
-            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] bg-black/[0.09] text-[11px] font-semibold text-[#37352F] dark:bg-white/[0.13] dark:text-[#EAE9E5]">
-              {spaceInitial}
-            </span>
-            <span className="truncate font-medium text-[#37352F] dark:text-[#D9D8D4]">
-              {spaceDisplayLabel}
-            </span>
-            <ChevronDown className="h-3 w-3 shrink-0 text-[#787774] dark:text-[#8E8D89]" />
+            <LayoutGrid className="h-3.5 w-3.5 shrink-0 opacity-85" />
+            <span className="truncate">Apps &amp; Hubs</span>
           </button>
 
-          {/* Keep quiet honest sync state accessible in DOM for tests & instant hover inspection */}
+          {/* Keep quiet honest sync state accessible in DOM */}
           <span className="sr-only" data-testid="sidebar-honest-sync-status">
             {syncSummary}
           </span>
@@ -1119,11 +1142,32 @@ export function Sidebar({
                 data-testid="sidebar-retry-attachments-btn"
                 onClick={onRetryPendingAttachments}
                 title="Retry pending attachment uploads"
-                className="flex h-6.5 w-6.5 items-center justify-center rounded-[5px] text-amber-700 hover:bg-amber-500/10 dark:text-amber-300"
+                aria-label="Retry pending attachment uploads"
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-amber-700 hover:bg-amber-500/10 dark:text-amber-300"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
               </button>
             )}
+            <button
+              type="button"
+              data-testid="sidebar-customize-btn"
+              onClick={() => {
+                setCustomizeOpen((v) => !v);
+                setMoreOpen(false);
+                setHubsOpen(false);
+                setSpaceMenuOpen(false);
+              }}
+              aria-label="Customize sidebar"
+              title="Customize sidebar sections"
+              aria-expanded={customizeOpen}
+              className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
+                customizeOpen
+                  ? 'bg-black/[0.08] text-[#2F2E2B] dark:bg-white/[0.12] dark:text-white'
+                  : 'text-[#787774] hover:bg-black/[0.06] hover:text-[#2F2E2B] dark:text-[#8E8D89] dark:hover:bg-white/[0.07] dark:hover:text-[#F1F1EF]'
+              }`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+            </button>
             <button
               type="button"
               data-testid="sidebar-guide-btn"
@@ -1133,39 +1177,14 @@ export function Sidebar({
               }}
               aria-label="Guide and help"
               title="Guide & Handbook"
-              className="flex h-6.5 w-6.5 items-center justify-center rounded-[5px] text-[#787774] transition-colors hover:bg-black/[0.06] hover:text-[#37352F] dark:text-[#8E8D89] dark:hover:bg-white/[0.07] dark:hover:text-[#F1F1EF]"
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-[#787774] transition-colors hover:bg-black/[0.06] hover:text-[#2F2E2B] dark:text-[#8E8D89] dark:hover:bg-white/[0.07] dark:hover:text-[#F1F1EF]"
             >
               <HelpCircle className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              data-testid="sidebar-hubs-switcher-btn"
-              onClick={() => {
-                const rect = asideRef.current?.getBoundingClientRect();
-                setMoreAnchorRect({
-                  left: rect ? Math.max(12, rect.right - 20) : 244,
-                  bottom: 44,
-                });
-                setHubsOpen((v) => !v);
-                setMoreOpen(false);
-                setCustomizeOpen(false);
-                setSpaceMenuOpen(false);
-              }}
-              aria-label="Workspace apps and integrations"
-              title="Workspace hubs & integrations"
-              aria-expanded={hubsOpen}
-              className={`flex h-6.5 w-6.5 items-center justify-center rounded-[5px] transition-colors ${
-                hubsOpen
-                  ? 'bg-black/[0.08] text-[#37352F] dark:bg-white/[0.12] dark:text-white'
-                  : 'text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:text-[#8E8D89] dark:hover:bg-white/[0.07] dark:hover:text-[#F1F1EF]'
-              }`}
-            >
-              <LayoutGrid className="h-4 w-4" />
             </button>
           </div>
         </div>
 
-        {/* Desktop Right-Edge Resize & Collapse Handle with Notion Tooltip */}
+        {/* Desktop Right-Edge Resize & Collapse Handle */}
         <div
           role="separator"
           aria-orientation="vertical"
@@ -1176,7 +1195,7 @@ export function Sidebar({
             isDraggingResize ? 'bg-[#2383E2]/45' : 'hover:bg-black/[0.12] dark:hover:bg-white/[0.14]'
           }`}
         >
-          <div className="pointer-events-none absolute top-1/3 left-3 hidden w-max rounded-md border border-white/[0.1] bg-[#2B2B2B] px-2.5 py-1.5 text-[11px] leading-snug text-[#B4B3AE] shadow-xl group-hover/resizer:block">
+          <div className="pointer-events-none absolute top-1/3 left-3 hidden w-max rounded-xl border border-white/[0.1] bg-[#2B2B2A] px-2.5 py-1.5 text-[11px] leading-snug text-[#B4B3AE] shadow-xl group-hover/resizer:block">
             <div>
               <strong className="font-semibold text-white">Close</strong> Click or Ctrl+\
             </div>
@@ -1187,7 +1206,7 @@ export function Sidebar({
         </div>
       </aside>
 
-      {/* Portaled Notion "More" Floating Flyout (`023251_d01feab1.png`) */}
+      {/* Portaled "More" Floating Flyout */}
       {moreOpen &&
         typeof document !== 'undefined' &&
         createPortal(
@@ -1198,34 +1217,10 @@ export function Sidebar({
             data-testid="sidebar-more-flyout"
             style={{
               left: `${moreAnchorRect?.left ?? 244}px`,
-              bottom: `${moreAnchorRect?.bottom ?? 44}px`,
+              bottom: `${moreAnchorRect?.bottom ?? 52}px`,
             }}
-            className="fixed z-50 w-[232px] rounded-xl border border-black/[0.1] bg-white p-1.5 text-[13px] shadow-2xl dark:border-white/[0.12] dark:bg-[#252525]"
+            className="fixed z-50 w-[236px] rounded-2xl border border-black/[0.08] bg-white p-2 text-[13px] shadow-2xl dark:border-white/[0.11] dark:bg-[#252524]"
           >
-            <button
-              type="button"
-              onClick={() => {
-                onSelectLibrary();
-                setMoreOpen(false);
-                onCloseMobile();
-              }}
-              className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[#37352F] transition-colors hover:bg-black/[0.05] dark:text-[#EAE9E5] dark:hover:bg-white/[0.08]"
-            >
-              <Library className="h-4 w-4 text-[#787774] dark:text-[#B4B3AE]" />
-              <span>Library</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                onSelectMeetings();
-                setMoreOpen(false);
-                onCloseMobile();
-              }}
-              className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[#37352F] transition-colors hover:bg-black/[0.05] dark:text-[#EAE9E5] dark:hover:bg-white/[0.08]"
-            >
-              <Mic className="h-4 w-4 text-[#787774] dark:text-[#B4B3AE]" />
-              <span>AI Meeting Notes</span>
-            </button>
             <button
               type="button"
               data-testid="sidebar-more-skills-btn"
@@ -1238,10 +1233,22 @@ export function Sidebar({
                 setMoreOpen(false);
                 onCloseMobile();
               }}
-              className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[#37352F] transition-colors hover:bg-black/[0.05] dark:text-[#EAE9E5] dark:hover:bg-white/[0.08]"
+              className="flex h-8.5 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] transition-colors hover:bg-black/[0.05] dark:text-[#EAE9E5] dark:hover:bg-white/[0.08]"
             >
               <FileCode2 className="h-4 w-4 text-[#787774] dark:text-[#B4B3AE]" />
               <span>Skills</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onSelectMeetings();
+                setMoreOpen(false);
+                onCloseMobile();
+              }}
+              className="flex h-8.5 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] transition-colors hover:bg-black/[0.05] dark:text-[#EAE9E5] dark:hover:bg-white/[0.08]"
+            >
+              <Mic className="h-4 w-4 text-[#787774] dark:text-[#B4B3AE]" />
+              <span>Meeting Notes</span>
             </button>
             <button
               type="button"
@@ -1250,10 +1257,10 @@ export function Sidebar({
                 setMoreOpen(false);
                 onCloseMobile();
               }}
-              className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[#37352F] transition-colors hover:bg-black/[0.05] dark:text-[#EAE9E5] dark:hover:bg-white/[0.08]"
+              className="flex h-8.5 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] transition-colors hover:bg-black/[0.05] dark:text-[#EAE9E5] dark:hover:bg-white/[0.08]"
             >
               <CheckSquare className="h-4 w-4 text-[#787774] dark:text-[#B4B3AE]" />
-              <span>My Tasks</span>
+              <span>Daily Notes &amp; Tasks</span>
             </button>
             <button
               type="button"
@@ -1262,16 +1269,17 @@ export function Sidebar({
                 setMoreOpen(false);
                 onCloseMobile();
               }}
-              className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[#37352F] transition-colors hover:bg-black/[0.05] dark:text-[#EAE9E5] dark:hover:bg-white/[0.08]"
+              className="flex h-8.5 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] transition-colors hover:bg-black/[0.05] dark:text-[#EAE9E5] dark:hover:bg-white/[0.08]"
             >
               <LayoutTemplate className="h-4 w-4 text-[#787774] dark:text-[#B4B3AE]" />
               <span>Templates</span>
             </button>
+            <div className="my-1 border-t border-black/[0.06] dark:border-white/[0.08]" />
             <button
               type="button"
               data-testid="sidebar-more-trash-btn"
               onClick={() => setShowTrash((v) => !v)}
-              className="flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-left text-[#37352F] transition-colors hover:bg-black/[0.05] dark:text-[#EAE9E5] dark:hover:bg-white/[0.08]"
+              className="flex h-8.5 w-full items-center justify-between rounded-xl px-2.5 text-left text-[#2F2E2B] transition-colors hover:bg-black/[0.05] dark:text-[#EAE9E5] dark:hover:bg-white/[0.08]"
             >
               <span className="flex items-center gap-2.5">
                 <Trash2 className="h-4 w-4 text-[#787774] dark:text-[#B4B3AE]" />
@@ -1285,7 +1293,7 @@ export function Sidebar({
             </button>
 
             {showTrash && (
-              <div className="mt-1 max-h-44 overflow-y-auto rounded-lg border border-black/[0.08] bg-[#F7F7F5] p-1.5 dark:border-white/[0.09] dark:bg-[#1E1E1E]">
+              <div className="mt-1.5 max-h-44 overflow-y-auto rounded-xl border border-black/[0.07] bg-[#F6F6F4] p-1.5 dark:border-white/[0.09] dark:bg-[#1E1E1D]">
                 {trashedPages.length === 0 ? (
                   <p className="px-2 py-1 text-[11.5px] text-[#787774]">Trash is empty.</p>
                 ) : (
@@ -1293,16 +1301,16 @@ export function Sidebar({
                     {trashedPages.map((p) => (
                       <div
                         key={p.id}
-                        className="flex items-center justify-between gap-2 rounded px-2 py-1 text-[11.5px] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+                        className="flex items-center justify-between gap-2 rounded-lg px-2 py-1 text-[11.5px] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
                       >
-                        <span className="truncate text-[#37352F] dark:text-[#E6E5E1]">
+                        <span className="truncate text-[#2F2E2B] dark:text-[#E6E5E1]">
                           {p.icon} {p.title}
                         </span>
                         <button
                           type="button"
                           onClick={() => onRestorePage(p.id)}
                           aria-label={`Restore ${p.title}`}
-                          className="shrink-0 rounded p-0.5 text-[#787774] hover:bg-black/[0.08] hover:text-[#37352F] dark:hover:text-white"
+                          className="shrink-0 rounded-md p-0.5 text-[#787774] hover:bg-black/[0.08] hover:text-[#2F2E2B] dark:hover:text-white"
                         >
                           <RotateCcw className="h-3 w-3" />
                         </button>
@@ -1316,23 +1324,23 @@ export function Sidebar({
           document.body
         )}
 
-      {/* Portaled `[⊞]` Workspace Hubs & Integrations Switcher */}
+      {/* Portaled "Apps & Hubs" Grouped Switcher */}
       {hubsOpen &&
         typeof document !== 'undefined' &&
         createPortal(
           <div
             ref={hubsFlyoutRef}
             role="menu"
-            aria-label="Workspace hubs and integrations"
+            aria-label="Workspace apps and hubs"
             data-testid="sidebar-hubs-popover"
             style={{
               left: `${moreAnchorRect?.left ?? 244}px`,
-              bottom: `${moreAnchorRect?.bottom ?? 44}px`,
+              bottom: `${moreAnchorRect?.bottom ?? 52}px`,
             }}
-            className="fixed z-50 max-h-[78vh] w-[256px] overflow-y-auto rounded-xl border border-black/[0.1] bg-white p-1.5 text-[12.5px] shadow-2xl dark:border-white/[0.12] dark:bg-[#252525]"
+            className="fixed z-50 max-h-[78vh] w-[268px] overflow-y-auto rounded-2xl border border-black/[0.08] bg-white p-2 text-[12.5px] shadow-2xl dark:border-white/[0.11] dark:bg-[#252524]"
           >
             <div className="px-2.5 py-1 text-[11px] font-medium text-[#787774] dark:text-[#8E8D89]">
-              Workspace Hubs &amp; Tools
+              Knowledge &amp; Planning
             </div>
             <button
               type="button"
@@ -1340,7 +1348,7 @@ export function Sidebar({
                 onCreatePage(null, 'database');
                 setHubsOpen(false);
               }}
-              className="flex h-7.5 w-full items-center gap-2 rounded-md px-2.5 text-left text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <Database className="h-3.5 w-3.5 opacity-75" />
               <span>New board / database</span>
@@ -1353,7 +1361,7 @@ export function Sidebar({
                 setHubsOpen(false);
                 onCloseMobile();
               }}
-              className="flex h-7.5 w-full items-center gap-2 rounded-md px-2.5 text-left text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <CalendarDays className="h-3.5 w-3.5 opacity-75" />
               <span>Daily Notes</span>
@@ -1366,7 +1374,7 @@ export function Sidebar({
                 setHubsOpen(false);
                 onCloseMobile();
               }}
-              className="flex h-7.5 w-full items-center gap-2 rounded-md px-2.5 text-left text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <Shapes className="h-3.5 w-3.5 opacity-75" />
               <span>Typed Objects</span>
@@ -1379,7 +1387,7 @@ export function Sidebar({
                 setHubsOpen(false);
                 onCloseMobile();
               }}
-              className="flex h-7.5 w-full items-center gap-2 rounded-md px-2.5 text-left text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <GitBranch className="h-3.5 w-3.5 opacity-75" />
               <span>Knowledge Graph</span>
@@ -1392,7 +1400,7 @@ export function Sidebar({
                 setHubsOpen(false);
                 onCloseMobile();
               }}
-              className="flex h-7.5 w-full items-center gap-2 rounded-md px-2.5 text-left text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <BookMarked className="h-3.5 w-3.5 opacity-75" />
               <span>LLM Wiki</span>
@@ -1405,11 +1413,17 @@ export function Sidebar({
                 setHubsOpen(false);
                 onCloseMobile();
               }}
-              className="flex h-7.5 w-full items-center gap-2 rounded-md px-2.5 text-left text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <BookOpen className="h-3.5 w-3.5 opacity-75" />
               <span>NotebookLM Library</span>
             </button>
+
+            <div className="my-1.5 border-t border-black/[0.06] dark:border-white/[0.08]" />
+            <div className="px-2.5 py-1 text-[11px] font-medium text-[#787774] dark:text-[#8E8D89]">
+              Engineering &amp; Infrastructure
+            </div>
+
             <button
               type="button"
               data-testid="sidebar-readiness-btn"
@@ -1418,12 +1432,11 @@ export function Sidebar({
                 setHubsOpen(false);
                 onCloseMobile();
               }}
-              className="flex h-7.5 w-full items-center gap-2 rounded-md px-2.5 text-left text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <ShieldCheck className="h-3.5 w-3.5 opacity-75" />
               <span>Active-Project Readiness</span>
             </button>
-            <div className="my-1 border-t border-black/[0.07] dark:border-white/[0.08]" />
             <button
               type="button"
               data-testid="sidebar-github-hub-btn"
@@ -1432,7 +1445,7 @@ export function Sidebar({
                 setHubsOpen(false);
                 onCloseMobile();
               }}
-              className="flex h-7.5 w-full items-center gap-2 rounded-md px-2.5 text-left text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <GitBranch className="h-3.5 w-3.5 opacity-75" />
               <span>GitHub &amp; Actions</span>
@@ -1445,7 +1458,7 @@ export function Sidebar({
                 setHubsOpen(false);
                 onCloseMobile();
               }}
-              className="flex h-7.5 w-full items-center gap-2 rounded-md px-2.5 text-left text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <Sliders className="h-3.5 w-3.5 opacity-75" />
               <span>Automations &amp; Storage</span>
@@ -1458,7 +1471,7 @@ export function Sidebar({
                 setHubsOpen(false);
                 onCloseMobile();
               }}
-              className="flex h-7.5 w-full items-center gap-2 rounded-md px-2.5 text-left text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <Network className="h-3.5 w-3.5 opacity-75" />
               <span>External Databases</span>
@@ -1471,7 +1484,7 @@ export function Sidebar({
                 setHubsOpen(false);
                 onCloseMobile();
               }}
-              className="flex h-7.5 w-full items-center gap-2 rounded-md px-2.5 text-left text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <Bot className="h-3.5 w-3.5 opacity-75" />
               <span>Discord Bots</span>
@@ -1484,7 +1497,7 @@ export function Sidebar({
                 setHubsOpen(false);
                 onCloseMobile();
               }}
-              className="flex h-7.5 w-full items-center gap-2 rounded-md px-2.5 text-left text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <Terminal className="h-3.5 w-3.5 opacity-75" />
               <span>API &amp; MCP Registry</span>
@@ -1497,7 +1510,7 @@ export function Sidebar({
                 setHubsOpen(false);
                 onCloseMobile();
               }}
-              className="flex h-7.5 w-full items-center gap-2 rounded-md px-2.5 text-left text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <Settings className="h-3.5 w-3.5 opacity-75" />
               <span>Settings &amp; MCP</span>
@@ -1515,24 +1528,24 @@ export function Sidebar({
             role="dialog"
             aria-label="Customize sidebar sections"
             data-testid="sidebar-customize-popover"
-            style={{ left: '14px', bottom: '76px' }}
-            className="fixed z-50 w-[236px] rounded-xl border border-black/[0.1] bg-white p-2.5 text-[12.5px] shadow-2xl dark:border-white/[0.12] dark:bg-[#252525]"
+            style={{ left: '14px', bottom: '52px' }}
+            className="fixed z-50 w-[236px] rounded-2xl border border-black/[0.08] bg-white p-2.5 text-[12.5px] shadow-2xl dark:border-white/[0.11] dark:bg-[#252524]"
           >
-            <div className="mb-1.5 px-1 text-[11px] font-semibold text-[#787774] dark:text-[#9B9A97]">
-              Sidebar sections
+            <div className="mb-1.5 px-1.5 text-[11px] font-medium text-[#787774] dark:text-[#9B9A97]">
+              Visible sidebar folders
             </div>
             {(
               [
-                { key: 'upcomingEvents', label: 'Upcoming events' },
-                { key: 'recents', label: 'Recents' },
+                { key: 'upcomingEvents', label: 'Calendar' },
                 { key: 'favorites', label: 'Favorites' },
+                { key: 'recents', label: 'Recents' },
                 { key: 'shared', label: 'Shared' },
-                { key: 'privatePages', label: 'Private' },
+                { key: 'privatePages', label: 'Pages' },
               ] as const
             ).map((item) => (
               <label
                 key={item.key}
-                className="flex cursor-pointer items-center justify-between rounded-md px-1.5 py-1.5 text-[#37352F] hover:bg-black/[0.04] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+                className="flex cursor-pointer items-center justify-between rounded-xl px-2 py-1.5 text-[#2F2E2B] hover:bg-black/[0.04] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
               >
                 <span>{item.label}</span>
                 <input
@@ -1549,7 +1562,7 @@ export function Sidebar({
           document.body
         )}
 
-      {/* Portaled Workspace Space Menu (`Ken Smith's Space ⌄`) */}
+      {/* Portaled Workspace Space Menu (`Ken Smith's Space ⌄` anchored below top-left header) */}
       {spaceMenuOpen &&
         typeof document !== 'undefined' &&
         createPortal(
@@ -1558,15 +1571,15 @@ export function Sidebar({
             role="menu"
             aria-label="Workspace settings and vault"
             data-testid="sidebar-space-popover"
-            style={{ left: '12px', bottom: '46px' }}
-            className="fixed z-50 w-[256px] rounded-xl border border-black/[0.1] bg-white p-2 text-[12.5px] shadow-2xl dark:border-white/[0.12] dark:bg-[#252525]"
+            style={{ left: '12px', top: '48px' }}
+            className="fixed z-50 w-[264px] rounded-2xl border border-black/[0.08] bg-white p-2 text-[12.5px] shadow-2xl dark:border-white/[0.11] dark:bg-[#252524]"
           >
-            <div className="flex items-center gap-2.5 px-2 py-1.5">
-              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-black/[0.09] text-xs font-semibold text-[#37352F] dark:bg-white/[0.14] dark:text-white">
+            <div className="flex items-center gap-2.5 px-2.5 py-2">
+              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#2F2E2B] text-xs font-semibold text-white dark:bg-[#EAE9E5] dark:text-[#191918]">
                 {spaceInitial}
               </span>
               <div className="min-w-0">
-                <div className="truncate font-semibold text-[#37352F] dark:text-white">
+                <div className="truncate font-semibold text-[#2F2E2B] dark:text-white">
                   {spaceDisplayLabel}
                 </div>
                 <div className="truncate text-[11px] text-[#787774] dark:text-[#9B9A97]">
@@ -1575,7 +1588,7 @@ export function Sidebar({
               </div>
             </div>
 
-            <div className="my-1 border-t border-black/[0.07] dark:border-white/[0.08]" />
+            <div className="my-1 border-t border-black/[0.06] dark:border-white/[0.08]" />
 
             <button
               type="button"
@@ -1583,7 +1596,7 @@ export function Sidebar({
                 onOpenSettings('vault');
                 setSpaceMenuOpen(false);
               }}
-              className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex h-8.5 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <Shield className="h-3.5 w-3.5 text-[#787774]" />
               <span>E2EE Vault &amp; Settings</span>
@@ -1597,7 +1610,7 @@ export function Sidebar({
                 setSpaceMenuOpen(false);
                 onCloseMobile();
               }}
-              className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex h-8.5 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <Upload className="h-3.5 w-3.5 text-[#787774]" />
               <span>Import Notion / Obsidian</span>
@@ -1611,7 +1624,7 @@ export function Sidebar({
                 setSpaceMenuOpen(false);
                 onCloseMobile();
               }}
-              className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex h-8.5 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <PlayCircle className="h-3.5 w-3.5 text-[#787774]" />
               <span>Workspace walkthrough</span>
@@ -1621,7 +1634,7 @@ export function Sidebar({
               <PWAInstallButton />
             </div>
 
-            <div className="my-1 border-t border-black/[0.07] dark:border-white/[0.08]" />
+            <div className="my-1 border-t border-black/[0.06] dark:border-white/[0.08]" />
 
             {authUser ? (
               onLogout && (
@@ -1632,7 +1645,7 @@ export function Sidebar({
                     setSpaceMenuOpen(false);
                     onLogout();
                   }}
-                  className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[#5A5852] hover:bg-black/[0.05] dark:text-[#C8C7C3] dark:hover:bg-white/[0.07]"
+                  className="flex h-8.5 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#5A5852] hover:bg-black/[0.05] dark:text-[#C8C7C3] dark:hover:bg-white/[0.07]"
                 >
                   <LogOut className="h-3.5 w-3.5" />
                   <span>Log out ({authUser.displayName})</span>
@@ -1648,7 +1661,7 @@ export function Sidebar({
                     onOpenAuth();
                     onCloseMobile();
                   }}
-                  className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+                  className="flex h-8.5 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
                 >
                   <LogIn className="h-3.5 w-3.5 text-[#787774]" />
                   <span>Sign in</span>
