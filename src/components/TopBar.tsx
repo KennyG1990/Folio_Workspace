@@ -16,13 +16,16 @@ import {
   Lock,
   LogIn,
   LogOut,
+  MessageSquare,
   Moon,
   MoreHorizontal,
   Network,
   PanelLeft,
+  Pin,
   Redo2,
   Shapes,
   Shield,
+  ShieldCheck,
   Sliders,
   Sparkles,
   Star,
@@ -37,12 +40,14 @@ import {
 } from 'lucide-react';
 import type { AuthUserProfile, CollaboratorPresence, NotionPage, PageStyle } from '../types/notion';
 import { pageToMarkdown } from '../lib/markdown';
+import { InboxPopover } from './InboxPopover';
 
 interface TopBarProps {
   page: NotionPage | null;
   pages: Record<string, NotionPage>;
   activeView:
     | 'page'
+    | 'active-project-readiness'
     | 'daily-notes'
     | 'typed-objects'
     | 'knowledge-graph'
@@ -67,12 +72,15 @@ interface TopBarProps {
   splitActive?: boolean;
   isCanvasMode?: boolean;
   authUser?: AuthUserProfile | null;
+  inboxRefreshTick?: number;
   onUndo?: () => void;
   onRedo?: () => void;
   onToggleSplit?: () => void;
   onToggleCanvasMode?: () => void;
   onSetCanvasMode?: (mode: 'document' | 'canvas') => void;
   onOpenPublish?: () => void;
+  onOpenComments?: () => void;
+  onTogglePinProject?: () => void;
   onOpenAuth?: () => void;
   onLogout?: () => void;
   onChangePassword?: (currentPassword: string, newPassword: string) => Promise<{ ok: boolean; error?: string }>;
@@ -108,12 +116,15 @@ export function TopBar({
   splitActive = false,
   isCanvasMode = false,
   authUser = null,
+  inboxRefreshTick = 0,
   onUndo,
   onRedo,
   onToggleSplit,
   onToggleCanvasMode,
   onSetCanvasMode,
   onOpenPublish,
+  onOpenComments,
+  onTogglePinProject,
   onOpenAuth,
   onLogout,
   onChangePassword,
@@ -249,6 +260,11 @@ export function TopBar({
           <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
             <Shapes className="h-4 w-4 text-[#0F7B6C] dark:text-[#4DAB9A]" />
             <span>Typed Objects &amp; Schemas</span>
+          </div>
+        ) : activeView === 'active-project-readiness' ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <ShieldCheck className="h-4 w-4 text-[#0F7B6C] dark:text-[#4DAB9A]" />
+            <span>Active-Project Readiness</span>
           </div>
         ) : (
           <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1 text-[13.5px]">
@@ -420,13 +436,27 @@ export function TopBar({
               type="button"
               data-testid="topbar-publish-btn"
               onClick={onOpenPublish}
-              aria-label="Publish zero-knowledge encrypted link"
-              title="Publish Zero-Knowledge Encrypted Link (/publish)"
+              aria-label="Share page with collaborators or zero-knowledge link"
+              title="Share Page & Collaborators (/publish)"
               className="flex h-7 items-center gap-1 rounded-md border border-[#0F7B6C]/30 bg-[#0F7B6C]/[0.06] px-2 text-xs font-medium text-[#0F7B6C] whitespace-nowrap shrink-0 transition-colors hover:bg-[#0F7B6C]/[0.12] dark:text-[#4DAA95]"
             >
               <GlobeLock className="h-3.5 w-3.5" />
               <span className="hidden md:inline">Share</span>
             </button>
+
+            {onOpenComments && (
+              <button
+                type="button"
+                data-testid="topbar-comments-btn"
+                onClick={onOpenComments}
+                aria-label="Open inline page comments and decisions"
+                title="Decision Comments & Resolved Threads"
+                className="flex h-7 items-center gap-1 rounded-md border border-black/[0.09] px-2 text-xs font-medium text-[#5A5852] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:border-white/[0.12] dark:text-[#B4B3AE] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]"
+              >
+                <MessageSquare className="h-3.5 w-3.5" />
+                <span className="hidden xl:inline">Comments</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -547,6 +577,8 @@ export function TopBar({
             </button>
           </>
         )}
+
+        <InboxPopover refreshTick={inboxRefreshTick} onSelectPage={onSelectPage} />
 
         {/* Account Menu / Sign In Trigger */}
         <div className="relative">
@@ -833,6 +865,20 @@ export function TopBar({
               </div>
 
               <div className="space-y-0.5 border-t border-black/[0.07] pt-1.5 dark:border-white/[0.08]">
+                {onTogglePinProject && (
+                  <button
+                    type="button"
+                    data-testid="menu-pin-project-btn"
+                    onClick={() => {
+                      onTogglePinProject();
+                      setMenuOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+                  >
+                    <Pin className="h-3.5 w-3.5" />
+                    {page.isPinnedProject ? 'Unpin from Projects' : 'Pin to Projects'}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={handleExportMd}

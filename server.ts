@@ -186,11 +186,18 @@ import {
   setSessionCookie,
   updateUserProfile,
 } from './src/server/userAuthService';
+import {
+  canPerformPageAction,
+  extractMentions,
+  verifyCleanServerProjectRestore,
+  type CleanServerProjectBackupBundle,
+} from './src/lib/activeProjectReadiness';
 import type {
   AgentMetricsWindow,
   AiProviderId,
   AiTaskType,
   CollaboratorPresence,
+  PageCollaboratorRole,
   SecretScope,
   StorageBackendMode,
   TriggerEventType,
@@ -374,6 +381,7 @@ async function seedDefaultDatabaseState(): Promise<void> {
   try {
     await prisma.$queryRawUnsafe('PRAGMA journal_mode = WAL;');
     await prisma.$queryRawUnsafe('PRAGMA synchronous = NORMAL;');
+    await prisma.$queryRawUnsafe('PRAGMA busy_timeout = 5000;');
   } catch {
     // SQLite pragma optional
   }
@@ -546,6 +554,38 @@ async function bootstrapServer() {
 
   const app = express();
   app.set('trust proxy', 1);
+
+  // Express 4 does not catch rejected promises returned from async route handlers.
+  // Wrap verb registration methods so async errors forward cleanly to Express error middleware
+  // instead of terminating the Node.js HTTP + WebSocket server process.
+  const wrapAsyncHandlers = (handlers: unknown[]) =>
+    handlers.map((handler) => {
+      if (typeof handler !== 'function' || handler.length >= 4) {
+        return handler;
+      }
+      return function wrappedRouteHandler(req: Request, res: Response, next: NextFunction) {
+        try {
+          const maybePromise = (handler as (req: Request, res: Response, next: NextFunction) => unknown)(
+            req,
+            res,
+            next
+          );
+          if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
+            (maybePromise as Promise<unknown>).catch(next);
+          }
+        } catch (err) {
+          next(err);
+        }
+      };
+    });
+
+  for (const method of ['get', 'post', 'put', 'patch', 'delete'] as const) {
+    const original = app[method].bind(app) as (...args: unknown[]) => unknown;
+    (app as unknown as Record<string, (...args: unknown[]) => unknown>)[method] = (
+      routePath: unknown,
+      ...handlers: unknown[]
+    ) => original(routePath, ...wrapAsyncHandlers(handlers));
+  }
   app.use(
     express.json({
       limit: '16mb',
@@ -799,6 +839,31 @@ async function bootstrapServer() {
     envelopes: z.array(envelopeSchema).max(200),
   });
 
+  let syncPushChain: Promise<void> = Promise.resolve();
+
+  const runWithSqliteBusyRetry = async <T>(fn: () => Promise<T>, maxAttempts = 4): Promise<T> => {
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        return await fn();
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const isBusy =
+          msg.includes('SQLITE_BUSY') ||
+          msg.includes('database is locked') ||
+          msg.includes('Transaction API error') ||
+          msg.includes('P2034') ||
+          msg.includes('P2002');
+        if (!isBusy || attempt === maxAttempts) {
+          throw err;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 40 * attempt));
+      }
+    }
+    throw lastErr;
+  };
+
   app.post('/api/sync/push', async (req, res) => {
     const parsed = pushSyncSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -807,84 +872,97 @@ async function bootstrapServer() {
     }
 
     const { workspaceId, envelopes } = parsed.data;
-    let accepted = 0;
 
-    for (const env of envelopes) {
-      const existing = await prisma.encryptedRecord.findUnique({
-        where: {
-          workspaceId_entityType_entityId: {
-            workspaceId,
-            entityType: env.entityType,
-            entityId: env.entityId,
-          },
-        },
-      });
+    const executePush = async () =>
+      runWithSqliteBusyRetry(async () => {
+        let accepted = 0;
 
-      if (!existing || env.hlc >= existing.hlc) {
-        await prisma.encryptedRecord.upsert({
-          where: {
-            workspaceId_entityType_entityId: {
+        for (const env of envelopes) {
+          const existing = await prisma.encryptedRecord.findUnique({
+            where: {
+              workspaceId_entityType_entityId: {
+                workspaceId,
+                entityType: env.entityType,
+                entityId: env.entityId,
+              },
+            },
+          });
+
+          if (!existing || env.hlc >= existing.hlc) {
+            await prisma.encryptedRecord.upsert({
+              where: {
+                workspaceId_entityType_entityId: {
+                  workspaceId,
+                  entityType: env.entityType,
+                  entityId: env.entityId,
+                },
+              },
+              update: {
+                hlc: env.hlc,
+                deviceId: env.deviceId,
+                keyVersion: env.keyVersion,
+                iv: env.iv,
+                ciphertext: env.ciphertext,
+                deleted: env.deleted,
+              },
+              create: {
+                id: env.id,
+                workspaceId,
+                entityType: env.entityType,
+                entityId: env.entityId,
+                hlc: env.hlc,
+                deviceId: env.deviceId,
+                keyVersion: env.keyVersion,
+                iv: env.iv,
+                ciphertext: env.ciphertext,
+                deleted: env.deleted,
+              },
+            });
+          }
+
+          const opId = env.opId || `${env.entityId}:${env.hlc}`;
+          await prisma.crdtOperation.upsert({
+            where: { opId },
+            update: {},
+            create: {
+              opId,
               workspaceId,
               entityType: env.entityType,
               entityId: env.entityId,
+              hlc: env.hlc,
+              deviceId: env.deviceId,
+              keyVersion: env.keyVersion,
+              iv: env.iv,
+              ciphertext: env.ciphertext,
             },
-          },
-          update: {
-            hlc: env.hlc,
-            deviceId: env.deviceId,
-            keyVersion: env.keyVersion,
-            iv: env.iv,
-            ciphertext: env.ciphertext,
-            deleted: env.deleted,
-          },
-          create: {
-            id: env.id,
-            workspaceId,
-            entityType: env.entityType,
-            entityId: env.entityId,
-            hlc: env.hlc,
-            deviceId: env.deviceId,
-            keyVersion: env.keyVersion,
-            iv: env.iv,
-            ciphertext: env.ciphertext,
-            deleted: env.deleted,
-          },
-        });
-      }
+          });
 
-      const opId = env.opId || `${env.entityId}:${env.hlc}`;
-      await prisma.crdtOperation.upsert({
-        where: { opId },
-        update: {},
-        create: {
-          opId,
-          workspaceId,
-          entityType: env.entityType,
-          entityId: env.entityId,
-          hlc: env.hlc,
-          deviceId: env.deviceId,
-          keyVersion: env.keyVersion,
-          iv: env.iv,
-          ciphertext: env.ciphertext,
-        },
+          // Fan out encrypted delta to connected WebSocket collaborators
+          broadcastEncryptedEnvelope(workspaceId, { ...env, opId });
+          accepted += 1;
+        }
+
+        const latestOp = await prisma.crdtOperation.findFirst({
+          where: { workspaceId },
+          orderBy: { seq: 'desc' },
+          select: { seq: true },
+        });
+
+        return {
+          accepted,
+          latestSeq: latestOp?.seq ?? 0,
+          serverTime: Date.now(),
+        };
       });
 
-      // Fan out encrypted delta to connected WebSocket collaborators
-      broadcastEncryptedEnvelope(workspaceId, { ...env, opId });
-      accepted += 1;
-    }
+    const runQueued = syncPushChain.then(executePush, executePush);
+    syncPushChain = runQueued.then(
+      () => undefined,
+      () => undefined
+    );
 
-    const latestOp = await prisma.crdtOperation.findFirst({
-      where: { workspaceId },
-      orderBy: { seq: 'desc' },
-      select: { seq: true },
-    });
-
-    res.json({
-      accepted,
-      latestSeq: latestOp?.seq ?? 0,
-      serverTime: Date.now(),
-    });
+    const out = await runQueued;
+    res.json(out);
   });
 
   app.get('/api/sync/pull', async (req, res) => {
@@ -998,6 +1076,8 @@ async function bootstrapServer() {
     pages: z.array(z.discriminatedUnion('mcpExposed', [agentIndexExposedSchema, agentIndexRemovalSchema])),
   });
 
+  let agentIndexSyncChain: Promise<void> = Promise.resolve();
+
   app.post('/api/agent-index/sync', async (req, res) => {
     const parsed = agentIndexSyncSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -1007,117 +1087,127 @@ async function bootstrapServer() {
       return;
     }
 
-    const result = await prisma.$transaction(async (tx) => {
-      let indexedCount = 0;
-      let removedCount = 0;
-      let staleIgnored = 0;
+    const executeSync = async () =>
+      runWithSqliteBusyRetry(() =>
+        prisma.$transaction(async (tx) => {
+          let indexedCount = 0;
+          let removedCount = 0;
+          let staleIgnored = 0;
 
-      for (const p of parsed.data.pages) {
-        const [existingConsent, existingContentClock] = await Promise.all([
-          tx.agentIndexConsent.findUnique({ where: { pageId: p.id } }),
-          tx.agentIndexContentClock.findUnique({ where: { pageId: p.id } }),
-        ]);
+          for (const p of parsed.data.pages) {
+            const [existingConsent, existingContentClock] = await Promise.all([
+              tx.agentIndexConsent.findUnique({ where: { pageId: p.id } }),
+              tx.agentIndexContentClock.findUnique({ where: { pageId: p.id } }),
+            ]);
 
-        const decision = shouldAcceptIndexTransition(
-          existingConsent
-            ? {
-                mcpExposed: existingConsent.mcpExposed,
-                lastHlc: existingConsent.lastHlc,
-                lastContentHlc: existingContentClock?.lastContentHlc ?? null,
+            const decision = shouldAcceptIndexTransition(
+              existingConsent
+                ? {
+                    mcpExposed: existingConsent.mcpExposed,
+                    lastHlc: existingConsent.lastHlc,
+                    lastContentHlc: existingContentClock?.lastContentHlc ?? null,
+                  }
+                : null,
+              {
+                mcpExposed: p.mcpExposed,
+                consentHlc: p.consentHlc,
+                contentHlc: p.mcpExposed ? p.contentHlc : undefined,
               }
-            : null,
-          {
-            mcpExposed: p.mcpExposed,
-            consentHlc: p.consentHlc,
-            contentHlc: p.mcpExposed ? p.contentHlc : undefined,
+            );
+
+            if (!decision.accept) {
+              staleIgnored += 1;
+              continue;
+            }
+
+            if (p.mcpExposed) {
+              indexedCount += 1;
+              await tx.agentDocumentIndex.upsert({
+                where: { id: p.id },
+                update: {
+                  title: p.title,
+                  icon: p.icon,
+                  pageType: p.pageType,
+                  parentId: p.parentId ?? null,
+                  markdown: p.markdown,
+                  dbJson: p.dbJson ?? null,
+                  tags: JSON.stringify(p.tags),
+                },
+                create: {
+                  id: p.id,
+                  workspaceId: 'default',
+                  title: p.title,
+                  icon: p.icon,
+                  pageType: p.pageType,
+                  parentId: p.parentId ?? null,
+                  markdown: p.markdown,
+                  dbJson: p.dbJson ?? null,
+                  tags: JSON.stringify(p.tags),
+                },
+              });
+              await tx.agentIndexConsent.upsert({
+                where: { pageId: p.id },
+                update: {
+                  mcpExposed: true,
+                  lastHlc: decision.nextHlc,
+                  revokedAt: null,
+                },
+                create: {
+                  pageId: p.id,
+                  workspaceId: 'default',
+                  mcpExposed: true,
+                  lastHlc: decision.nextHlc,
+                  revokedAt: null,
+                },
+              });
+              if (decision.nextContentHlc) {
+                await tx.agentIndexContentClock.upsert({
+                  where: { pageId: p.id },
+                  update: { lastContentHlc: decision.nextContentHlc },
+                  create: {
+                    pageId: p.id,
+                    workspaceId: 'default',
+                    lastContentHlc: decision.nextContentHlc,
+                  },
+                });
+              }
+            } else {
+              removedCount += 1;
+              await tx.agentDocumentIndex.deleteMany({
+                where: { id: p.id },
+              });
+              await tx.agentIndexContentClock.deleteMany({
+                where: { pageId: p.id },
+              });
+              await tx.agentIndexConsent.upsert({
+                where: { pageId: p.id },
+                update: {
+                  mcpExposed: false,
+                  lastHlc: decision.nextHlc,
+                  revokedAt: new Date(),
+                },
+                create: {
+                  pageId: p.id,
+                  workspaceId: 'default',
+                  mcpExposed: false,
+                  lastHlc: decision.nextHlc,
+                  revokedAt: new Date(),
+                },
+              });
+            }
           }
-        );
 
-        if (!decision.accept) {
-          staleIgnored += 1;
-          continue;
-        }
+          return { indexedCount, removedCount, staleIgnored };
+        })
+      );
 
-        if (p.mcpExposed) {
-          indexedCount += 1;
-          await tx.agentDocumentIndex.upsert({
-            where: { id: p.id },
-            update: {
-              title: p.title,
-              icon: p.icon,
-              pageType: p.pageType,
-              parentId: p.parentId ?? null,
-              markdown: p.markdown,
-              dbJson: p.dbJson ?? null,
-              tags: JSON.stringify(p.tags),
-            },
-            create: {
-              id: p.id,
-              workspaceId: 'default',
-              title: p.title,
-              icon: p.icon,
-              pageType: p.pageType,
-              parentId: p.parentId ?? null,
-              markdown: p.markdown,
-              dbJson: p.dbJson ?? null,
-              tags: JSON.stringify(p.tags),
-            },
-          });
-          await tx.agentIndexConsent.upsert({
-            where: { pageId: p.id },
-            update: {
-              mcpExposed: true,
-              lastHlc: decision.nextHlc,
-              revokedAt: null,
-            },
-            create: {
-              pageId: p.id,
-              workspaceId: 'default',
-              mcpExposed: true,
-              lastHlc: decision.nextHlc,
-              revokedAt: null,
-            },
-          });
-          if (decision.nextContentHlc) {
-            await tx.agentIndexContentClock.upsert({
-              where: { pageId: p.id },
-              update: { lastContentHlc: decision.nextContentHlc },
-              create: {
-                pageId: p.id,
-                workspaceId: 'default',
-                lastContentHlc: decision.nextContentHlc,
-              },
-            });
-          }
-        } else {
-          removedCount += 1;
-          await tx.agentDocumentIndex.deleteMany({
-            where: { id: p.id },
-          });
-          await tx.agentIndexContentClock.deleteMany({
-            where: { pageId: p.id },
-          });
-          await tx.agentIndexConsent.upsert({
-            where: { pageId: p.id },
-            update: {
-              mcpExposed: false,
-              lastHlc: decision.nextHlc,
-              revokedAt: new Date(),
-            },
-            create: {
-              pageId: p.id,
-              workspaceId: 'default',
-              mcpExposed: false,
-              lastHlc: decision.nextHlc,
-              revokedAt: new Date(),
-            },
-          });
-        }
-      }
+    const runQueued = agentIndexSyncChain.then(executeSync, executeSync);
+    agentIndexSyncChain = runQueued.then(
+      () => undefined,
+      () => undefined
+    );
 
-      return { indexedCount, removedCount, staleIgnored };
-    });
-
+    const result = await runQueued;
     res.json(result);
   });
 
@@ -1614,37 +1704,69 @@ async function bootstrapServer() {
       const rawBuf = Buffer.from(validated.contentBase64, 'base64');
       const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
 
-      const created = await prisma.postAttachment.create({
-        data: {
-          clientTempId: parsed.data.clientTempId ?? null,
-          targetType: validated.targetType,
-          targetId: validated.targetId,
-          fileName: validated.fileName,
-          mimeType: validated.mimeType,
-          sizeBytes: rawBuf.byteLength,
-          sha256,
-          category: validated.category,
-          description: parsed.data.description,
-          uploadedBy: parsed.data.uploadedBy,
-          uploaderType: parsed.data.uploaderType,
-          contentBase64: validated.contentBase64,
-        },
-        select: {
-          id: true,
-          clientTempId: true,
-          targetType: true,
-          targetId: true,
-          fileName: true,
-          mimeType: true,
-          sizeBytes: true,
-          sha256: true,
-          category: true,
-          description: true,
-          uploadedBy: true,
-          uploaderType: true,
-          createdAt: true,
-        },
-      });
+      // Idempotent deduplication by (targetType, targetId, fileName, sha256) across re-imports
+      const existingSameDigest = await runWithSqliteBusyRetry(() =>
+        prisma.postAttachment.findFirst({
+          where: {
+            targetType: validated.targetType,
+            targetId: validated.targetId,
+            fileName: validated.fileName,
+            sha256,
+          },
+          select: {
+            id: true,
+            clientTempId: true,
+            targetType: true,
+            targetId: true,
+            fileName: true,
+            mimeType: true,
+            sizeBytes: true,
+            sha256: true,
+            category: true,
+            description: true,
+            uploadedBy: true,
+            uploaderType: true,
+            createdAt: true,
+          },
+        })
+      );
+      if (existingSameDigest) {
+        return serializeAttachmentMeta(existingSameDigest);
+      }
+
+      const created = await runWithSqliteBusyRetry(() =>
+        prisma.postAttachment.create({
+          data: {
+            clientTempId: parsed.data.clientTempId ?? null,
+            targetType: validated.targetType,
+            targetId: validated.targetId,
+            fileName: validated.fileName,
+            mimeType: validated.mimeType,
+            sizeBytes: rawBuf.byteLength,
+            sha256,
+            category: validated.category,
+            description: parsed.data.description,
+            uploadedBy: parsed.data.uploadedBy,
+            uploaderType: parsed.data.uploaderType,
+            contentBase64: validated.contentBase64,
+          },
+          select: {
+            id: true,
+            clientTempId: true,
+            targetType: true,
+            targetId: true,
+            fileName: true,
+            mimeType: true,
+            sizeBytes: true,
+            sha256: true,
+            category: true,
+            description: true,
+            uploadedBy: true,
+            uploaderType: true,
+            createdAt: true,
+          },
+        })
+      );
 
       broadcastAgentBoardEvent({
         action: 'attachment:created',
@@ -3463,6 +3585,33 @@ async function bootstrapServer() {
         required: ['notebookId'],
       },
     },
+    {
+      name: 'read_spec_page',
+      description: 'Read an approved project specification page exposed to MCP agents, returning its full Markdown, tags, and open tasks.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          pageId: { type: 'string', description: 'Target spec page ID' },
+        },
+        required: ['pageId'],
+      },
+    },
+    {
+      name: 'complete_spec_handoff',
+      description: 'Carry an approved spec page through to completion: atomically creates an Agent Handoff thread, updates the indexed spec Markdown, and queues an E2EE CRDT page writeback so the browser merges the handoff directly into the spec page.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          specPageId: { type: 'string', description: 'Approved spec page ID' },
+          handoffTitle: { type: 'string', description: 'Concise handoff summary title' },
+          summaryMarkdown: { type: 'string', description: 'Implementation & verification handoff Markdown' },
+          channelSlug: { type: 'string', description: 'Optional Agent Board channel slug' },
+          toAgent: { type: 'string', description: 'Next reviewer or agent handle (e.g. @qa-lead)' },
+          verdict: { type: 'string', enum: ['PENDING', 'PASS', 'NEEDS_CHANGES'], description: 'Verification verdict' },
+        },
+        required: ['specPageId', 'handoffTitle', 'summaryMarkdown'],
+      },
+    },
   ];
 
   app.get('/api/mcp/manifest', (_req, res) => {
@@ -3605,6 +3754,7 @@ async function bootstrapServer() {
           'notebooklm_add_source',
           'notebooklm_generate_artifact',
           'notebooklm_import_to_board',
+          'complete_spec_handoff',
         ]);
         const isWikiCompoundWrite = toolName === 'wiki_query' && Boolean(args.saveToWiki);
         if (writeTools.has(toolName) || isWikiCompoundWrite) {
@@ -4272,9 +4422,10 @@ async function bootstrapServer() {
           return;
         }
 
-        if (toolName === 'get_page_markdown') {
+        if (toolName === 'get_page_markdown' || toolName === 'read_spec_page') {
           const pageId = String(args.pageId || '');
           if (!isPageAllowed(auth.allowedPageIds, pageId)) {
+            await recordAudit(auth.providerType, 'POST', '/api/mcp', 403, startMs, `MCP ${toolName} denied allowlist (${pageId})`);
             res.status(403).json({
               jsonrpc: '2.0',
               id: rpcId,
@@ -4284,24 +4435,53 @@ async function bootstrapServer() {
           }
           const doc = await prisma.agentDocumentIndex.findUnique({ where: { id: pageId } });
           if (!doc) {
-            res.json({
+            await recordAudit(auth.providerType, 'POST', '/api/mcp', 403, startMs, `MCP ${toolName} denied private/revoked (${pageId})`);
+            res.status(403).json({
               jsonrpc: '2.0',
               id: rpcId,
-              error: { code: -32004, message: `Page '${pageId}' not found or E2EE-private (Agent Access disabled).` },
+              error: { code: -32003, message: `Page '${pageId}' is E2EE-private or revoked (Agent Access disabled).` },
             });
             return;
           }
-          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP get_page_markdown (${pageId})`);
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP ${toolName} (${pageId})`);
           res.json({
             jsonrpc: '2.0',
             id: rpcId,
-            result: { content: [{ type: 'text', text: `# ${doc.title}\n\n${doc.markdown}` }] },
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text:
+                    toolName === 'read_spec_page'
+                      ? JSON.stringify(
+                          {
+                            pageId: doc.id,
+                            title: doc.title,
+                            icon: doc.icon,
+                            markdown: doc.markdown,
+                            updatedAt: doc.updatedAt.toISOString(),
+                          },
+                          null,
+                          2
+                        )
+                      : `# ${doc.title}\n\n${doc.markdown}`,
+                },
+              ],
+            },
           });
           return;
         }
 
         if (toolName === 'query_database') {
           const pageId = String(args.pageId || 'page_roadmap');
+          if (!isPageAllowed(auth.allowedPageIds, pageId)) {
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: 'Database outside OAuth allowlist.' },
+            });
+            return;
+          }
           const statusFilter = args.status ? String(args.status).toLowerCase() : '';
           const doc = await prisma.agentDocumentIndex.findUnique({ where: { id: pageId } });
           if (!doc || !doc.dbJson) {
@@ -4325,6 +4505,153 @@ async function bootstrapServer() {
             id: rpcId,
             result: {
               content: [{ type: 'text', text: JSON.stringify({ database: doc.title, count: rows.length, rows }, null, 2) }],
+            },
+          });
+          return;
+        }
+
+        if (toolName === 'complete_spec_handoff') {
+          if (!auth.scopes.includes('pages:write')) {
+            await recordAudit(auth.providerType, 'POST', '/api/mcp', 403, startMs, 'MCP complete_spec_handoff missing pages:write');
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: 'Forbidden: pages:write scope required to write handoffs.' },
+            });
+            return;
+          }
+          const specPageId = String(args.specPageId || '').trim();
+          const handoffTitle = String(args.handoffTitle || '').trim().slice(0, 200);
+          const summaryMarkdown = String(args.summaryMarkdown || '').trim().slice(0, 80_000);
+          if (!specPageId || !handoffTitle || !summaryMarkdown) {
+            res.status(400).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32602, message: 'specPageId, handoffTitle, and summaryMarkdown are required.' },
+            });
+            return;
+          }
+          if (!isPageAllowed(auth.allowedPageIds, specPageId)) {
+            await recordAudit(auth.providerType, 'POST', '/api/mcp', 403, startMs, `MCP complete_spec_handoff denied allowlist (${specPageId})`);
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: 'Forbidden: spec page is outside this MCP client allowlist.' },
+            });
+            return;
+          }
+          const specDoc = await prisma.agentDocumentIndex.findUnique({ where: { id: specPageId } });
+          if (!specDoc) {
+            await recordAudit(auth.providerType, 'POST', '/api/mcp', 403, startMs, `MCP complete_spec_handoff denied private/revoked (${specPageId})`);
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: `Forbidden: Page '${specPageId}' is private or agent access was revoked.` },
+            });
+            return;
+          }
+
+          const channelSlug = String(args.channelSlug || 'backend-architecture');
+          const channel =
+            (await prisma.agentChannel.findUnique({ where: { slug: channelSlug } })) ||
+            (await prisma.agentChannel.findFirst()) ||
+            (await prisma.agentChannel.create({
+              data: { slug: 'project-handoffs', name: 'project-handoffs', description: 'Spec-to-handoff completions' },
+            }));
+          const toAgent = String(args.toAgent || '@qa-lead').slice(0, 64);
+          const verdict = ['PENDING', 'PASS', 'NEEDS_CHANGES'].includes(String(args.verdict || ''))
+            ? String(args.verdict)
+            : 'PASS';
+
+          const thread = await prisma.agentThread.create({
+            data: {
+              channelId: channel.id,
+              title: handoffTitle,
+              kind: 'handoff',
+              priority: 'high',
+              status: 'open',
+              fromAgent: auth.clientName,
+              toAgent,
+              awaitingActor: toAgent,
+              verdict,
+              tagsJson: JSON.stringify(['spec-handoff', specPageId]),
+              summary: summaryMarkdown.slice(0, 260),
+              messages: {
+                create: {
+                  senderAgent: auth.clientName,
+                  senderProvider: auth.providerType,
+                  messageType: 'handoff',
+                  bodyMarkdown: `Completed against spec **${specDoc.title}** (\`${specPageId}\`):\n\n${summaryMarkdown}`,
+                  artifactsJson: JSON.stringify([{ kind: 'spec_page', pageId: specPageId, title: specDoc.title }]),
+                },
+              },
+            },
+          });
+
+          const stampedSection = `## Agent Handoff · ${handoffTitle}\n- Actor: ${auth.clientName} · Next: ${toAgent} · Verdict: ${verdict}\n- Thread ID: \`${thread.id}\`\n\n${summaryMarkdown}`;
+          await prisma.agentDocumentIndex.update({
+            where: { id: specPageId },
+            data: { markdown: `${specDoc.markdown}\n\n${stampedSection}`.trim() },
+          });
+
+          const queuedWrite = await prisma.mcpPageWriteQueue.create({
+            data: {
+              workspaceId: 'default',
+              pageId: specPageId,
+              clientId: auth.clientId || null,
+              actorName: auth.clientName,
+              operation: 'append_handoff',
+              heading: handoffTitle,
+              markdownPayload: stampedSection,
+              linkedThreadId: thread.id,
+            },
+          });
+
+          await prisma.workspaceNotification.create({
+            data: {
+              workspaceId: 'default',
+              recipient: toAgent.replace(/^@/, '') || 'all',
+              kind: 'handoff',
+              title: `Agent handoff completed on ${specDoc.title}`,
+              body: `${auth.clientName}: ${handoffTitle}`,
+              pageId: specPageId,
+              threadId: thread.id,
+              actorName: auth.clientName,
+            },
+          });
+
+          broadcastAgentBoardEvent({ action: 'thread:created', threadId: thread.id });
+          await recordAudit(
+            auth.providerType,
+            'POST',
+            '/api/mcp',
+            200,
+            startMs,
+            `MCP complete_spec_handoff (${specPageId} -> ${thread.id})`
+          );
+
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify(
+                    {
+                      ok: true,
+                      specPageId,
+                      specTitle: specDoc.title,
+                      threadId: thread.id,
+                      queuedWriteId: queuedWrite.id,
+                      verdict,
+                      toAgent,
+                    },
+                    null,
+                    2
+                  ),
+                },
+              ],
             },
           });
           return;
@@ -4357,15 +4684,38 @@ async function bootstrapServer() {
           }
 
           const pageId = String(args.pageId || '');
+          if (!isPageAllowed(auth.allowedPageIds, pageId)) {
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: 'Forbidden: page outside client OAuth allowlist.' },
+            });
+            return;
+          }
           const extraMd = String(args.markdown || '').slice(0, 100_000);
           const existing = await prisma.agentDocumentIndex.findUnique({ where: { id: pageId } });
           if (!existing) {
-            res.json({ jsonrpc: '2.0', id: rpcId, error: { code: -32004, message: 'Page not found' } });
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: 'Forbidden: page is private or agent access was revoked.' },
+            });
             return;
           }
           await prisma.agentDocumentIndex.update({
             where: { id: pageId },
             data: { markdown: `${existing.markdown}\n\n${extraMd}`.trim() },
+          });
+          await prisma.mcpPageWriteQueue.create({
+            data: {
+              workspaceId: 'default',
+              pageId,
+              clientId: auth.clientId || null,
+              actorName: auth.clientName,
+              operation: 'append_markdown',
+              heading: 'MCP Agent Note',
+              markdownPayload: extraMd,
+            },
           });
           await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP append_markdown (${pageId})`);
           res.json({
@@ -7615,12 +7965,689 @@ async function bootstrapServer() {
   });
 
   // ---------------------------------------------------------------------------
-  // 17. VITE MIDDLEWARE (DEV) OR STATIC BUNDLE (PROD)
+  // 16B. ACTIVE-PROJECT READINESS ROUTES (MCP WRITEBACK, SHARES, COMMENTS,
+  //      INBOX NOTIFICATIONS, CLEAN-SERVER RESTORE VERIFIER & COEXISTENCE)
   // ---------------------------------------------------------------------------
+  const hashShareToken = (rawToken: string): string =>
+    crypto.createHash('sha256').update(rawToken.trim()).digest('hex');
+
+  const verifyPageShareTokenAccess = async (
+    rawToken: string,
+    targetPageId: string,
+    requiredAction: 'read' | 'comment' | 'resolve_comment' | 'edit' | 'manage_shares'
+  ): Promise<
+    | { ok: true; role: PageCollaboratorRole; granteeEmail: string; granteeName: string }
+    | { ok: false; status: number; error: string }
+  > => {
+    const tokenHash = hashShareToken(rawToken);
+    const grant = await prisma.pageShareGrant.findUnique({
+      where: { inviteTokenHash: tokenHash },
+    });
+    if (!grant) {
+      return { ok: false, status: 403, error: 'Invalid or unknown page share token.' };
+    }
+    if (grant.revokedAt) {
+      return { ok: false, status: 403, error: 'Collaborator access for this page has been revoked.' };
+    }
+    if (grant.pageId !== targetPageId) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Share grant is scoped exclusively to a single page; sibling/other pages are forbidden.',
+      };
+    }
+    const role: PageCollaboratorRole =
+      grant.role === 'editor' || grant.role === 'commenter' ? grant.role : 'viewer';
+    if (!canPerformPageAction(role, requiredAction)) {
+      return {
+        ok: false,
+        status: 403,
+        error: `Role '${role}' is not permitted to perform '${requiredAction}'.`,
+      };
+    }
+    return {
+      ok: true,
+      role,
+      granteeEmail: grant.granteeEmail,
+      granteeName: grant.granteeName || grant.granteeEmail,
+    };
+  };
+
+  app.get('/api/mcp/pending-writes', async (_req, res) => {
+    const rows = await prisma.mcpPageWriteQueue.findMany({
+      where: { appliedByClientAt: null },
+      orderBy: { createdAt: 'asc' },
+      take: 100,
+    });
+    res.json({
+      writes: rows.map((r) => ({
+        id: r.id,
+        pageId: r.pageId,
+        actorName: r.actorName,
+        operation: r.operation === 'append_markdown' ? 'append_markdown' : 'append_handoff',
+        heading: r.heading,
+        markdownPayload: r.markdownPayload,
+        linkedThreadId: r.linkedThreadId,
+        appliedByClientAt: r.appliedByClientAt ? r.appliedByClientAt.toISOString() : null,
+        createdAt: r.createdAt.toISOString(),
+      })),
+    });
+  });
+
+  app.post('/api/mcp/pending-writes/:id/ack', async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      res.status(400).json({ error: 'Write ID required.' });
+      return;
+    }
+    const existing = await prisma.mcpPageWriteQueue.findUnique({ where: { id } });
+    if (!existing) {
+      res.status(404).json({ error: 'Pending write not found.' });
+      return;
+    }
+    await prisma.mcpPageWriteQueue.update({
+      where: { id },
+      data: { appliedByClientAt: new Date() },
+    });
+    res.json({ ok: true, id });
+  });
+
+  const ShareGrantCreateSchema = z.object({
+    granteeEmail: z.string().trim().email().max(180),
+    granteeName: z.string().trim().max(120).optional().default(''),
+    role: z.enum(['viewer', 'commenter', 'editor']),
+    invitedBy: z.string().trim().max(120).optional().default('Workspace Owner'),
+  });
+
+  app.get('/api/pages/:pageId/shares', async (req, res) => {
+    const pageId = String(req.params.pageId || '').trim();
+    const shareToken = req.get('x-folio-share-token');
+    if (shareToken) {
+      const check = await verifyPageShareTokenAccess(shareToken, pageId, 'manage_shares');
+      if (!check.ok) {
+        res.status(check.status).json({ error: check.error });
+        return;
+      }
+    }
+    const grants = await prisma.pageShareGrant.findMany({
+      where: { pageId },
+      orderBy: { createdAt: 'desc' },
+    });
+    res.json({
+      shares: grants.map((g) => ({
+        id: g.id,
+        pageId: g.pageId,
+        granteeEmail: g.granteeEmail,
+        granteeName: g.granteeName,
+        role: g.role,
+        tokenPreview: g.tokenPreview,
+        invitedBy: g.invitedBy,
+        revokedAt: g.revokedAt ? g.revokedAt.toISOString() : null,
+        createdAt: g.createdAt.toISOString(),
+      })),
+    });
+  });
+
+  app.post('/api/pages/:pageId/shares', async (req, res) => {
+    const pageId = String(req.params.pageId || '').trim();
+    const shareToken = req.get('x-folio-share-token');
+    if (shareToken) {
+      const check = await verifyPageShareTokenAccess(shareToken, pageId, 'manage_shares');
+      if (!check.ok) {
+        res.status(check.status).json({ error: check.error });
+        return;
+      }
+    }
+    const parsed = ShareGrantCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Valid email and role (viewer, commenter, editor) are required.' });
+      return;
+    }
+
+    const rawInviteToken = `fsh_${crypto.randomBytes(20).toString('hex')}`;
+    const inviteTokenHash = hashShareToken(rawInviteToken);
+    const tokenPreview = `${rawInviteToken.slice(0, 10)}…${rawInviteToken.slice(-4)}`;
+
+    // Revoke any prior active grant for the same email on this page so role transitions stay single-source
+    await prisma.pageShareGrant.updateMany({
+      where: {
+        pageId,
+        granteeEmail: parsed.data.granteeEmail.toLowerCase(),
+        revokedAt: null,
+      },
+      data: { revokedAt: new Date() },
+    });
+
+    const created = await prisma.pageShareGrant.create({
+      data: {
+        workspaceId: 'default',
+        pageId,
+        granteeEmail: parsed.data.granteeEmail.toLowerCase(),
+        granteeName: parsed.data.granteeName || parsed.data.granteeEmail.split('@')[0],
+        role: parsed.data.role,
+        inviteTokenHash,
+        tokenPreview,
+        invitedBy: parsed.data.invitedBy,
+      },
+    });
+
+    await prisma.workspaceNotification.create({
+      data: {
+        workspaceId: 'default',
+        recipient: created.granteeEmail,
+        kind: 'share_invite',
+        title: `Invited to page (${created.role})`,
+        body: `${created.invitedBy} granted ${created.role} access to ${created.granteeEmail}`,
+        pageId,
+        actorName: created.invitedBy,
+      },
+    });
+
+    res.status(201).json({
+      share: {
+        id: created.id,
+        pageId: created.pageId,
+        granteeEmail: created.granteeEmail,
+        granteeName: created.granteeName,
+        role: created.role,
+        tokenPreview: created.tokenPreview,
+        invitedBy: created.invitedBy,
+        revokedAt: null,
+        createdAt: created.createdAt.toISOString(),
+      },
+      rawInviteToken,
+    });
+  });
+
+  app.delete('/api/pages/:pageId/shares/:shareId', async (req, res) => {
+    const pageId = String(req.params.pageId || '').trim();
+    const shareId = String(req.params.shareId || '').trim();
+    const shareToken = req.get('x-folio-share-token');
+    if (shareToken) {
+      const check = await verifyPageShareTokenAccess(shareToken, pageId, 'manage_shares');
+      if (!check.ok) {
+        res.status(check.status).json({ error: check.error });
+        return;
+      }
+    }
+    const existing = await prisma.pageShareGrant.findUnique({ where: { id: shareId } });
+    if (!existing || existing.pageId !== pageId) {
+      res.status(404).json({ error: 'Share grant not found for this page.' });
+      return;
+    }
+    const updated = await prisma.pageShareGrant.update({
+      where: { id: shareId },
+      data: { revokedAt: new Date() },
+    });
+    res.json({
+      ok: true,
+      revokedAt: updated.revokedAt ? updated.revokedAt.toISOString() : null,
+    });
+  });
+
+  app.get('/api/shared-pages/:pageId', async (req, res) => {
+    const pageId = String(req.params.pageId || '').trim();
+    const rawToken = String(req.get('x-folio-share-token') || req.query.token || '').trim();
+    if (!rawToken) {
+      res.status(401).json({ error: 'Collaborator share token required.' });
+      return;
+    }
+    const check = await verifyPageShareTokenAccess(rawToken, pageId, 'read');
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error });
+      return;
+    }
+    const indexedDoc = await prisma.agentDocumentIndex.findUnique({ where: { id: pageId } });
+    const comments = await prisma.pageCommentThread.findMany({
+      where: { pageId },
+      include: { messages: { orderBy: { createdAt: 'asc' } } },
+      orderBy: { createdAt: 'desc' },
+    });
+    res.json({
+      ok: true,
+      pageId,
+      role: check.role,
+      granteeEmail: check.granteeEmail,
+      granteeName: check.granteeName,
+      permissions: {
+        canRead: canPerformPageAction(check.role, 'read'),
+        canComment: canPerformPageAction(check.role, 'comment'),
+        canEdit: canPerformPageAction(check.role, 'edit'),
+      },
+      previewTitle: indexedDoc?.title ?? null,
+      previewMarkdown: indexedDoc?.markdown ?? null,
+      commentCount: comments.length,
+    });
+  });
+
+  const CommentCreateSchema = z.object({
+    blockId: z.string().trim().max(160).nullable().optional(),
+    anchorQuote: z.string().max(600).optional().default(''),
+    authorName: z.string().trim().min(1).max(120).optional().default('Workspace Collaborator'),
+    authorEmail: z.string().trim().max(180).optional().default(''),
+    bodyMarkdown: z.string().trim().min(1).max(8000),
+    pageTitle: z.string().trim().max(200).optional().default('Page'),
+  });
+
+  const CommentReplySchema = z.object({
+    authorName: z.string().trim().min(1).max(120).optional().default('Workspace Collaborator'),
+    authorEmail: z.string().trim().max(180).optional().default(''),
+    bodyMarkdown: z.string().trim().min(1).max(8000),
+    pageTitle: z.string().trim().max(200).optional().default('Page'),
+  });
+
+  const CommentStatusSchema = z.object({
+    status: z.enum(['open', 'resolved']),
+    resolvedBy: z.string().trim().max(120).optional().default('Workspace Collaborator'),
+  });
+
+  const mapCommentThread = (t: {
+    id: string;
+    pageId: string;
+    blockId: string | null;
+    anchorQuote: string;
+    status: string;
+    createdBy: string;
+    resolvedBy: string | null;
+    resolvedAt: Date | null;
+    createdAt: Date;
+    updatedAt: Date;
+    messages: Array<{
+      id: string;
+      threadId: string;
+      authorName: string;
+      authorEmail: string;
+      bodyMarkdown: string;
+      mentionsJson: string;
+      createdAt: Date;
+    }>;
+  }) => ({
+    id: t.id,
+    pageId: t.pageId,
+    blockId: t.blockId,
+    anchorQuote: t.anchorQuote,
+    status: t.status === 'resolved' ? 'resolved' : 'open',
+    createdBy: t.createdBy,
+    resolvedBy: t.resolvedBy,
+    resolvedAt: t.resolvedAt ? t.resolvedAt.toISOString() : null,
+    createdAt: t.createdAt.toISOString(),
+    updatedAt: t.updatedAt.toISOString(),
+    messages: t.messages.map((m) => ({
+      id: m.id,
+      threadId: m.threadId,
+      authorName: m.authorName,
+      authorEmail: m.authorEmail,
+      bodyMarkdown: m.bodyMarkdown,
+      mentions: safeJsonParse<string[]>(m.mentionsJson, []),
+      createdAt: m.createdAt.toISOString(),
+    })),
+  });
+
+  app.get('/api/pages/:pageId/comments', async (req, res) => {
+    const pageId = String(req.params.pageId || '').trim();
+    const shareToken = req.get('x-folio-share-token');
+    if (shareToken) {
+      const check = await verifyPageShareTokenAccess(shareToken, pageId, 'read');
+      if (!check.ok) {
+        res.status(check.status).json({ error: check.error });
+        return;
+      }
+    }
+    const threads = await prisma.pageCommentThread.findMany({
+      where: { pageId },
+      include: { messages: { orderBy: { createdAt: 'asc' } } },
+      orderBy: { createdAt: 'desc' },
+    });
+    res.json({ threads: threads.map(mapCommentThread) });
+  });
+
+  app.post('/api/pages/:pageId/comments', async (req, res) => {
+    const pageId = String(req.params.pageId || '').trim();
+    const shareToken = req.get('x-folio-share-token');
+    let effectiveAuthorName: string | undefined;
+    let effectiveAuthorEmail: string | undefined;
+    if (shareToken) {
+      const check = await verifyPageShareTokenAccess(shareToken, pageId, 'comment');
+      if (!check.ok) {
+        res.status(check.status).json({ error: check.error });
+        return;
+      }
+      effectiveAuthorName = check.granteeName;
+      effectiveAuthorEmail = check.granteeEmail;
+    }
+
+    const parsed = CommentCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Comment body is required.' });
+      return;
+    }
+
+    const authorName = effectiveAuthorName || parsed.data.authorName;
+    const authorEmail = effectiveAuthorEmail || parsed.data.authorEmail;
+    const mentions = extractMentions(parsed.data.bodyMarkdown);
+
+    const created = await prisma.pageCommentThread.create({
+      data: {
+        workspaceId: 'default',
+        pageId,
+        blockId: parsed.data.blockId ?? null,
+        anchorQuote: parsed.data.anchorQuote,
+        status: 'open',
+        createdBy: authorName,
+        messages: {
+          create: {
+            authorName,
+            authorEmail,
+            bodyMarkdown: parsed.data.bodyMarkdown,
+            mentionsJson: JSON.stringify(mentions),
+          },
+        },
+      },
+      include: { messages: { orderBy: { createdAt: 'asc' } } },
+    });
+
+    for (const handle of mentions) {
+      await prisma.workspaceNotification.create({
+        data: {
+          workspaceId: 'default',
+          recipient: handle,
+          kind: 'mention',
+          title: `@${handle} mentioned on ${parsed.data.pageTitle}`,
+          body: `${authorName}: ${parsed.data.bodyMarkdown.slice(0, 180)}`,
+          pageId,
+          threadId: created.id,
+          actorName: authorName,
+        },
+      });
+    }
+
+    res.status(201).json({ thread: mapCommentThread(created) });
+  });
+
+  app.post('/api/comments/:threadId/messages', async (req, res) => {
+    const threadId = String(req.params.threadId || '').trim();
+    const existing = await prisma.pageCommentThread.findUnique({ where: { id: threadId } });
+    if (!existing) {
+      res.status(404).json({ error: 'Comment thread not found.' });
+      return;
+    }
+
+    const shareToken = req.get('x-folio-share-token');
+    let effectiveAuthorName: string | undefined;
+    let effectiveAuthorEmail: string | undefined;
+    if (shareToken) {
+      const check = await verifyPageShareTokenAccess(shareToken, existing.pageId, 'comment');
+      if (!check.ok) {
+        res.status(check.status).json({ error: check.error });
+        return;
+      }
+      effectiveAuthorName = check.granteeName;
+      effectiveAuthorEmail = check.granteeEmail;
+    }
+
+    const parsed = CommentReplySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Reply body is required.' });
+      return;
+    }
+
+    const authorName = effectiveAuthorName || parsed.data.authorName;
+    const authorEmail = effectiveAuthorEmail || parsed.data.authorEmail;
+    const mentions = extractMentions(parsed.data.bodyMarkdown);
+
+    await prisma.pageCommentMessage.create({
+      data: {
+        threadId,
+        authorName,
+        authorEmail,
+        bodyMarkdown: parsed.data.bodyMarkdown,
+        mentionsJson: JSON.stringify(mentions),
+      },
+    });
+
+    for (const handle of mentions) {
+      await prisma.workspaceNotification.create({
+        data: {
+          workspaceId: 'default',
+          recipient: handle,
+          kind: 'mention',
+          title: `@${handle} mentioned in thread on ${parsed.data.pageTitle}`,
+          body: `${authorName}: ${parsed.data.bodyMarkdown.slice(0, 180)}`,
+          pageId: existing.pageId,
+          threadId,
+          actorName: authorName,
+        },
+      });
+    }
+
+    const updated = await prisma.pageCommentThread.findUniqueOrThrow({
+      where: { id: threadId },
+      include: { messages: { orderBy: { createdAt: 'asc' } } },
+    });
+    res.status(201).json({ thread: mapCommentThread(updated) });
+  });
+
+  app.patch('/api/comments/:threadId', async (req, res) => {
+    const threadId = String(req.params.threadId || '').trim();
+    const existing = await prisma.pageCommentThread.findUnique({ where: { id: threadId } });
+    if (!existing) {
+      res.status(404).json({ error: 'Comment thread not found.' });
+      return;
+    }
+
+    const shareToken = req.get('x-folio-share-token');
+    if (shareToken) {
+      const check = await verifyPageShareTokenAccess(shareToken, existing.pageId, 'resolve_comment');
+      if (!check.ok) {
+        res.status(check.status).json({ error: check.error });
+        return;
+      }
+    }
+
+    const parsed = CommentStatusSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Status must be open or resolved.' });
+      return;
+    }
+
+    const updated = await prisma.pageCommentThread.update({
+      where: { id: threadId },
+      data: {
+        status: parsed.data.status,
+        resolvedBy: parsed.data.status === 'resolved' ? parsed.data.resolvedBy : null,
+        resolvedAt: parsed.data.status === 'resolved' ? new Date() : null,
+      },
+      include: { messages: { orderBy: { createdAt: 'asc' } } },
+    });
+    res.json({ thread: mapCommentThread(updated) });
+  });
+
+  const NotificationEmitSchema = z.object({
+    recipient: z.string().trim().min(1).max(120),
+    kind: z.enum(['mention', 'comment_reply', 'db_automation', 'handoff', 'share_invite']),
+    title: z.string().trim().min(1).max(200),
+    body: z.string().trim().max(1000).optional().default(''),
+    pageId: z.string().trim().max(160).nullable().optional(),
+    threadId: z.string().trim().max(160).nullable().optional(),
+    actorName: z.string().trim().max(120).optional().default('Database Automation'),
+  });
+
+  app.get('/api/notifications', async (req, res) => {
+    const recipientFilter = req.query.recipient ? String(req.query.recipient).trim().replace(/^@/, '') : '';
+    const rows = await prisma.workspaceNotification.findMany({
+      where: recipientFilter ? { recipient: recipientFilter } : undefined,
+      orderBy: { createdAt: 'desc' },
+      take: 60,
+    });
+    const unreadCount = rows.filter((r) => !r.readAt).length;
+    res.json({
+      unreadCount,
+      notifications: rows.map((r) => ({
+        id: r.id,
+        recipient: r.recipient,
+        kind: r.kind,
+        title: r.title,
+        body: r.body,
+        pageId: r.pageId,
+        threadId: r.threadId,
+        actorName: r.actorName,
+        readAt: r.readAt ? r.readAt.toISOString() : null,
+        createdAt: r.createdAt.toISOString(),
+      })),
+    });
+  });
+
+  app.post('/api/notifications/emit', async (req, res) => {
+    const parsed = NotificationEmitSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid notification payload.' });
+      return;
+    }
+    const created = await prisma.workspaceNotification.create({
+      data: {
+        workspaceId: 'default',
+        recipient: parsed.data.recipient.replace(/^@/, ''),
+        kind: parsed.data.kind,
+        title: parsed.data.title,
+        body: parsed.data.body,
+        pageId: parsed.data.pageId ?? null,
+        threadId: parsed.data.threadId ?? null,
+        actorName: parsed.data.actorName,
+      },
+    });
+    res.status(201).json({
+      notification: {
+        id: created.id,
+        recipient: created.recipient,
+        kind: created.kind,
+        title: created.title,
+        body: created.body,
+        pageId: created.pageId,
+        threadId: created.threadId,
+        actorName: created.actorName,
+        readAt: null,
+        createdAt: created.createdAt.toISOString(),
+      },
+    });
+  });
+
+  app.post('/api/notifications/mark-read', async (req, res) => {
+    const id = req.body && typeof req.body.id === 'string' ? req.body.id.trim() : '';
+    if (id) {
+      await prisma.workspaceNotification.updateMany({
+        where: { id, readAt: null },
+        data: { readAt: new Date() },
+      });
+    } else {
+      await prisma.workspaceNotification.updateMany({
+        where: { readAt: null },
+        data: { readAt: new Date() },
+      });
+    }
+    res.json({ ok: true });
+  });
+
+  const CleanRestoreVerifySchema = z.object({
+    bundle: z.object({
+      format: z.literal('folio-clean-project-backup-v1'),
+      exportedAt: z.string(),
+      keyFingerprint: z.string(),
+      keyVersion: z.number(),
+      pages: z.record(z.string(), z.any()),
+      attachments: z.array(
+        z.object({
+          id: z.string(),
+          targetType: z.enum(['page', 'thread', 'message']),
+          targetId: z.string(),
+          fileName: z.string(),
+          mimeType: z.string(),
+          contentBase64: z.string(),
+          sha256: z.string(),
+        })
+      ),
+      bundleSha256: z.string(),
+    }),
+    providedVaultKeyFingerprint: z.string().nullable().optional(),
+    providedKeyFingerprint: z.string().nullable().optional(),
+  });
+
+  app.post('/api/recovery/verify-clean-restore', async (req, res) => {
+    const parsed = CleanRestoreVerifySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        ok: false,
+        rejectedBeforeWrite: true,
+        error: 'Malformed clean-server restore manifest; rejected before touching database.',
+      });
+      return;
+    }
+    const providedFp =
+      parsed.data.providedKeyFingerprint ?? parsed.data.providedVaultKeyFingerprint ?? null;
+    const result = verifyCleanServerProjectRestore(
+      parsed.data.bundle as unknown as CleanServerProjectBackupBundle,
+      providedFp
+    );
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json(result);
+  });
+
+  app.get('/api/system/coexistence-preflight', async (_req, res) => {
+    const mem = process.memoryUsage();
+    const heapUsedMb = Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10;
+    const rssMb = Math.round((mem.rss / (1024 * 1024)) * 10) / 10;
+    const quickCheckRows = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>('PRAGMA quick_check;');
+    const sqliteQuickCheck = String(Object.values(quickCheckRows[0] ?? { status: 'ok' })[0] ?? 'ok');
+    const [sharesCount, commentsCount, notificationsCount, pendingMcpWritesCount] = await Promise.all([
+      prisma.pageShareGrant.count(),
+      prisma.pageCommentThread.count(),
+      prisma.workspaceNotification.count(),
+      prisma.mcpPageWriteQueue.count({ where: { appliedByClientAt: null } }),
+    ]);
+
+    res.json({
+      ok: sqliteQuickCheck.toLowerCase() === 'ok' && heapUsedMb < 640,
+      sqliteQuickCheck,
+      heapUsedMb,
+      rssMb,
+      heapCeilingMb: 640,
+      coexistenceReadyWithDeckwright: sqliteQuickCheck.toLowerCase() === 'ok' && heapUsedMb < 640,
+      additiveTables: {
+        pageShareGrant: sharesCount,
+        pageCommentThread: commentsCount,
+        workspaceNotification: notificationsCount,
+        pendingMcpWriteQueue: pendingMcpWritesCount,
+      },
+      activeWsCollaborators: wsClients.size,
+      checkedAt: new Date().toISOString(),
+    });
+  });
+
+  // Express error boundary for API routes so database/runtime errors return JSON 500
+  // instead of crashing the HTTP + WebSocket server process.
+  app.use('/api', (err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    const message = err instanceof Error ? err.message : 'Unexpected server error';
+    console.error(`[API Error] ${req.method} ${req.originalUrl}:`, message);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 17. HTTP SERVER + VITE MIDDLEWARE (DEV) OR STATIC BUNDLE (PROD)
+  // ---------------------------------------------------------------------------
+  const httpServer = http.createServer(app);
+  const disableHmr = process.env.DISABLE_HMR === 'true';
+
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: disableHmr ? false : { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -7638,13 +8665,49 @@ async function bootstrapServer() {
   }
 
   // ---------------------------------------------------------------------------
-  // 18. HTTP SERVER + WEBSOCKET COLLABORATION SERVER ON PORT 3000
+  // 18. WEBSOCKET COLLABORATION SERVER (/ws/collab, coexisting with Vite HMR)
   // ---------------------------------------------------------------------------
-  const httpServer = http.createServer(app);
-  const wss = new WebSocketServer({ server: httpServer, path: '/ws/collab' });
+  const wss = new WebSocketServer({ noServer: true });
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    socket.on('error', () => {
+      // Ignore abrupt client socket resets during WebSocket handshake
+    });
+
+    const protocolHeader = req.headers['sec-websocket-protocol'];
+    const protocols = Array.isArray(protocolHeader)
+      ? protocolHeader.join(',')
+      : protocolHeader || '';
+    if (protocols.includes('vite-hmr')) {
+      if (disableHmr || isProduction) {
+        socket.destroy();
+      }
+      return;
+    }
+
+    let pathname = '/';
+    try {
+      pathname = new URL(req.url || '/', 'http://localhost').pathname;
+    } catch {
+      socket.destroy();
+      return;
+    }
+
+    if (pathname === '/ws/collab') {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+      return;
+    }
+
+    socket.destroy();
+  });
 
   wss.on('connection', (socket) => {
     const clientId = `ws_${crypto.randomBytes(4).toString('hex')}`;
+    socket.on('error', () => {
+      // Ignore per-connection socket errors; cleanup runs on close
+    });
 
     socket.on('message', (raw) => {
       try {

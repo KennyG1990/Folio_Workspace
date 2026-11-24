@@ -25,6 +25,7 @@ import {
   ListChecks,
   ListOrdered,
   Lock,
+  MessageSquare,
   MessageSquareQuote,
   Minus,
   PenTool,
@@ -99,6 +100,7 @@ import { BlockSelectionToolbar } from './BlockSelectionToolbar';
 import { AttachmentStrip } from './AttachmentStrip';
 import { SortableBlockRow } from './SortableBlockRow';
 import { SketchBlock } from './SketchBlock';
+import { LinkedDatabaseBlock } from './LinkedDatabaseBlock';
 import {
   OBJECT_TYPE_DEFINITIONS,
   findSyncedBlockLocations,
@@ -114,6 +116,14 @@ interface BlockEditorProps {
   onFocusBlockChange?: (blockId: string | null) => void;
   onAttachInlineDatabase?: () => void;
   onOpenAiForBlock?: (blockId: string, text: string) => void;
+  onOpenCommentsForBlock?: (blockId: string, quote: string) => void;
+  onUpdateSourceDbRow?: (
+    sourcePageId: string,
+    rowId: string,
+    propId: string,
+    value: PropertyValue
+  ) => void;
+  onAddSourceDbRow?: (sourcePageId: string, initialProps?: Record<string, PropertyValue>) => void;
   onUpdatePageMeta: (
     patch: Partial<
       Pick<
@@ -124,6 +134,7 @@ interface BlockEditorProps {
         | 'mcpExposed'
         | 'tags'
         | 'isReadOnly'
+        | 'isPinnedProject'
         | 'objectType'
         | 'objectProperties'
         | 'dailyDate'
@@ -180,6 +191,7 @@ const SLASH_OPTIONS: SlashOption[] = [
   { type: 'code', label: 'Code block', description: 'Monospace syntax snippet with copy', shortcut: '```', icon: <Code2 className="h-4 w-4" /> },
   { type: 'image', label: 'Image', description: 'Embed an image with caption (E2EE synced)', shortcut: 'img', icon: <ImageIcon className="h-4 w-4" /> },
   { type: 'database', label: 'Inline Database', description: 'Embed a live Table/Board/List database here', shortcut: 'db', icon: <Database className="h-4 w-4" /> },
+  { type: 'linked_database', label: 'Linked Database View', description: 'Live filtered Table/Board/List view of any workspace database', shortcut: 'linked', icon: <Database className="h-4 w-4" /> },
   { type: 'divider', label: 'Divider', description: 'Subtle horizontal section divider', shortcut: '---', icon: <Minus className="h-4 w-4" /> },
 ];
 
@@ -192,6 +204,9 @@ export function BlockEditor({
   onFocusBlockChange,
   onAttachInlineDatabase,
   onOpenAiForBlock,
+  onOpenCommentsForBlock,
+  onUpdateSourceDbRow,
+  onAddSourceDbRow,
   onUpdatePageMeta,
   onAddBlock,
   onUpdateBlock,
@@ -573,6 +588,15 @@ export function BlockEditor({
           : undefined,
       sketchStrokes: type === 'sketch' ? [] : undefined,
       sketchHeight: type === 'sketch' ? 220 : undefined,
+      linkedDbConfig:
+        type === 'linked_database'
+          ? {
+              sourceDatabasePageId:
+                Object.values(allPages).find((p) => !p.isTrashed && Boolean(p.database))?.id ?? '',
+              viewType: 'table',
+              filterValue: '',
+            }
+          : undefined,
     });
     setSlashState(null);
     if (
@@ -580,7 +604,8 @@ export function BlockEditor({
       type !== 'image' &&
       type !== 'sketch' &&
       type !== 'columns' &&
-      type !== 'button'
+      type !== 'button' &&
+      type !== 'linked_database'
     ) {
       focusBlock(blockId);
     }
@@ -1824,6 +1849,23 @@ export function BlockEditor({
                               </button>
                             </>
                           )}
+                          {onOpenCommentsForBlock && (
+                            <>
+                              <span className="mx-0.5 h-3.5 w-px bg-black/[0.1] dark:bg-white/[0.12]" />
+                              <button
+                                type="button"
+                                data-testid={`block-comment-btn-${block.id}`}
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  onOpenCommentsForBlock(block.id, block.content);
+                                }}
+                                className="flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium text-[#0F7B6C] hover:bg-[#0F7B6C]/10 dark:text-[#4DAB9A]"
+                              >
+                                <MessageSquare className="h-3 w-3" />
+                                Comment
+                              </button>
+                            </>
+                          )}
                         </div>
                       )}
 
@@ -2296,6 +2338,22 @@ export function BlockEditor({
                           onChange={(patch) => onUpdateBlock(block.id, patch)}
                         />
                       </div>
+                    ) : block.type === 'linked_database' ? (
+                      <LinkedDatabaseBlock
+                        block={block}
+                        allPages={allPages}
+                        readOnly={isReadOnly}
+                        onUpdateConfig={(nextConfig) =>
+                          onUpdateBlock(block.id, { linkedDbConfig: nextConfig })
+                        }
+                        onOpenSourcePage={onNavigatePage}
+                        onUpdateSourceDbRow={(srcPageId, rowId, propId, val) =>
+                          onUpdateSourceDbRow?.(srcPageId, rowId, propId, val)
+                        }
+                        onAddSourceDbRow={(srcPageId, initProps) =>
+                          onAddSourceDbRow?.(srcPageId, initProps)
+                        }
+                      />
                     ) : (
                       <div
                         className={`flex items-start gap-2 ${
