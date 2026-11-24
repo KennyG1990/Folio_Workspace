@@ -8646,7 +8646,9 @@ async function bootstrapServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: disableHmr ? false : { server: httpServer },
+        hmr: disableHmr ? false : true,
+        ws: { server: httpServer },
+        watch: disableHmr ? null : {},
       },
       appType: 'spa',
     });
@@ -8665,7 +8667,7 @@ async function bootstrapServer() {
   }
 
   // ---------------------------------------------------------------------------
-  // 18. WEBSOCKET COLLABORATION SERVER (/ws/collab, coexisting with Vite HMR)
+  // 18. WEBSOCKET COLLABORATION SERVER (/ws/collab, coexisting with Vite WS)
   // ---------------------------------------------------------------------------
   const wss = new WebSocketServer({ noServer: true });
 
@@ -8678,8 +8680,8 @@ async function bootstrapServer() {
     const protocols = Array.isArray(protocolHeader)
       ? protocolHeader.join(',')
       : protocolHeader || '';
-    if (protocols.includes('vite-hmr')) {
-      if (disableHmr || isProduction) {
+    if (protocols.includes('vite-hmr') || protocols.includes('vite-ping')) {
+      if (isProduction) {
         socket.destroy();
       }
       return;
