@@ -201,7 +201,7 @@ export function TopBar({
   };
 
   return (
-    <header className="sticky top-0 z-20 flex h-11 shrink-0 items-center justify-between gap-4 bg-white/95 px-3 backdrop-blur-sm dark:bg-[#191919]/95">
+    <header className="sticky top-0 z-20 flex h-11 shrink-0 items-center justify-between gap-4 bg-white/95 px-3.5 backdrop-blur-sm dark:bg-[#191918]/95">
       {/* Left: Sidebar toggle + Breadcrumb Trail */}
       <div className="flex min-w-0 items-center gap-1">
         {!sidebarOpen && (
@@ -210,7 +210,7 @@ export function TopBar({
             onClick={onToggleSidebar}
             aria-label="Open sidebar"
             title="Open sidebar (Ctrl+\)"
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+            className="flex h-7.5 w-7.5 shrink-0 items-center justify-center rounded-lg text-[#787774] hover:bg-black/[0.06] hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
           >
             <PanelLeft className="h-4 w-4" />
           </button>
@@ -311,9 +311,9 @@ export function TopBar({
                   <button
                     type="button"
                     onClick={() => onSelectPage(crumb.id)}
-                    className={`flex max-w-[220px] items-center gap-1.5 truncate rounded px-1.5 py-0.5 transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.07] ${
+                    className={`flex max-w-[220px] items-center gap-1.5 truncate rounded-lg px-2 py-1 transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.07] ${
                       isLast
-                        ? 'font-medium text-[#37352F] dark:text-[#E6E5E1]'
+                        ? 'font-medium text-[#2F2E2B] dark:text-[#E6E5E1]'
                         : 'text-[#787774] dark:text-[#9B9A97]'
                     }`}
                   >
@@ -369,9 +369,9 @@ export function TopBar({
           <div
             role="dialog"
             aria-label="Collaborators presence"
-            className="absolute right-0 top-9 z-40 w-64 rounded-lg border border-black/[0.1] bg-white p-3 shadow-xl dark:border-white/[0.12] dark:bg-[#252525]"
+            className="absolute right-0 top-9.5 z-40 w-64 rounded-2xl border border-black/[0.08] bg-white p-3.5 shadow-xl dark:border-white/[0.11] dark:bg-[#252524]"
           >
-            <div className="flex items-center justify-between text-xs font-semibold text-[#37352F] dark:text-white">
+            <div className="flex items-center justify-between text-xs font-semibold text-[#2F2E2B] dark:text-white">
               <span>Workspace Collaborators</span>
               <span className="font-mono text-[10.5px] font-normal tabular-nums text-[#787774]">
                 {wsConnected ? 'Connected' : 'Local'}
@@ -386,7 +386,7 @@ export function TopBar({
                     key={c.clientId}
                     className="flex items-center justify-between gap-2 text-xs"
                   >
-                    <span className="flex items-center gap-2 truncate text-[#37352F] dark:text-[#E6E5E1]">
+                    <span className="flex items-center gap-2 truncate text-[#2F2E2B] dark:text-[#E6E5E1]">
                       <span
                         className="h-2.5 w-2.5 shrink-0 rounded-full"
                         style={{ backgroundColor: c.color }}
@@ -409,7 +409,7 @@ export function TopBar({
                 onChangeDisplayName(nameDraft);
                 setCollabOpen(false);
               }}
-              className="mt-3 border-t border-black/[0.07] pt-2.5 dark:border-white/[0.08]"
+              className="mt-3 border-t border-black/[0.06] pt-2.5 dark:border-white/[0.08]"
             >
               <label className="mb-1 block text-[11px] text-[#787774]">Display name</label>
               <div className="flex gap-1.5">
@@ -417,11 +417,11 @@ export function TopBar({
                   type="text"
                   value={nameDraft}
                   onChange={(e) => setNameDraft(e.target.value)}
-                  className="h-7 flex-1 rounded border border-black/[0.12] bg-transparent px-2 text-xs outline-none focus:border-[#2383E2] dark:border-white/[0.14]"
+                  className="h-7.5 flex-1 rounded-lg border border-black/[0.1] bg-transparent px-2.5 text-xs outline-none focus:border-[#2383E2] dark:border-white/[0.14]"
                 />
                 <button
                   type="submit"
-                  className="h-7 rounded bg-[#37352F] px-2.5 text-[11px] font-medium text-white dark:bg-[#E6E5E1] dark:text-[#191919]"
+                  className="h-7.5 rounded-lg bg-[#2F2E2B] px-3 text-[11px] font-medium text-white dark:bg-[#EAE9E5] dark:text-[#191918]"
                 >
                   Save
                 </button>
@@ -439,50 +439,52 @@ export function TopBar({
                   data-testid="topbar-publish-btn"
                   onClick={onOpenPublish}
                   aria-label="Share page"
-                  className="inline-flex h-7 items-center gap-1.5 rounded-[5px] px-2 text-[12.5px] font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+                  className="inline-flex h-7.5 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] font-medium text-[#2F2E2B] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
                 >
                   <Globe className="h-3.5 w-3.5 text-[#787774] dark:text-[#9B9A97]" />
                   <span>Share</span>
                 </button>
 
-                {onOpenComments && (
+                <div className="flex items-center gap-0.5 rounded-xl bg-black/[0.025] p-0.5 dark:bg-white/[0.04]">
+                  {onOpenComments && (
+                    <button
+                      type="button"
+                      data-testid="topbar-comments-btn"
+                      onClick={onOpenComments}
+                      aria-label="Open page comments"
+                      title="Comments"
+                      className="flex h-7 w-7 items-center justify-center rounded-lg text-[#787774] transition-colors hover:bg-white hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+                    >
+                      <MessageSquare className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+
+                  {onToggleUpdatesDrawer && (
+                    <button
+                      type="button"
+                      data-testid="topbar-updates-drawer-btn"
+                      onClick={onToggleUpdatesDrawer}
+                      aria-pressed={updatesDrawerOpen}
+                      aria-label="Toggle page updates and analytics"
+                      title="View all updates & analytics"
+                      className="flex h-7 w-7 items-center justify-center rounded-lg text-[#787774] transition-colors hover:bg-white hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+                    >
+                      <Clock className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+
                   <button
                     type="button"
-                    data-testid="topbar-comments-btn"
-                    onClick={onOpenComments}
-                    aria-label="Open page comments"
-                    title="Comments"
-                    className="flex h-7 w-7 items-center justify-center rounded-[5px] text-[#787774] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white"
+                    onClick={onToggleFavorite}
+                    aria-label={page.isFavorite ? 'Remove page from favorites' : 'Add page to favorites'}
+                    title={page.isFavorite ? 'Remove from Favorites' : 'Add to Favorites'}
+                    className="flex h-7 w-7 items-center justify-center rounded-lg text-[#787774] transition-colors hover:bg-white hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
                   >
-                    <MessageSquare className="h-4 w-4" />
+                    <Star
+                      className={`h-3.5 w-3.5 ${page.isFavorite ? 'fill-amber-400 text-amber-500' : ''}`}
+                    />
                   </button>
-                )}
-
-                {onToggleUpdatesDrawer && (
-                  <button
-                    type="button"
-                    data-testid="topbar-updates-drawer-btn"
-                    onClick={onToggleUpdatesDrawer}
-                    aria-pressed={updatesDrawerOpen}
-                    aria-label="Toggle page updates and analytics"
-                    title="View all updates & analytics"
-                    className="flex h-7 w-7 items-center justify-center rounded-[5px] text-[#787774] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white"
-                  >
-                    <Clock className="h-4 w-4" />
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={onToggleFavorite}
-                  aria-label={page.isFavorite ? 'Remove page from favorites' : 'Add page to favorites'}
-                  title={page.isFavorite ? 'Remove from Favorites' : 'Add to Favorites'}
-                  className="flex h-7 w-7 items-center justify-center rounded-[5px] text-[#787774] transition-colors hover:bg-black/[0.06] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
-                >
-                  <Star
-                    className={`h-4 w-4 ${page.isFavorite ? 'fill-amber-400 text-amber-500' : ''}`}
-                  />
-                </button>
+                </div>
               </>
             )}
 
@@ -494,7 +496,7 @@ export function TopBar({
                 aria-pressed={true}
                 aria-label="Close page updates and analytics"
                 title="Close updates & analytics"
-                className="flex h-7 w-7 items-center justify-center rounded-[5px] bg-black/[0.06] text-[#37352F] transition-colors dark:bg-white/[0.1] dark:text-white"
+                className="flex h-7.5 w-7.5 items-center justify-center rounded-lg bg-black/[0.06] text-[#2F2E2B] transition-colors dark:bg-white/[0.1] dark:text-white"
               >
                 <Clock className="h-4 w-4" />
               </button>
@@ -509,7 +511,7 @@ export function TopBar({
               }}
               aria-label="Page options and typography"
               aria-expanded={menuOpen}
-              className="flex h-7 w-7 items-center justify-center rounded-[5px] text-[#787774] transition-colors hover:bg-black/[0.06] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+              className="flex h-7.5 w-7.5 items-center justify-center rounded-lg text-[#787774] transition-colors hover:bg-black/[0.06] hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
             >
               <MoreHorizontal className="h-4 w-4" />
             </button>
@@ -517,7 +519,7 @@ export function TopBar({
             {menuOpen && (
               <div
                 role="menu"
-                className="absolute right-0 top-9 z-40 max-h-[82vh] w-68 overflow-y-auto rounded-xl border border-black/[0.1] bg-white p-2 shadow-2xl dark:border-white/[0.12] dark:bg-[#252525]"
+                className="absolute right-0 top-9.5 z-40 max-h-[82vh] w-70 overflow-y-auto rounded-2xl border border-black/[0.08] bg-white p-2.5 shadow-2xl dark:border-white/[0.11] dark:bg-[#252524]"
               >
                 {/* Notion Signature Font Switcher */}
                 <div className="mb-2 px-1">
@@ -536,7 +538,7 @@ export function TopBar({
                         key={item.key}
                         type="button"
                         onClick={() => onUpdateStyle({ ...page.style, font: item.key })}
-                        className={`flex flex-col items-center rounded-md border px-2 py-1.5 text-center transition-colors ${
+                        className={`flex flex-col items-center rounded-xl border px-2 py-1.5 text-center transition-colors ${
                           page.style.font === item.key
                             ? 'border-[#2383E2] bg-[#2383E2]/8 text-[#2383E2]'
                             : 'border-transparent hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
@@ -552,14 +554,14 @@ export function TopBar({
                 </div>
 
                 {/* Editor Mode Switcher (Blocks | Canvas | Markdown) */}
-                <div className="mb-1.5 border-t border-black/[0.07] px-1 pt-2 dark:border-white/[0.08]">
+                <div className="mb-1.5 border-t border-black/[0.06] px-1 pt-2 dark:border-white/[0.08]">
                   <div className="mb-1 text-[11px] font-medium text-[#787774] dark:text-[#9B9A97]">
                     View mode
                   </div>
                   <div
                     role="tablist"
                     aria-label="Editor view mode"
-                    className="grid grid-cols-3 gap-1 rounded-md bg-black/[0.04] p-0.5 dark:bg-white/[0.06]"
+                    className="grid grid-cols-3 gap-1 rounded-xl bg-black/[0.045] p-0.5 dark:bg-white/[0.07]"
                   >
                     <button
                       type="button"
@@ -987,13 +989,13 @@ export function TopBar({
             )}
           </>
         ) : (
-          /* Non-page views: quiet theme toggle + optional account sign-in in ··· menu */
+          /* Non-page views: quiet theme toggle */
           <button
             type="button"
             onClick={onToggleDarkMode}
             aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
             title={darkMode ? 'Light mode' : 'Dark mode'}
-            className="flex h-7 w-7 items-center justify-center rounded-[5px] text-[#787774] transition-colors hover:bg-black/[0.06] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+            className="flex h-7.5 w-7.5 items-center justify-center rounded-lg text-[#787774] transition-colors hover:bg-black/[0.06] hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
           >
             {darkMode ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
           </button>

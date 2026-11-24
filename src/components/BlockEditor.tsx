@@ -1705,8 +1705,8 @@ export function BlockEditor({
               {honestSyncHeadline && !compactSidePeek && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span data-testid="editor-honest-save-state" className="font-mono tabular-nums">
-                    {honestSyncHeadline}
+                  <span data-testid="editor-honest-save-state" className="tabular-nums">
+                    {honestSyncHeadline.replace(/^E2EE Vault Synced$/i, 'Synced')}
                   </span>
                 </>
               )}
@@ -1717,15 +1717,30 @@ export function BlockEditor({
                     type="button"
                     data-testid="toggle-page-schema-btn"
                     onClick={() => setShowSchemaDetails((v) => !v)}
-                    className="rounded px-1.5 py-0.5 text-[11.5px] text-[#787774] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]"
+                    className="rounded-lg px-2 py-0.5 text-[11.5px] text-[#787774] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]"
                   >
                     {showSchemaDetails ? 'Hide properties' : '+ Properties & files'}
                   </button>
                 </>
               )}
+              {(page.objectType === 'project' || page.objectType === 'decision') && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    data-testid="toggle-raw-properties-btn"
+                    aria-expanded={showSchemaDetails}
+                    onClick={() => setShowSchemaDetails((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11.5px] font-medium text-[#757470] transition-colors hover:bg-black/[0.04] hover:text-[#2C2B28] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
+                  >
+                    <SlidersHorizontal className="h-3 w-3" />
+                    <span>{showSchemaDetails ? 'Hide properties & files' : 'Properties & files'}</span>
+                  </button>
+                </>
+              )}
             </div>
 
-            {/* Page Metadata Tagging Bar (shown when tags exist or schema details expanded; subtle on standard pages) */}
+            {/* Page Metadata Tagging Bar (shown when tags exist or schema details expanded; soft rounded controls) */}
             {page.objectType !== 'skill' &&
               !isDatabaseCanvas &&
               ((page.tags && page.tags.length > 0) || !isReadOnly) && (
@@ -1733,15 +1748,15 @@ export function BlockEditor({
                   data-testid="page-tags-bar"
                   className="mt-2 flex flex-wrap items-center gap-1.5 text-xs"
                 >
-                  <span className="inline-flex items-center gap-1 text-[11px] text-[#787774] dark:text-[#9B9A97]">
-                    <Tag className="h-3 w-3" />
+                  <span className="inline-flex items-center gap-1 text-[11.5px] text-[#787774] dark:text-[#9B9A97]">
+                    <Tag className="h-3 w-3 opacity-75" />
                     <span>Tags</span>
                   </span>
                   {(page.tags ?? []).map((tag) => (
                     <span
                       key={tag}
                       data-testid={`page-tag-${tag}`}
-                      className="inline-flex items-center gap-1 rounded bg-black/[0.045] px-1.5 py-0.5 font-mono text-[11px] text-[#37352F] dark:bg-white/[0.07] dark:text-[#E6E5E1]"
+                      className="inline-flex items-center gap-1 rounded-lg bg-black/[0.045] px-2 py-0.5 text-[11.5px] font-medium text-[#37352F] dark:bg-white/[0.075] dark:text-[#E6E5E1]"
                     >
                       <button
                         type="button"
@@ -1757,7 +1772,7 @@ export function BlockEditor({
                           data-testid={`page-tag-remove-${tag}`}
                           aria-label={`Remove tag ${tag}`}
                           onClick={() => handleRemoveTag(tag)}
-                          className="rounded p-0.5 text-[#787774] hover:bg-black/[0.08] hover:text-[#37352F] dark:hover:bg-white/[0.12] dark:hover:text-white"
+                          className="rounded-md p-0.5 text-[#787774] hover:bg-black/[0.08] hover:text-[#37352F] dark:hover:bg-white/[0.12] dark:hover:text-white"
                         >
                           <X className="h-2.5 w-2.5" />
                         </button>
@@ -1793,14 +1808,14 @@ export function BlockEditor({
                           }
                         }}
                         placeholder="+ Add tag"
-                        className="h-6 w-28 rounded border border-transparent bg-transparent px-1.5 font-mono text-[11px] text-[#37352F] outline-none placeholder:text-[#9B9A97] focus:w-36 focus:border-black/[0.14] focus:bg-white dark:text-[#E6E5E1] dark:focus:border-white/[0.16] dark:focus:bg-[#232323]"
+                        className="h-6 w-24 rounded-lg border border-transparent bg-transparent px-2 text-[11.5px] text-[#37352F] outline-none placeholder:text-[#9B9A97] focus:w-36 focus:border-black/[0.12] focus:bg-white dark:text-[#E6E5E1] dark:focus:border-white/[0.16] dark:focus:bg-[#232323]"
                       />
                       {tagInputFocused && tagSuggestions.length > 0 && (
                         <div
                           data-testid="page-tag-suggestions"
-                          className="absolute left-0 top-7 z-30 w-44 rounded-lg border border-black/[0.1] bg-white p-1 shadow-lg dark:border-white/[0.12] dark:bg-[#252525]"
+                          className="absolute left-0 top-7 z-30 w-44 rounded-xl border border-black/[0.09] bg-white p-1.5 shadow-lg dark:border-white/[0.12] dark:bg-[#252525]"
                         >
-                          <div className="px-2 py-0.5 text-[10px] font-medium text-[#787774]">
+                          <div className="px-2 py-0.5 text-[10.5px] font-medium text-[#787774]">
                             Workspace tags
                           </div>
                           {tagSuggestions.map((sug) => (
@@ -1811,7 +1826,7 @@ export function BlockEditor({
                                 e.preventDefault();
                                 handleCommitTag(sug);
                               }}
-                              className="flex w-full items-center justify-between rounded px-2 py-1 text-left font-mono text-[11px] text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.08]"
+                              className="flex w-full items-center justify-between rounded-lg px-2 py-1 text-left text-[11.5px] text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.08]"
                             >
                               <span>#{sug}</span>
                               <Plus className="h-3 w-3 opacity-60" />
@@ -1824,8 +1839,12 @@ export function BlockEditor({
                 </div>
               )}
 
-            {/* Typed Object Schema Header (shown for non-skill typed objects, or when toggled open) */}
-            {((page.objectType && page.objectType !== 'page' && page.objectType !== 'skill') ||
+            {/* Typed Object Schema Header (shown for custom typed objects, or when toggled open) */}
+            {((page.objectType &&
+              page.objectType !== 'page' &&
+              page.objectType !== 'skill' &&
+              page.objectType !== 'project' &&
+              page.objectType !== 'decision') ||
               showSchemaDetails) &&
               (!isReadOnly || (page.objectType && page.objectType !== 'page')) &&
               (() => {
@@ -1833,16 +1852,16 @@ export function BlockEditor({
                 return (
                   <div
                     data-testid="typed-object-schema-bar"
-                    className="mt-3 rounded-lg border border-black/[0.07] bg-[#FBFBFA] px-3 py-2 dark:border-white/[0.08] dark:bg-[#202020]"
+                    className="mt-3 rounded-2xl border border-black/[0.06] bg-[#F7F7F5] px-4 py-3 dark:border-white/[0.075] dark:bg-[#202020]"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 text-xs">
-                        <span className="text-[#787774] dark:text-[#9B9A97]">Object schema</span>
+                        <span className="text-[#757470] dark:text-[#9B9A97]">Page type</span>
                         <span aria-hidden="true" className="text-[#B4B3AE]">
                           ·
                         </span>
                         {isReadOnly ? (
-                          <span className="font-medium text-[#37352F] dark:text-[#E6E5E1]">
+                          <span className="font-medium text-[#2C2B28] dark:text-[#E6E5E1]">
                             {activeObjectDef
                               ? `${activeObjectDef.icon} ${activeObjectDef.label}`
                               : 'Standard Page'}
@@ -1873,7 +1892,7 @@ export function BlockEditor({
                                 objectProperties: existingProps,
                               });
                             }}
-                            className="rounded border border-black/[0.09] bg-white px-2 py-0.5 text-xs font-medium text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#262626] dark:text-[#E6E5E1]"
+                            className="rounded-lg border border-black/[0.08] bg-white px-2.5 py-1 text-xs font-medium text-[#2C2B28] outline-none dark:border-white/[0.12] dark:bg-[#282828] dark:text-[#E6E5E1]"
                           >
                             <option value="page">Standard Page</option>
                             {OBJECT_TYPE_DEFINITIONS.map((def) => (
@@ -1885,14 +1904,14 @@ export function BlockEditor({
                         )}
                       </div>
                       {activeObjectDef && (
-                        <span className="text-[11px] text-[#787774] dark:text-[#9B9A97]">
+                        <span className="text-[11px] text-[#757470] dark:text-[#9B9A97]">
                           {activeObjectDef.description}
                         </span>
                       )}
                     </div>
 
                     {activeObjectDef && (
-                      <div className="mt-2.5 grid grid-cols-1 gap-2 border-t border-black/[0.06] pt-2.5 sm:grid-cols-2 dark:border-white/[0.07]">
+                      <div className="mt-3 grid grid-cols-1 gap-2.5 border-t border-black/[0.055] pt-3 sm:grid-cols-2 dark:border-white/[0.065]">
                         {activeObjectDef.fields.map((field) => {
                           const fieldVal = String(page.objectProperties?.[field.key] ?? '');
                           return (
@@ -1900,11 +1919,11 @@ export function BlockEditor({
                               key={field.key}
                               className="flex items-center justify-between gap-2 text-xs"
                             >
-                              <span className="shrink-0 text-[#787774] dark:text-[#9B9A97]">
+                              <span className="shrink-0 text-[#757470] dark:text-[#9B9A97]">
                                 {field.label}
                               </span>
                               {isReadOnly ? (
-                                <span className="truncate font-medium text-[#37352F] dark:text-[#E6E5E1]">
+                                <span className="truncate font-medium text-[#2C2B28] dark:text-[#E6E5E1]">
                                   {fieldVal || '—'}
                                 </span>
                               ) : field.inputType === 'select' ? (
@@ -1919,7 +1938,7 @@ export function BlockEditor({
                                       },
                                     })
                                   }
-                                  className="h-7 min-w-[130px] rounded border border-black/[0.08] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.1] dark:bg-[#262626] dark:text-[#E6E5E1]"
+                                  className="h-7.5 min-w-[130px] rounded-lg border border-black/[0.08] bg-white px-2 text-xs text-[#2C2B28] outline-none dark:border-white/[0.1] dark:bg-[#282828] dark:text-[#E6E5E1]"
                                 >
                                   {(field.options ?? []).map((opt) => (
                                     <option key={opt} value={opt}>
@@ -1941,7 +1960,7 @@ export function BlockEditor({
                                       },
                                     })
                                   }
-                                  className={`h-7 flex-1 rounded border border-black/[0.08] bg-white px-2 text-xs text-[#37352F] outline-none focus:border-[#2383E2] dark:border-white/[0.1] dark:bg-[#262626] dark:text-[#E6E5E1] ${
+                                  className={`h-7.5 flex-1 rounded-lg border border-black/[0.08] bg-white px-2.5 text-xs text-[#2C2B28] outline-none focus:border-[#2383E2] dark:border-white/[0.1] dark:bg-[#282828] dark:text-[#E6E5E1] ${
                                     field.inputType === 'date' ? 'font-mono tabular-nums' : ''
                                   }`}
                                 />
@@ -1955,8 +1974,12 @@ export function BlockEditor({
                 );
               })()}
 
-            {/* Online + Offline File Attachments for non-skill typed objects */}
-            {((page.objectType && page.objectType !== 'page' && page.objectType !== 'skill') ||
+            {/* Online + Offline File Attachments (shown directly on non-project/decision typed objects, or when toggled open) */}
+            {((page.objectType &&
+              page.objectType !== 'page' &&
+              page.objectType !== 'skill' &&
+              page.objectType !== 'project' &&
+              page.objectType !== 'decision') ||
               showSchemaDetails) && (
               <div className="mt-3">
                 <AttachmentStrip
