@@ -31,6 +31,7 @@ import { DailyNotesView } from './components/DailyNotesView';
 import { TypedObjectsView } from './components/TypedObjectsView';
 import { ActiveProjectReadinessView } from './components/ActiveProjectReadinessView';
 import { PageCommentsDrawer } from './components/PageCommentsDrawer';
+import { PageUpdatesAnalyticsDrawer } from './components/PageUpdatesAnalyticsDrawer';
 import { OfflineIndicator } from './components/PWAInstallBanner';
 import { ChevronsRight, Maximize2, Share2, Star } from 'lucide-react';
 import { getOrderedBlocks } from './lib/crdt';
@@ -46,12 +47,14 @@ import {
   clampSidebarWidth,
   formatCompactSidebarEvents,
   SIDEBAR_DEFAULT_WIDTH,
+  type LibraryTabId,
   type SidebarCalendarEvent,
 } from './lib/notionOverhaul';
 import {
   computeTargetCurrentRevision,
   resolveOwningProjectId,
 } from './lib/workspaceSwitchContinuity';
+import { planSkillExecutionProposal } from './lib/betterThanNotion';
 import type {
   AgentThreadRecord,
   AiTaskType,
@@ -59,6 +62,7 @@ import type {
   AuthUserProfile,
   ChangeProposalItem,
   GitHubTrackedItemRecord,
+  NotionPage,
   PageCommentThreadRecord,
   WorkspaceNotificationRecord,
 } from './types/notion';
@@ -139,6 +143,8 @@ export default function App() {
   }>({ open: false, blockId: null, quote: '' });
   const [inboxRefreshTick, setInboxRefreshTick] = useState<number>(0);
   const [splitPageId, setSplitPageId] = useState<string | null>(null);
+  const [updatesDrawerOpen, setUpdatesDrawerOpen] = useState<boolean>(false);
+  const [libraryInitialTab, setLibraryInitialTab] = useState<LibraryTabId>('recents');
   const [commandToast, setCommandToast] = useState<string | null>(null);
 
   // Self-hosted User Account & Session State (token held strictly in React memory + HttpOnly cookie)
@@ -1040,6 +1046,92 @@ export default function App() {
     }
   };
 
+  const handleRunSkillOnPage = async (
+    skillPage: NotionPage
+  ): Promise<{ ok: boolean; banner: string }> => {
+    const plan = planSkillExecutionProposal({
+      skillPage,
+      allPages: engine.workspace.pages,
+      existingPendingProposals: proposals,
+    });
+    if (!plan.ok) {
+      return { ok: false, banner: plan.reason };
+    }
+
+    engine.updatePageMeta(skillPage.id, { skillUses: plan.nextSkillUses });
+
+    try {
+      const res = await fetch('/api/proposals', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(plan.proposalPayload),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        return {
+          ok: false,
+          banner: errData?.error || `Skill run recorded (${plan.nextSkillUses} uses), but proposal staging failed.`,
+        };
+      }
+      refreshContinuityState();
+      setInboxRefreshTick((t) => t + 1);
+      return { ok: true, banner: plan.summaryBanner };
+    } catch {
+      return {
+        ok: false,
+        banner: `Skill run recorded (${plan.nextSkillUses} uses) · Offline — connect to stage server proposal.`,
+      };
+    }
+  };
+
+  const renderEmbeddedRowPageEditor = (rowPageId: string) => {
+    const rowPage = engine.workspace.pages[rowPageId];
+    if (!rowPage || rowPage.isTrashed) return null;
+    return (
+      <BlockEditor
+        page={rowPage}
+        allPages={engine.workspace.pages}
+        editorMode="blocks"
+        compactSidePeek
+        embeddedInRowSheet
+        collaborators={engine.collaborators}
+        selfClientId={engine.selfClientId}
+        onSplitBlock={(blockId, start, end) =>
+          engine.splitBlockAtOffset(rowPage.id, blockId, start, end)
+        }
+        onMergeBlockIntoPrevious={(blockId) =>
+          engine.mergeBlockIntoPrevious(rowPage.id, blockId)
+        }
+        onUpdatePageMeta={(patch) => engine.updatePageMeta(rowPage.id, patch)}
+        onAddBlock={(afterId, initial) => engine.addBlock(rowPage.id, afterId, initial)}
+        onUpdateBlock={(blockId, patch) => engine.updateBlock(rowPage.id, blockId, patch)}
+        onDeleteBlock={(blockId) => engine.deleteBlock(rowPage.id, blockId)}
+        onMoveBlock={(blockId, targetIdx) => engine.moveBlock(rowPage.id, blockId, targetIdx)}
+        onBatchDeleteBlocks={(blockIds) => engine.batchDeleteBlocks(rowPage.id, blockIds)}
+        onBatchApplyStyle={(blockIds, action) =>
+          engine.batchApplyBlockStyle(rowPage.id, blockIds, action)
+        }
+        onBatchMoveBlocks={(blockIds, target) =>
+          engine.batchMoveBlocks(rowPage.id, blockIds, target)
+        }
+        onBatchMoveBlocksToPage={(targetPageId, blockIds) =>
+          engine.batchMoveBlocksToPage(rowPage.id, targetPageId, blockIds)
+        }
+        onReplaceBlocksFromMarkdown={(md) =>
+          engine.replacePageBlocksFromMarkdown(rowPage.id, md)
+        }
+        onNavigatePage={(pageId) => navigateToPage(pageId)}
+        onOpenInSplit={(pageId) => openPageInSidePeek(pageId)}
+        onCreateSyncedMirror={(sourceBlockId, targetPageId) =>
+          engine.createSyncedBlockMirror(rowPage.id, sourceBlockId, targetPageId)
+        }
+        onExecuteBlockButton={(spec) =>
+          engine.executeButtonAutomation(spec, { pageId: rowPage.id })
+        }
+      />
+    );
+  };
+
   const pendingProposalsCount = proposals.filter(
     (p) => p.status === 'pending' || p.status === 'conflict'
   ).length;
@@ -1082,7 +1174,14 @@ export default function App() {
         onToggleCollapse={() => setSidebarOpen(false)}
         onSelectHome={() => navigateToView('home')}
         onSelectProjects={() => navigateToView('projects')}
-        onSelectLibrary={() => navigateToView('library')}
+        onSelectLibrary={() => {
+          setLibraryInitialTab('recents');
+          navigateToView('library');
+        }}
+        onSelectSkills={() => {
+          setLibraryInitialTab('skills');
+          navigateToView('library');
+        }}
         onSelectMeetings={() => navigateToView('meetings')}
         onOpenInbox={() => setExternalOpenInboxTick((t) => t + 1)}
         onSelectPage={(id) => navigateToPage(id)}
@@ -1149,6 +1248,7 @@ export default function App() {
           canRedo={engine.canRedo}
           splitActive={Boolean(splitPage)}
           isCanvasMode={activePage?.canvasMode === 'canvas'}
+          updatesDrawerOpen={updatesDrawerOpen}
           authUser={authUser}
           inboxRefreshTick={inboxRefreshTick}
           externalOpenInboxTick={externalOpenInboxTick}
@@ -1159,6 +1259,7 @@ export default function App() {
             if (engine.redo()) showCommandToast('Redid workspace edit');
           }}
           onToggleSplit={handleToggleSplitPane}
+          onToggleUpdatesDrawer={() => setUpdatesDrawerOpen((v) => !v)}
           onToggleCanvasMode={() => {
             if (!activePage) return;
             const nextMode = activePage.canvasMode === 'canvas' ? 'document' : 'canvas';
@@ -1267,6 +1368,7 @@ export default function App() {
               pages={engine.workspace.pages}
               authorName={effectiveViewerName === 'Ken' ? 'Ken Smith' : effectiveViewerName}
               activeSidePeekPageId={splitPage?.id ?? null}
+              initialTab={libraryInitialTab}
               onOpenPageFull={(pageId) => {
                 setSplitPageId(null);
                 navigateToPage(pageId);
@@ -1279,6 +1381,33 @@ export default function App() {
                 } else {
                   navigateToPage(id);
                 }
+              }}
+              onCreateSkill={() => {
+                const id = engine.createPage({
+                  title: 'Untitled Skill',
+                  icon: '📋',
+                  pageType: 'page',
+                  objectType: 'skill',
+                  skillEnabled: true,
+                  skillUses: 0,
+                  viewCount: 1,
+                  mcpExposed: true,
+                  blocks: [
+                    {
+                      type: 'paragraph',
+                      content:
+                        'Define reusable step-by-step instructions, required inputs, and verification evidence for connected coding agents.',
+                    },
+                    { type: 'heading2', content: 'Required inputs' },
+                    { type: 'bulleted_list', content: 'Project Hub & canonical decision ledger' },
+                    { type: 'heading2', content: 'Procedure' },
+                    { type: 'numbered_list', content: 'Inspect live state before proposing changes.' },
+                  ],
+                });
+                navigateToPage(id);
+              }}
+              onToggleSkillEnabled={(pageId, enabled) => {
+                engine.updatePageMeta(pageId, { skillEnabled: enabled });
               }}
             />
           ) : activeView === 'meetings' ? (
@@ -1561,6 +1690,14 @@ export default function App() {
                     engine.updateDatabaseProperty(sourcePageId, propId, patch)
                   }
                   onUpdatePageMeta={(patch) => engine.updatePageMeta(activePage.id, patch)}
+                  onSplitBlock={(blockId, start, end) =>
+                    engine.splitBlockAtOffset(activePage.id, blockId, start, end)
+                  }
+                  onMergeBlockIntoPrevious={(blockId) =>
+                    engine.mergeBlockIntoPrevious(activePage.id, blockId)
+                  }
+                  onRunSkill={() => handleRunSkillOnPage(activePage)}
+                  onNavigateToHomeWaiting={() => setActiveView('home')}
                   onAddBlock={(afterId, initial) => engine.addBlock(activePage.id, afterId, initial)}
                   onUpdateBlock={(blockId, patch) => engine.updateBlock(activePage.id, blockId, patch)}
                   onDeleteBlock={(blockId) => engine.deleteBlock(activePage.id, blockId)}
@@ -1603,15 +1740,34 @@ export default function App() {
                       database={activePage.database}
                       allPages={engine.workspace.pages}
                       readOnly={Boolean(activePage.isReadOnly)}
+                      authorName={effectiveViewerName === 'Ken' ? 'Ken Smith' : effectiveViewerName}
                       onAddRow={(initialProps) => engine.addDatabaseRow(activePage.id, initialProps)}
                       onUpdateRow={(rowId, propId, value) => {
                         engine.updateDatabaseRow(activePage.id, rowId, propId, value);
                         setInboxRefreshTick((t) => t + 1);
                       }}
                       onDeleteRow={(rowId) => engine.deleteDatabaseRow(activePage.id, rowId)}
+                      onDuplicateRow={(rowId) => engine.duplicateDatabaseRow(activePage.id, rowId)}
+                      onUpdateRowMeta={(rowId, patch) =>
+                        engine.updateDatabaseRowMeta(activePage.id, rowId, patch)
+                      }
                       onAddProperty={(prop) => engine.addDatabaseProperty(activePage.id, prop)}
                       onUpdateProperty={(propId, patch) =>
                         engine.updateDatabaseProperty(activePage.id, propId, patch)
+                      }
+                      onDeleteProperty={(propId) =>
+                        engine.deleteDatabaseProperty(activePage.id, propId)
+                      }
+                      onDuplicateProperty={(propId) =>
+                        engine.duplicateDatabaseProperty(activePage.id, propId)
+                      }
+                      onInsertPropertyRelative={(anchorPropId, direction, spec) =>
+                        engine.insertDatabasePropertyRelative(
+                          activePage.id,
+                          anchorPropId,
+                          direction,
+                          spec
+                        )
                       }
                       onUpdateDatabaseMeta={(patch) => engine.updateDatabaseMeta(activePage.id, patch)}
                       onImportCsv={(csvText) => engine.importCsvIntoDatabase(activePage.id, csvText)}
@@ -1625,6 +1781,10 @@ export default function App() {
                         engine.setActivePageId(pageId);
                         setActiveView('page');
                       }}
+                      onEnsureRowPage={(rowId) =>
+                        engine.ensureDatabaseRowPage(activePage.id, rowId)
+                      }
+                      renderRowPageEditor={renderEmbeddedRowPageEditor}
                     />
                   )}
                 </BlockEditor>
@@ -1780,6 +1940,14 @@ export default function App() {
                       engine.updateDatabaseProperty(sourcePageId, propId, patch)
                     }
                     onUpdatePageMeta={(patch) => engine.updatePageMeta(splitPage.id, patch)}
+                    onSplitBlock={(blockId, start, end) =>
+                      engine.splitBlockAtOffset(splitPage.id, blockId, start, end)
+                    }
+                    onMergeBlockIntoPrevious={(blockId) =>
+                      engine.mergeBlockIntoPrevious(splitPage.id, blockId)
+                    }
+                    onRunSkill={() => handleRunSkillOnPage(splitPage)}
+                    onNavigateToHomeWaiting={() => setActiveView('home')}
                     onAddBlock={(afterId, initial) => engine.addBlock(splitPage.id, afterId, initial)}
                     onUpdateBlock={(blockId, patch) => engine.updateBlock(splitPage.id, blockId, patch)}
                     onDeleteBlock={(blockId) => engine.deleteBlock(splitPage.id, blockId)}
@@ -1820,15 +1988,34 @@ export default function App() {
                         database={splitPage.database}
                         allPages={engine.workspace.pages}
                         readOnly={Boolean(splitPage.isReadOnly)}
+                        authorName={effectiveViewerName === 'Ken' ? 'Ken Smith' : effectiveViewerName}
                         onAddRow={(initialProps) => engine.addDatabaseRow(splitPage.id, initialProps)}
                         onUpdateRow={(rowId, propId, value) => {
                           engine.updateDatabaseRow(splitPage.id, rowId, propId, value);
                           setInboxRefreshTick((t) => t + 1);
                         }}
                         onDeleteRow={(rowId) => engine.deleteDatabaseRow(splitPage.id, rowId)}
+                        onDuplicateRow={(rowId) => engine.duplicateDatabaseRow(splitPage.id, rowId)}
+                        onUpdateRowMeta={(rowId, patch) =>
+                          engine.updateDatabaseRowMeta(splitPage.id, rowId, patch)
+                        }
                         onAddProperty={(prop) => engine.addDatabaseProperty(splitPage.id, prop)}
                         onUpdateProperty={(propId, patch) =>
                           engine.updateDatabaseProperty(splitPage.id, propId, patch)
+                        }
+                        onDeleteProperty={(propId) =>
+                          engine.deleteDatabaseProperty(splitPage.id, propId)
+                        }
+                        onDuplicateProperty={(propId) =>
+                          engine.duplicateDatabaseProperty(splitPage.id, propId)
+                        }
+                        onInsertPropertyRelative={(anchorPropId, direction, spec) =>
+                          engine.insertDatabasePropertyRelative(
+                            splitPage.id,
+                            anchorPropId,
+                            direction,
+                            spec
+                          )
                         }
                         onUpdateDatabaseMeta={(patch) => engine.updateDatabaseMeta(splitPage.id, patch)}
                         onImportCsv={(csvText) => engine.importCsvIntoDatabase(splitPage.id, csvText)}
@@ -1838,13 +2025,37 @@ export default function App() {
                         onBulkGenerateRows={(count) =>
                           engine.bulkGenerateDatabaseRows(splitPage.id, count)
                         }
-                        onNavigatePage={(pageId) => openPageInSidePeek(pageId)}
+                        onNavigatePage={(pageId) => {
+                          engine.setActivePageId(pageId);
+                          setActiveView('page');
+                          setSplitPageId(null);
+                        }}
+                        onEnsureRowPage={(rowId) =>
+                          engine.ensureDatabaseRowPage(splitPage.id, rowId)
+                        }
+                        renderRowPageEditor={renderEmbeddedRowPageEditor}
                       />
                     )}
                   </BlockEditor>
                 </div>
               </aside>
             </>
+          )}
+
+          {activeView === 'page' && activePage && updatesDrawerOpen && (
+            <PageUpdatesAnalyticsDrawer
+              page={activePage}
+              pages={engine.workspace.pages}
+              authorName={effectiveViewerName === 'Ken' ? 'Ken Smith' : effectiveViewerName}
+              proposals={proposals}
+              initialTab={activePage.objectType === 'skill' ? 'analytics' : 'updates'}
+              onClose={() => setUpdatesDrawerOpen(false)}
+              onToggleFavorite={() =>
+                engine.updatePageMeta(activePage.id, { isFavorite: !activePage.isFavorite })
+              }
+              onOpenShare={() => setPublishOpen(true)}
+              onOpenPage={(pageId) => navigateToPage(pageId)}
+            />
           )}
 
           <PageCommentsDrawer

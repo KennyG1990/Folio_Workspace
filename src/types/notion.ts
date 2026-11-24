@@ -106,7 +106,8 @@ export type ObjectTypeId =
   | 'meeting'
   | 'project'
   | 'decision'
-  | 'research';
+  | 'research'
+  | 'skill';
 
 export interface ScopedShareConfig {
   scopeMode: 'full_page' | 'database_view_only' | 'blocks_only';
@@ -210,6 +211,14 @@ export type CategoryColorKey =
   | 'green'
   | 'gray';
 
+export type ColumnCalculationType =
+  | 'none'
+  | 'count_all'
+  | 'count_values'
+  | 'count_empty'
+  | 'sum'
+  | 'avg';
+
 export interface DatabaseProperty {
   id: string;
   name: string;
@@ -225,21 +234,74 @@ export interface DatabaseProperty {
   buttonConfig?: ButtonAutomationSpec;
   sensitive?: boolean;
   width?: number;
+  frozen?: boolean;
+  hidden?: boolean;
+  wrap?: boolean;
+  calculation?: ColumnCalculationType;
 }
 
 export type DatabaseViewType = 'table' | 'split' | 'canvas' | 'board' | 'list' | 'gallery' | 'timeline';
 
 export type PropertyValue = string | number | boolean | string[];
 
+export interface DatabaseRowComment {
+  id: string;
+  author: string;
+  text: string;
+  createdAt: number;
+}
+
 export interface DatabaseRow {
   id: string;
   pageId?: string;
   properties: Record<string, PropertyValue>;
+  propertyHlcs?: Record<string, string>;
   cover?: string;
+  icon?: string;
+  isFavorite?: boolean;
+  notes?: string;
+  comments?: DatabaseRowComment[];
+  updatedAt?: number;
   canvas?: SpatialBox;
   order: string;
   hlc: string;
   deleted?: boolean;
+}
+
+export type DatabaseFilterOperator =
+  | 'equals'
+  | 'not_equals'
+  | 'contains'
+  | 'not_contains'
+  | 'is_empty'
+  | 'is_not_empty'
+  | 'is_checked'
+  | 'is_unchecked'
+  | 'gt'
+  | 'lt';
+
+export interface DatabaseFilterRule {
+  id: string;
+  propId: string;
+  operator: DatabaseFilterOperator;
+  value?: string;
+}
+
+export interface DatabaseSortRule {
+  id: string;
+  propId: string;
+  direction: 'asc' | 'desc';
+}
+
+export interface DatabaseSavedView {
+  id: string;
+  name: string;
+  layout: DatabaseViewType;
+  filterConjunction: 'and' | 'or';
+  filters: DatabaseFilterRule[];
+  sorts: DatabaseSortRule[];
+  groupByPropertyId?: string;
+  hiddenPropertyIds?: string[];
 }
 
 export type CanvasWidgetKind =
@@ -320,6 +382,8 @@ export interface NotionDatabase {
   groupByPropertyId: string;
   properties: DatabaseProperty[];
   rows: Record<string, DatabaseRow>;
+  savedViews?: DatabaseSavedView[];
+  activeViewId?: string;
   canvasConfig?: DatabaseCanvasConfig;
   snapshots?: DatabaseSnapshotRecord[];
   automations?: DatabaseAutomationRule[];
@@ -343,6 +407,9 @@ export interface NotionPage {
   objectType?: ObjectTypeId;
   objectProperties?: Record<string, PropertyValue>;
   dailyDate?: string;
+  isDatabaseRowPage?: boolean;
+  sourceDatabasePageId?: string;
+  sourceRowId?: string;
   canvasMode?: 'document' | 'canvas';
   canvasViewport?: CanvasViewport;
   canvasEdges?: CanvasEdge[];
@@ -354,6 +421,11 @@ export interface NotionPage {
   trashedAt?: number | null;
   mcpExposed: boolean;
   mcpConsentHlc?: string;
+  skillEnabled?: boolean;
+  skillUses?: number;
+  skillDescription?: string;
+  skillDatabaseId?: string;
+  viewCount?: number;
   tags: string[];
   style: PageStyle;
   blocks: Record<string, NotionBlock>;

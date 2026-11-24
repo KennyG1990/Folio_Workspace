@@ -368,54 +368,61 @@ export function HomeContinuityView({
     [model.changedGroups]
   );
 
+  const recentJumpPages = useMemo(
+    () =>
+      Object.values(pages)
+        .filter((p) => !p.isTrashed)
+        .sort((a, b) => (b.lastVisitedAt ?? b.updatedAt) - (a.lastVisitedAt ?? a.updatedAt))
+        .slice(0, 4),
+    [pages]
+  );
+
+  const firstName = (currentUserName || 'Ken').split(' ')[0] || 'Ken';
+
   return (
     <div
       data-testid="home-continuity-view"
-      className="mx-auto w-full max-w-[1080px] px-4 py-7 sm:px-8 sm:py-9"
+      className="mx-auto w-full max-w-[920px] px-5 py-9 sm:px-10 sm:py-12"
     >
-      {/* Workspace Header & Scope Bar */}
-      <div className="flex flex-col gap-4 border-b border-black/[0.08] pb-6 sm:flex-row sm:items-end sm:justify-between dark:border-white/[0.09]">
+      {/* Calm Notion Greeting & Scope Header */}
+      <div className="flex flex-col gap-3 pb-7 sm:flex-row sm:items-end sm:justify-between">
         <div className="min-w-0">
-          <div className="text-xs font-medium text-[#787774] dark:text-[#9B9A97]">
-            Daily Workspace · {currentUserName || 'Ken'}
-          </div>
-          <h1 className="mt-1 text-2xl font-bold tracking-[-0.02em] text-[#37352F] sm:text-[28px] dark:text-[#ECEBE8]">
-            Home
+          <h1 className="text-[26px] font-bold tracking-[-0.025em] text-[#37352F] sm:text-[30px] dark:text-[#F1F1EF]">
+            Good evening, {firstName}
           </h1>
-          <p className="mt-1 max-w-2xl text-sm text-[#5A5852] dark:text-[#A5A4A0]">
-            Resume active work in one click, clear decisions and agent proposals waiting on you, and inspect material changes since your last session.
+          <p className="mt-1 text-[13px] text-[#787774] dark:text-[#9B9A97]">
+            Zero-maintenance workspace continuity — derived automatically from live pages, decisions, and agent diffs.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           {allProjects.length > 0 && (
-            <label className="flex items-center gap-1.5 text-xs text-[#787774] dark:text-[#9B9A97]">
-              <span className="whitespace-nowrap">Scope:</span>
-              <select
-                aria-label="Filter Home by accessible project scope"
-                data-testid="home-project-scope-select"
-                value={scopeProjectId}
-                onChange={(e) => setScopeProjectId(e.target.value)}
-                className="h-8 max-w-[220px] truncate rounded-md border border-black/[0.1] bg-white px-2.5 text-xs font-medium text-[#37352F] outline-none focus:border-[#2383E2] dark:border-white/[0.12] dark:bg-[#222222] dark:text-[#E6E5E1]"
-              >
-                <option value="all">All Accessible Projects ({allProjects.length})</option>
-                {allProjects.map((proj) => (
-                  <option key={proj.id} value={proj.id}>
-                    {proj.icon} {proj.title} (Single-project scope)
-                  </option>
-                ))}
-              </select>
-            </label>
+            <select
+              aria-label="Filter Home by accessible project scope"
+              data-testid="home-project-scope-select"
+              value={scopeProjectId}
+              onChange={(e) => setScopeProjectId(e.target.value)}
+              className="h-8 max-w-[210px] truncate rounded-md border border-black/[0.09] bg-transparent px-2.5 text-[12px] text-[#5A5852] outline-none hover:bg-black/[0.03] focus:border-[#2383E2] dark:border-white/[0.1] dark:text-[#C8C7C3] dark:hover:bg-white/[0.05]"
+            >
+              <option value="all" className="bg-white dark:bg-[#222222]">
+                All projects ({allProjects.length})
+              </option>
+              {allProjects.map((proj) => (
+                <option key={proj.id} value={proj.id} className="bg-white dark:bg-[#222222]">
+                  {proj.icon} {proj.title}
+                </option>
+              ))}
+            </select>
           )}
 
           <button
             type="button"
             data-testid="home-create-project-btn"
             onClick={onCreateProject}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#37352F] px-3 text-xs font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#262520] dark:bg-[#E6E5E1] dark:text-[#191919] dark:hover:bg-white"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-black/[0.09] px-2.5 text-[12px] font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.04] dark:border-white/[0.11] dark:text-[#EAE9E5] dark:hover:bg-white/[0.06]"
           >
             <Plus className="h-3.5 w-3.5" />
-            Create Project
+            New project
           </button>
         </div>
       </div>
@@ -424,127 +431,148 @@ export function HomeContinuityView({
       {model.visibleProjectCount === 0 ? (
         <section
           data-testid="home-empty-workspace"
-          className="mt-8 rounded-lg border border-black/[0.08] bg-[#FBFBFA] p-6 sm:p-8 dark:border-white/[0.09] dark:bg-[#202020]"
+          className="mt-4 rounded-xl border border-black/[0.08] bg-[#F7F7F5] p-6 sm:p-8 dark:border-white/[0.08] dark:bg-[#202020]"
         >
           <div className="max-w-xl">
-            <h2 className="text-lg font-semibold text-[#37352F] dark:text-[#ECEBE8]">
+            <h2 className="text-base font-semibold text-[#37352F] dark:text-[#ECEBE8]">
               Start your first active project
             </h2>
-            <p className="mt-1.5 text-sm leading-relaxed text-[#5A5852] dark:text-[#A5A4A0]">
-              Projects in Folio connect a clear accountable owner, one-sentence outcome, verified milestone evidence, decisions, and reviewable agent proposals on one screen.
+            <p className="mt-1.5 text-[13px] leading-relaxed text-[#5A5852] dark:text-[#A5A4A0]">
+              Projects in Folio keep accountable owners, verified milestone evidence, decisions, and reviewable agent proposals in one calm view.
             </p>
-            <div className="mt-5 flex flex-wrap items-center gap-3">
+            <div className="mt-5 flex flex-wrap items-center gap-2.5">
               <button
                 type="button"
                 data-testid="empty-create-project-btn"
                 onClick={onCreateProject}
-                className="inline-flex h-9 items-center gap-1.5 rounded-md bg-[#2383E2] px-4 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#1B6EC2]"
+                className="inline-flex h-8.5 items-center gap-1.5 rounded-md bg-[#2383E2] px-3.5 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#1B6EC2]"
               >
-                <Plus className="h-4 w-4" />
+                <Plus className="h-3.5 w-3.5" />
                 Create Project
               </button>
               <button
                 type="button"
                 data-testid="empty-load-samples-btn"
                 onClick={onLoadSampleProjects}
-                className="inline-flex h-9 items-center gap-1.5 rounded-md border border-black/[0.12] bg-white px-4 text-xs font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.04] dark:border-white/[0.14] dark:bg-[#262626] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+                className="inline-flex h-8.5 items-center gap-1.5 rounded-md border border-black/[0.1] bg-white px-3.5 text-xs font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.04] dark:border-white/[0.12] dark:bg-[#262626] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
               >
                 <Sparkles className="h-3.5 w-3.5 text-[#2383E2]" />
-                Load Sample Projects (Explicit Demo Data)
+                Load Sample Projects
               </button>
             </div>
           </div>
         </section>
       ) : (
-        <div className="mt-8 space-y-10">
-          {/* 01. Resume */}
+        <div className="space-y-10">
+          {/* Jump back in (Active Resume + Recent Pages Strip) */}
           {model.resume && (
             <section aria-labelledby="home-resume-heading" data-testid="home-resume-section">
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="mb-3 flex items-center justify-between gap-2">
                 <h2
                   id="home-resume-heading"
-                  className="text-sm font-semibold text-[#37352F] dark:text-[#ECEBE8]"
+                  className="text-[12.5px] font-medium text-[#787774] dark:text-[#9B9A97]"
                 >
-                  01. Resume Where You Left Off
+                  Jump back in
                 </h2>
                 <button
                   type="button"
                   onClick={onOpenProjectsDirectory}
-                  className="text-xs font-medium text-[#2383E2] whitespace-nowrap shrink-0 hover:underline"
+                  className="text-[12px] text-[#787774] whitespace-nowrap shrink-0 transition-colors hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-[#EAE9E5]"
                 >
-                  View all {model.visibleProjectCount} project{model.visibleProjectCount === 1 ? '' : 's'}
+                  All {model.visibleProjectCount} project{model.visibleProjectCount === 1 ? '' : 's'} →
                 </button>
               </div>
 
-              <div className="rounded-lg border border-black/[0.08] bg-[#FBFBFA] p-5 dark:border-white/[0.09] dark:bg-[#202020]">
-                <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-                  <div className="min-w-0 space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-[#787774] dark:text-[#9B9A97]">
-                      <span>Active project</span>
-                      <span aria-hidden="true">·</span>
-                      <button
-                        type="button"
-                        data-testid="home-resume-project-btn"
-                        onClick={() => onOpenPage(model.resume!.projectId, model.resume!.projectId)}
-                        className="font-medium text-[#37352F] underline decoration-black/20 underline-offset-2 hover:text-[#2383E2] dark:text-[#E6E5E1] dark:decoration-white/20"
-                      >
-                        {model.resume.projectIcon} {model.resume.projectTitle}
-                      </button>
-                    </div>
-
-                    <div className="text-base font-semibold text-[#37352F] dark:text-[#ECEBE8]">
-                      {model.resume.activeDocumentIcon} {model.resume.activeDocumentTitle}
-                    </div>
-
-                    <p className="text-xs leading-relaxed text-[#5A5852] dark:text-[#A5A4A0]">
-                      <span className="font-medium text-[#37352F] dark:text-[#E6E5E1]">Next action:</span>{' '}
-                      {model.resume.nextAction}
-                    </p>
+              <div className="flex flex-col justify-between gap-4 rounded-xl border border-black/[0.07] bg-[#F7F7F5]/80 px-4 py-3.5 sm:flex-row sm:items-center dark:border-white/[0.08] dark:bg-[#202020]">
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[12px] text-[#787774] dark:text-[#9B9A97]">
+                    <button
+                      type="button"
+                      data-testid="home-resume-project-btn"
+                      onClick={() => onOpenPage(model.resume!.projectId, model.resume!.projectId)}
+                      className="font-medium text-[#5A5852] hover:text-[#2383E2] hover:underline dark:text-[#C8C7C3]"
+                    >
+                      {model.resume.projectIcon} {model.resume.projectTitle}
+                    </button>
+                    <span aria-hidden="true">·</span>
+                    <span className="truncate">{model.resume.nextAction}</span>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      data-testid="home-resume-continue-btn"
-                      onClick={() =>
-                        onOpenPage(model.resume!.activeDocumentId, model.resume!.projectId)
-                      }
-                      className="inline-flex h-9 items-center gap-2 rounded-md bg-[#2383E2] px-4 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#1B6EC2]"
-                    >
-                      <span>Continue Active Document</span>
-                      <ArrowRight className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="home-open-project-overview-btn"
-                      onClick={() => onOpenPage(model.resume!.projectId, model.resume!.projectId)}
-                      className="inline-flex h-9 items-center gap-1.5 rounded-md border border-black/[0.1] bg-white px-3.5 text-xs font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.04] dark:border-white/[0.12] dark:bg-[#262626] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
-                    >
-                      <FolderKanban className="h-3.5 w-3.5 opacity-75" />
-                      Project Page
-                    </button>
+                  <div className="truncate text-[15px] font-semibold text-[#37352F] dark:text-[#F1F1EF]">
+                    {model.resume.activeDocumentIcon} {model.resume.activeDocumentTitle}
                   </div>
                 </div>
+
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="home-resume-continue-btn"
+                    onClick={() =>
+                      onOpenPage(model.resume!.activeDocumentId, model.resume!.projectId)
+                    }
+                    className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#2383E2] px-3.5 text-[12.5px] font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#1B6EC2]"
+                  >
+                    <span>Continue</span>
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="home-open-project-overview-btn"
+                    onClick={() => onOpenPage(model.resume!.projectId, model.resume!.projectId)}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-md border border-black/[0.09] bg-white px-3 text-[12px] font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.04] dark:border-white/[0.11] dark:bg-[#262626] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+                  >
+                    <FolderKanban className="h-3.5 w-3.5 opacity-75" />
+                    Project
+                  </button>
+                </div>
               </div>
+
+              {recentJumpPages.length > 0 && (
+                <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                  {recentJumpPages.map((rp) => (
+                    <button
+                      key={rp.id}
+                      type="button"
+                      onClick={() =>
+                        onOpenPage(rp.id, resolveOwningProjectId(rp.id, pages))
+                      }
+                      className="group flex flex-col justify-between rounded-xl border border-black/[0.07] bg-white p-3 text-left transition-colors hover:bg-[#F7F7F5] dark:border-white/[0.07] dark:bg-[#202020] dark:hover:bg-[#262626]"
+                    >
+                      <span className="text-lg leading-none">{rp.icon || '📄'}</span>
+                      <div className="mt-3 min-w-0">
+                        <div className="line-clamp-2 text-[12.5px] font-medium leading-snug text-[#37352F] dark:text-[#EAE9E5]">
+                          {rp.title || 'Untitled'}
+                        </div>
+                        <div className="mt-1 text-[11px] tabular-nums text-[#787774] dark:text-[#8E8D89]">
+                          {new Date(rp.updatedAt).toLocaleDateString(undefined, {
+                            month: 'short',
+                            day: 'numeric',
+                          })}
+                        </div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
             </section>
           )}
 
-          {/* 02. Waiting on You */}
+          {/* Waiting on you */}
           <section aria-labelledby="home-needs-me-heading" data-testid="home-needs-me-section">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <h2
                   id="home-needs-me-heading"
-                  className="text-sm font-semibold text-[#37352F] dark:text-[#ECEBE8]"
+                  className="text-[12.5px] font-medium text-[#787774] dark:text-[#9B9A97]"
                 >
-                  02. Waiting on You
+                  Waiting on you
                 </h2>
-                <span className="font-mono text-xs tabular-nums text-[#787774] dark:text-[#9B9A97]">
-                  ({combinedNeedsMe.length})
+                <span className="font-mono text-[11.5px] tabular-nums text-[#787774] dark:text-[#8E8D89]">
+                  {combinedNeedsMe.length}
                 </span>
               </div>
 
-              <div className="flex items-center gap-3 text-xs">
+              <div className="flex items-center gap-3 text-[12px]">
                 {totalHiddenCount > 0 && (
                   <button
                     type="button"
@@ -554,7 +582,7 @@ export function HomeContinuityView({
                   >
                     <RotateCcw className="h-3 w-3" />
                     <span className="tabular-nums">
-                      Restore {totalHiddenCount} snoozed/dismissed
+                      Restore {totalHiddenCount} hidden
                     </span>
                   </button>
                 )}
@@ -564,19 +592,20 @@ export function HomeContinuityView({
                   className="inline-flex items-center gap-1 text-[#787774] whitespace-nowrap shrink-0 hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white"
                 >
                   <RefreshCw className="h-3 w-3" />
-                  Refresh queue
+                  Refresh
                 </button>
               </div>
             </div>
 
             {combinedNeedsMe.length === 0 ? (
-              <div className="rounded-lg border border-black/[0.08] bg-white px-5 py-6 text-xs text-[#787774] dark:border-white/[0.09] dark:bg-[#191919] dark:text-[#9B9A97]">
-                No open blockers, unresolved comment threads, @mentions, proposed decisions, or agent change proposals waiting on you in this scope.
+              <div className="border-t border-black/[0.07] py-5 text-[13px] text-[#787774] dark:border-white/[0.08] dark:text-[#9B9A97]">
+                All clear — no open decisions, @mentions, or agent diffs waiting on your review.
               </div>
             ) : (
-              <div className="divide-y divide-black/[0.07] rounded-lg border border-black/[0.08] bg-white dark:divide-white/[0.08] dark:border-white/[0.09] dark:bg-[#191919]">
+              <div className="divide-y divide-black/[0.07] border-y border-black/[0.07] dark:divide-white/[0.08] dark:border-white/[0.08]">
                 {combinedNeedsMe.map((item) => {
-                  const signalKind = (item as { signalKind?: 'comment_thread' | 'mention' }).signalKind;
+                  const signalKind = (item as { signalKind?: 'comment_thread' | 'mention' })
+                    .signalKind;
                   const linkedProposal = item.proposalId
                     ? proposalsById[item.proposalId]
                     : undefined;
@@ -592,16 +621,16 @@ export function HomeContinuityView({
 
                   const kindLabel =
                     signalKind === 'comment_thread'
-                      ? 'Unresolved thread (@mention)'
+                      ? 'Unresolved thread'
                       : signalKind === 'mention'
-                        ? 'Unread @mention'
+                        ? '@mention'
                         : item.kind === 'blocker'
                           ? 'Blocker'
                           : item.kind === 'decision'
-                            ? 'Decision awaiting sign-off'
+                            ? 'Decision'
                             : linkedProposal?.status === 'conflict'
                               ? 'Proposal conflict'
-                              : 'Agent change proposal';
+                              : 'Agent diff';
 
                   const kindTone =
                     item.kind === 'blocker' || linkedProposal?.status === 'conflict'
@@ -616,11 +645,11 @@ export function HomeContinuityView({
                     <div
                       key={item.id}
                       data-testid={`needs-me-item-${item.id}`}
-                      className="p-4 sm:px-5"
+                      className="py-3.5"
                     >
-                      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#787774] dark:text-[#9B9A97]">
+                      <div className="flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-[#787774] dark:text-[#9B9A97]">
                             <span className={kindTone}>{kindLabel}</span>
                             <span aria-hidden="true">·</span>
                             <button
@@ -631,19 +660,19 @@ export function HomeContinuityView({
                               {item.projectIcon} {item.projectTitle}
                             </button>
                             <span aria-hidden="true">·</span>
-                            <span>Owner: {item.owner}</span>
+                            <span>{item.owner}</span>
                           </div>
 
-                          <div className="text-sm font-semibold text-[#37352F] dark:text-[#ECEBE8]">
+                          <div className="text-[13.5px] font-semibold text-[#37352F] dark:text-[#ECEBE8]">
                             {item.title}
                           </div>
 
-                          <p className="text-xs leading-relaxed text-[#5A5852] dark:text-[#A5A4A0]">
+                          <p className="text-[12.5px] leading-relaxed text-[#5A5852] dark:text-[#A5A4A0]">
                             {item.summary}
                           </p>
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <div className="flex flex-wrap items-center gap-1 shrink-0">
                           {linkedProposal && (
                             <button
                               type="button"
@@ -655,10 +684,10 @@ export function HomeContinuityView({
                                   [linkedProposal.id]: !isDiffOpen,
                                 }))
                               }
-                              className="inline-flex h-7 items-center gap-1 rounded border border-[#2383E2]/35 bg-[#2383E2]/[0.07] px-2.5 text-xs font-medium text-[#2383E2] whitespace-nowrap shrink-0 transition-colors hover:bg-[#2383E2]/[0.14]"
+                              className="inline-flex h-7 items-center gap-1 rounded-[5px] bg-[#2383E2]/[0.1] px-2.5 text-[12px] font-medium text-[#2383E2] whitespace-nowrap shrink-0 transition-colors hover:bg-[#2383E2]/[0.16] dark:bg-[#2383E2]/[0.18] dark:text-[#6CB2F7]"
                             >
                               <GitPullRequest className="h-3.5 w-3.5" />
-                              {isDiffOpen ? 'Hide Diff' : 'Review Diff'}
+                              {isDiffOpen ? 'Hide diff' : 'Review diff'}
                             </button>
                           )}
 
@@ -672,18 +701,18 @@ export function HomeContinuityView({
                                 onOpenPage(item.targetPageId, item.projectId);
                               }
                             }}
-                            className="inline-flex h-7 items-center gap-1 rounded border border-black/[0.1] px-2.5 text-xs font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.04] dark:border-white/[0.12] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+                            className="inline-flex h-7 items-center gap-1 rounded-[5px] border border-black/[0.09] px-2.5 text-[12px] font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.04] dark:border-white/[0.11] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
                           >
                             <FileText className="h-3.5 w-3.5 opacity-70" />
-                            {signalKind === 'comment_thread' ? 'Open Thread' : 'Open'}
+                            {signalKind === 'comment_thread' ? 'Thread' : 'Open'}
                           </button>
 
                           <button
                             type="button"
                             data-testid={`snooze-needs-me-${item.id}`}
                             onClick={() => handleSnoozeItem(item.id)}
-                            title="Snooze for 4 hours without changing item status"
-                            className="inline-flex h-7 items-center gap-1 rounded px-2 text-xs text-[#787774] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white"
+                            title="Snooze for 4 hours"
+                            className="inline-flex h-7 items-center gap-1 rounded-[5px] px-2 text-[12px] text-[#787774] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white"
                           >
                             <Clock className="h-3 w-3" />
                             Snooze
@@ -693,8 +722,8 @@ export function HomeContinuityView({
                             type="button"
                             data-testid={`dismiss-needs-me-${item.id}`}
                             onClick={() => handleDismissItem(item.id)}
-                            title="Dismiss from Home without mutating underlying status"
-                            className="inline-flex h-7 items-center gap-1 rounded px-2 text-xs text-[#787774] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white"
+                            title="Dismiss from Home"
+                            className="inline-flex h-7 items-center gap-1 rounded-[5px] px-2 text-[12px] text-[#787774] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white"
                           >
                             <EyeOff className="h-3 w-3" />
                             Dismiss
@@ -706,23 +735,26 @@ export function HomeContinuityView({
                       {linkedProposal && isDiffOpen && (
                         <div
                           data-testid={`proposal-review-panel-${linkedProposal.id}`}
-                          className="mt-3.5 border-t border-black/[0.07] pt-3.5 dark:border-white/[0.08]"
+                          className="mt-3 rounded-lg bg-[#F7F7F5] p-3.5 dark:bg-[#202020]"
                         >
                           <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[#787774] dark:text-[#9B9A97]">
                             <span>
-                              Author: <strong className="font-medium text-[#37352F] dark:text-[#E6E5E1]">{linkedProposal.authorName}</strong>
+                              Author:{' '}
+                              <strong className="font-medium text-[#37352F] dark:text-[#E6E5E1]">
+                                {linkedProposal.authorName}
+                              </strong>
                             </span>
                             <span aria-hidden="true">·</span>
-                            <span>Type: {linkedProposal.proposalType.replace('_', ' ')}</span>
+                            <span>{linkedProposal.proposalType.replace('_', ' ')}</span>
                             <span aria-hidden="true">·</span>
                             <span className="font-mono tabular-nums">
-                              Base rev: {linkedProposal.baseRevision}
+                              rev {linkedProposal.baseRevision}
                             </span>
                             {linkedProposal.sourceRefs.length > 0 && (
                               <>
                                 <span aria-hidden="true">·</span>
                                 <span>
-                                  Sources: {linkedProposal.sourceRefs.map((s) => s.label).join(', ')}
+                                  {linkedProposal.sourceRefs.map((s) => s.label).join(', ')}
                                 </span>
                               </>
                             )}
@@ -731,29 +763,31 @@ export function HomeContinuityView({
                           {linkedProposal.status === 'conflict' && (
                             <div
                               data-testid={`proposal-conflict-banner-${linkedProposal.id}`}
-                              className="mt-2.5 flex items-start gap-2 rounded-md bg-red-500/[0.07] px-3 py-2 text-xs text-[#DC2626] dark:text-red-300"
+                              className="mt-2.5 flex items-start gap-2 rounded-md bg-red-500/[0.08] px-3 py-2 text-xs text-[#DC2626] dark:text-red-300"
                             >
                               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                               <div>
-                                <span className="font-semibold">Target changed since proposal was drafted.</span>{' '}
+                                <span className="font-semibold">
+                                  Target changed since proposal was drafted.
+                                </span>{' '}
                                 {linkedProposal.conflictSummary ||
                                   'Diff below has been refreshed against the current page revision.'}
                               </div>
                             </div>
                           )}
 
-                          <div className="mt-2.5 grid grid-cols-1 gap-3 md:grid-cols-2">
-                            <div className="rounded-md bg-[#F7F7F5] p-3 text-xs dark:bg-[#222222]">
-                              <div className="mb-1 font-medium text-[#787774] dark:text-[#9B9A97]">
-                                Current / Before
+                          <div className="mt-2.5 grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                            <div className="rounded-md border border-black/[0.06] bg-white p-2.5 text-xs dark:border-white/[0.07] dark:bg-[#191919]">
+                              <div className="mb-1 text-[11px] font-medium text-[#787774] dark:text-[#9B9A97]">
+                                Before
                               </div>
                               <div className="font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap text-[#37352F] dark:text-[#E6E5E1]">
                                 {linkedProposal.beforeSummary}
                               </div>
                             </div>
-                            <div className="rounded-md bg-[#2383E2]/[0.06] p-3 text-xs dark:bg-[#2383E2]/[0.11]">
-                              <div className="mb-1 font-medium text-[#2383E2] dark:text-[#7EB9F0]">
-                                Proposed Change
+                            <div className="rounded-md border border-[#2383E2]/25 bg-[#2383E2]/[0.06] p-2.5 text-xs dark:bg-[#2383E2]/[0.12]">
+                              <div className="mb-1 text-[11px] font-medium text-[#2383E2] dark:text-[#7EB9F0]">
+                                Proposed after
                               </div>
                               <div className="font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap text-[#37352F] dark:text-[#E6E5E1]">
                                 {linkedProposal.afterSummary}
@@ -772,8 +806,8 @@ export function HomeContinuityView({
                                   [linkedProposal.id]: e.target.value,
                                 }))
                               }
-                              placeholder="Optional note for agent or audit receipt..."
-                              className="h-8 flex-1 rounded-md border border-black/[0.1] bg-transparent px-2.5 text-xs text-[#37352F] outline-none focus:border-[#2383E2] dark:border-white/[0.12] dark:text-[#E6E5E1]"
+                              placeholder="Optional reviewer note..."
+                              className="h-8 flex-1 rounded-md border border-black/[0.09] bg-white px-2.5 text-xs text-[#37352F] outline-none focus:border-[#2383E2] dark:border-white/[0.11] dark:bg-[#191919] dark:text-[#E6E5E1]"
                             />
 
                             <div className="flex flex-wrap items-center gap-1.5 shrink-0">
@@ -782,7 +816,7 @@ export function HomeContinuityView({
                                 data-testid={`approve-proposal-btn-${linkedProposal.id}`}
                                 disabled={busyProposalId === linkedProposal.id}
                                 onClick={() => void handleProposalAction(linkedProposal, 'approve')}
-                                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#16A34A] px-3 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#15803D] disabled:opacity-50"
+                                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#2383E2] px-3 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#1B6EC2] disabled:opacity-50"
                               >
                                 <Check className="h-3.5 w-3.5" />
                                 Approve &amp; Apply
@@ -794,7 +828,7 @@ export function HomeContinuityView({
                                 onClick={() =>
                                   void handleProposalAction(linkedProposal, 'request_revision')
                                 }
-                                className="inline-flex h-8 items-center gap-1 rounded-md border border-black/[0.12] px-2.5 text-xs font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.04] disabled:opacity-50 dark:border-white/[0.14] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+                                className="inline-flex h-8 items-center gap-1 rounded-md border border-black/[0.1] bg-white px-2.5 text-xs font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.04] disabled:opacity-50 dark:border-white/[0.12] dark:bg-[#262626] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
                               >
                                 Request Revision
                               </button>
@@ -806,7 +840,7 @@ export function HomeContinuityView({
                                 className="inline-flex h-8 items-center gap-1 rounded-md px-2.5 text-xs text-[#787774] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#37352F] disabled:opacity-50 dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white"
                               >
                                 <X className="h-3.5 w-3.5" />
-                                Dismiss Proposal
+                                Dismiss
                               </button>
                             </div>
                           </div>
@@ -831,14 +865,14 @@ export function HomeContinuityView({
               </div>
             )}
 
-            {/* Recent Proposal Receipts (confirming durable application or conflict history) */}
+            {/* Recent Proposal Receipts */}
             {recentReceipts.length > 0 && (
               <div
                 data-testid="home-proposal-receipts"
-                className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[#787774] dark:text-[#9B9A97]"
+                className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11.5px] text-[#787774] dark:text-[#9B9A97]"
               >
-                <span className="font-medium text-[#37352F] dark:text-[#E6E5E1]">
-                  Recent review receipts:
+                <span className="font-medium text-[#5A5852] dark:text-[#C8C7C3]">
+                  Recent receipts:
                 </span>
                 {recentReceipts.map((p) => (
                   <button
@@ -852,7 +886,9 @@ export function HomeContinuityView({
                     <span aria-hidden="true">·</span>
                     <span className="font-mono tabular-nums">
                       {p.receipt?.outcome}
-                      {p.receipt?.resultingRevision ? ` @ ${p.receipt.resultingRevision.slice(0, 16)}` : ''}
+                      {p.receipt?.resultingRevision
+                        ? ` @ ${p.receipt.resultingRevision.slice(0, 14)}`
+                        : ''}
                     </span>
                   </button>
                 ))}
@@ -860,48 +896,43 @@ export function HomeContinuityView({
             )}
           </section>
 
-          {/* 03. Changed Since Last Visit */}
+          {/* Changed since last visit */}
           <section aria-labelledby="home-changed-heading" data-testid="home-changed-section">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <h2
                   id="home-changed-heading"
-                  className="text-sm font-semibold text-[#37352F] dark:text-[#ECEBE8]"
+                  className="text-[12.5px] font-medium text-[#787774] dark:text-[#9B9A97]"
                 >
-                  03. Changed Since Last Visit
+                  Changed since last visit
                 </h2>
-                <span className="font-mono text-xs tabular-nums text-[#787774] dark:text-[#9B9A97]">
-                  ({totalUnreadChanges} unread)
+                <span className="font-mono text-[11.5px] tabular-nums text-[#787774] dark:text-[#8E8D89]">
+                  {totalUnreadChanges} unread
                 </span>
               </div>
-              <span className="text-xs text-[#787774] dark:text-[#9B9A97]">
-                Material specs, decisions, milestone checks &amp; landed proposals only
-              </span>
             </div>
 
             {model.changedGroups.length === 0 ? (
-              <div className="rounded-lg border border-black/[0.08] bg-white px-5 py-6 text-xs text-[#787774] dark:border-white/[0.09] dark:bg-[#191919] dark:text-[#9B9A97]">
+              <div className="border-t border-black/[0.07] py-5 text-[13px] text-[#787774] dark:border-white/[0.08] dark:text-[#9B9A97]">
                 No material changes recorded since your last check-in.
               </div>
             ) : (
-              <div className="space-y-4">
+              <div className="space-y-5">
                 {model.changedGroups.map((group) => (
-                  <div
-                    key={group.projectId}
-                    data-testid={`changed-group-${group.projectId}`}
-                    className="rounded-lg border border-black/[0.08] bg-white dark:border-white/[0.09] dark:bg-[#191919]"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.07] px-4 py-3 sm:px-5 dark:border-white/[0.08]">
+                  <div key={group.projectId} data-testid={`changed-group-${group.projectId}`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5">
                       <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
                           onClick={() => onOpenPage(group.projectId, group.projectId)}
-                          className="text-sm font-semibold text-[#37352F] hover:text-[#2383E2] dark:text-[#ECEBE8]"
+                          className="text-[13px] font-semibold text-[#37352F] hover:text-[#2383E2] dark:text-[#EAE9E5]"
                         >
                           {group.projectIcon} {group.projectTitle}
                         </button>
-                        <span aria-hidden="true" className="text-[#B4B3AE]">·</span>
-                        <span className="font-mono text-xs tabular-nums text-[#787774] dark:text-[#9B9A97]">
+                        <span aria-hidden="true" className="text-[#B4B3AE]">
+                          ·
+                        </span>
+                        <span className="font-mono text-[11.5px] tabular-nums text-[#787774] dark:text-[#8E8D89]">
                           {group.unreadCount} unread
                         </span>
                       </div>
@@ -910,9 +941,9 @@ export function HomeContinuityView({
                         <button
                           type="button"
                           onClick={() => handleMarkGroupRead(group.events.map((e) => e.id))}
-                          className="text-xs text-[#787774] whitespace-nowrap shrink-0 hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white"
+                          className="text-[11.5px] text-[#787774] whitespace-nowrap shrink-0 hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white"
                         >
-                          Mark group read
+                          Mark all read
                         </button>
                       )}
                     </div>
@@ -920,41 +951,48 @@ export function HomeContinuityView({
                     {group.disconnectedNotice && (
                       <div
                         data-testid={`disconnected-notice-${group.projectId}`}
-                        className="flex items-center gap-2 border-b border-black/[0.06] bg-amber-500/[0.06] px-4 py-2 text-xs text-[#D97706] sm:px-5 dark:border-white/[0.07] dark:text-amber-300"
+                        className="mb-2 flex items-center gap-2 rounded-md bg-amber-500/[0.08] px-3 py-1.5 text-xs text-[#D97706] dark:text-amber-300"
                       >
                         <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
                         <span>{group.disconnectedNotice}</span>
                       </div>
                     )}
 
-                    <div className="divide-y divide-black/[0.06] dark:divide-white/[0.07]">
+                    <div className="divide-y divide-black/[0.06] border-t border-black/[0.07] dark:divide-white/[0.06] dark:border-white/[0.08]">
                       {group.events.map((ev) => (
                         <div
                           key={ev.id}
-                          className={`flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-5 ${
-                            ev.unread ? 'bg-[#2383E2]/[0.025] dark:bg-[#2383E2]/[0.05]' : ''
-                          }`}
+                          className="flex flex-col gap-1.5 py-2.5 sm:flex-row sm:items-center sm:justify-between"
                         >
                           <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <div className="flex flex-wrap items-center gap-2 text-[12.5px]">
                               {ev.unread && (
-                                <span className="font-semibold text-[#2383E2]">Unread</span>
+                                <span className="text-[11px] font-semibold text-[#2383E2]">
+                                  New
+                                </span>
                               )}
-                              <span
-                                className={`font-medium ${
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  handleMarkEventRead(ev.id);
+                                  onOpenPage(ev.targetPageId, group.projectId);
+                                }}
+                                className={`text-left hover:underline ${
                                   ev.unread
-                                    ? 'text-[#37352F] dark:text-[#ECEBE8]'
+                                    ? 'font-medium text-[#37352F] dark:text-[#F1F1EF]'
                                     : 'text-[#5A5852] dark:text-[#A5A4A0]'
                                 }`}
                               >
                                 {ev.title}
+                              </button>
+                              <span aria-hidden="true" className="text-[#B4B3AE]">
+                                ·
                               </span>
-                              <span aria-hidden="true" className="text-[#B4B3AE]">·</span>
-                              <span className="font-mono tabular-nums text-[#787774] dark:text-[#9B9A97]">
+                              <span className="font-mono text-[11px] tabular-nums text-[#787774] dark:text-[#8E8D89]">
                                 {ev.ageLabel}
                               </span>
                             </div>
-                            <p className="mt-0.5 text-xs text-[#787774] dark:text-[#9B9A97]">
+                            <p className="mt-0.5 text-[12px] text-[#787774] dark:text-[#9B9A97]">
                               {ev.detail}
                             </p>
                           </div>
@@ -966,7 +1004,7 @@ export function HomeContinuityView({
                                 handleMarkEventRead(ev.id);
                                 onOpenPage(ev.targetPageId, group.projectId);
                               }}
-                              className="inline-flex h-7 items-center gap-1 rounded border border-black/[0.09] px-2.5 text-xs font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.04] dark:border-white/[0.12] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+                              className="rounded px-2 py-1 text-[12px] text-[#5A5852] transition-colors hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#B4B3AE] dark:hover:bg-white/[0.06] dark:hover:text-white"
                             >
                               Open
                             </button>
@@ -974,7 +1012,7 @@ export function HomeContinuityView({
                               <button
                                 type="button"
                                 onClick={() => handleMarkEventRead(ev.id)}
-                                className="text-xs text-[#787774] whitespace-nowrap shrink-0 hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white"
+                                className="text-[11.5px] text-[#787774] whitespace-nowrap shrink-0 hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white"
                               >
                                 Mark read
                               </button>
@@ -990,10 +1028,8 @@ export function HomeContinuityView({
           </section>
 
           {/* Quiet Workspace Reset / Sample Controls Footer */}
-          <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-black/[0.07] pt-5 text-xs text-[#787774] dark:border-white/[0.08] dark:text-[#9B9A97]">
-            <span>
-              Routine block saves and cursor sync are excluded from Home so you only review material project events.
-            </span>
+          <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-black/[0.06] pt-4 text-[11.5px] text-[#787774] dark:border-white/[0.07] dark:text-[#8E8D89]">
+            <span>Derived from live workspace state</span>
             <div className="flex flex-wrap items-center gap-3">
               <button
                 type="button"

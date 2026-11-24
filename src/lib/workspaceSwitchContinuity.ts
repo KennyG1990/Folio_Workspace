@@ -960,6 +960,10 @@ export function applyVerifiedProposalMutation(
         ...row.properties,
         [proposal.patch.propId]: proposal.patch.afterPropValue,
       };
+      row.propertyHlcs = {
+        ...(row.propertyHlcs ?? {}),
+        [proposal.patch.propId]: resultingRevision,
+      };
       row.hlc = resultingRevision;
       cloned.database.hlc = resultingRevision;
     }

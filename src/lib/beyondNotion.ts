@@ -618,6 +618,17 @@ export const OBJECT_TYPE_DEFINITIONS: ObjectTypeDefinition[] = [
       },
     ],
   },
+  {
+    id: 'skill',
+    label: 'Skill',
+    pluralLabel: 'Skills',
+    icon: '⚡',
+    description: 'Reusable agent procedure and prompt standard exposed to connected MCP agents.',
+    fields: [
+      { key: 'description', label: 'Description', inputType: 'text', placeholder: 'Reusable standard or agent instruction' },
+      { key: 'files', label: 'Files', inputType: 'text', placeholder: 'Reference spec or attachment' },
+    ],
+  },
 ];
 
 export function getObjectTypeDefinition(

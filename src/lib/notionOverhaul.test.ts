@@ -103,4 +103,30 @@ test('buildLibraryRows filters across recents, favorites, shared, private, and b
 
   const boards = buildLibraryRows(ws.pages, 'boards', 'roadmap', now);
   assert.ok(boards.some((r) => r.page.id === 'page_roadmap'));
+
+  const skillsTab = buildLibraryRows(ws.pages, 'skills', '', now);
+  assert.ok(skillsTab.length >= 2);
 });
+
+test('buildSkillLibraryRows and computeColumnCalculation compute skill filters and column aggregates', async () => {
+  const { buildSkillLibraryRows, computeColumnCalculation } = await import('./notionOverhaul');
+  const ws = createInitialWorkspace('test');
+
+  const enabledSkills = buildSkillLibraryRows(ws.pages, 'enabled', '');
+  assert.ok(enabledSkills.some((s) => s.page.id === 'page_skill_ailive_research'));
+  assert.ok(enabledSkills.every((s) => s.enabled));
+
+  const discoverSkills = buildSkillLibraryRows(ws.pages, 'discover', '');
+  assert.ok(discoverSkills.length >= enabledSkills.length);
+  assert.ok(discoverSkills.some((s) => s.page.id === 'page_skill_release_gate'));
+
+  const ledger = ws.pages.page_decision_ledger?.database;
+  assert.ok(ledger);
+  const rows = Object.values(ledger.rows);
+  const openCountProp = ledger.properties.find((p) => p.id === 'dl_open_count');
+  assert.ok(openCountProp);
+  const sumRes = computeColumnCalculation(rows, openCountProp, 'sum');
+  assert.equal(sumRes?.label, 'Sum');
+  assert.ok(Number(sumRes?.value) >= 5);
+});
+

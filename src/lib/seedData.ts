@@ -51,7 +51,7 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
     return res.hlc;
   };
 
-  const pageOrder = generateSequentialOrderKeys(14);
+  const pageOrder = generateSequentialOrderKeys(16);
   const dbRowOrders = generateSequentialOrderKeys(6);
 
   const roadmapDb: NotionDatabase = {
@@ -61,6 +61,42 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
     description: 'CRDT-synced engineering milestones with Table, Board, List, and Gallery views.',
     defaultView: 'table',
     groupByPropertyId: 'prop_status',
+    activeViewId: 'view_roadmap_all',
+    savedViews: [
+      {
+        id: 'view_roadmap_all',
+        name: 'All milestones',
+        layout: 'table',
+        filterConjunction: 'and',
+        filters: [],
+        sorts: [],
+        groupByPropertyId: 'prop_status',
+      },
+      {
+        id: 'view_roadmap_active',
+        name: 'Active & review',
+        layout: 'board',
+        filterConjunction: 'or',
+        filters: [
+          { id: 'rf_1', propId: 'prop_status', operator: 'equals', value: 'In Progress' },
+          { id: 'rf_2', propId: 'prop_status', operator: 'equals', value: 'In Review' },
+        ],
+        sorts: [{ id: 'rs_1', propId: 'prop_points', direction: 'desc' }],
+        groupByPropertyId: 'prop_status',
+      },
+      {
+        id: 'view_roadmap_shipped',
+        name: 'Verified shipped',
+        layout: 'table',
+        filterConjunction: 'and',
+        filters: [
+          { id: 'rf_3', propId: 'prop_status', operator: 'equals', value: 'Shipped' },
+          { id: 'rf_4', propId: 'prop_e2ee', operator: 'is_checked' },
+        ],
+        sorts: [{ id: 'rs_2', propId: 'prop_due', direction: 'desc' }],
+        groupByPropertyId: 'prop_status',
+      },
+    ],
     hlc: nextHlc(),
     properties: [
       { id: 'prop_title', name: 'Feature', type: 'title', width: 340 },
@@ -1114,7 +1150,7 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
 
     page_decision_ledger: {
       id: 'page_decision_ledger',
-      title: 'Decision ledger: questions waiting on Ken',
+      title: 'AiLive - Decision ledger: questions waiting on Ken',
       icon: '🗂️',
       cover: null,
       parentId: 'page_proj_folio_rollout',
@@ -1123,6 +1159,7 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
       isTrashed: false,
       mcpExposed: true,
       mcpConsentHlc: nextHlc(),
+      viewCount: 41,
       tags: ['Decisions', 'Continuity'],
       style: { font: 'sans', smallText: true, fullWidth: true },
       order: pageOrder[13],
@@ -1140,19 +1177,63 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
         'dec_ledger',
         nextHlc
       ),
-      database: (() => {
+      database: ((): NotionDatabase => {
         const ledgerRowKeys = generateSequentialOrderKeys(8);
         return {
           id: 'db_decision_ledger',
-          title: 'Decision ledger: questions waiting on Ken',
+          title: 'AiLive - Decision ledger: questions waiting on Ken',
           icon: '🗂️',
-          description: 'Open rulings categorized by Area with blocking status and default policy in force.',
+          description: 'Open rulings categorized by Area with blocking status, default policy in force, and Codex recommendation.',
           defaultView: 'table',
           groupByPropertyId: 'dl_area',
+          activeViewId: 'view_dl_all',
+          savedViews: [
+            {
+              id: 'view_dl_all',
+              name: 'All rulings',
+              layout: 'table',
+              filterConjunction: 'and',
+              filters: [],
+              sorts: [],
+              groupByPropertyId: 'dl_area',
+            },
+            {
+              id: 'view_dl_blockers',
+              name: 'Open blockers',
+              layout: 'table',
+              filterConjunction: 'and',
+              filters: [
+                { id: 'dlf_1', propId: 'dl_status', operator: 'equals', value: 'Open' },
+                { id: 'dlf_2', propId: 'dl_blocks_work', operator: 'is_checked' },
+              ],
+              sorts: [{ id: 'dls_1', propId: 'dl_asked', direction: 'desc' }],
+              groupByPropertyId: 'dl_area',
+            },
+            {
+              id: 'view_dl_board',
+              name: 'By area board',
+              layout: 'board',
+              filterConjunction: 'and',
+              filters: [],
+              sorts: [],
+              groupByPropertyId: 'dl_area',
+            },
+            {
+              id: 'view_dl_answered',
+              name: 'Answered',
+              layout: 'table',
+              filterConjunction: 'and',
+              filters: [
+                { id: 'dlf_3', propId: 'dl_status', operator: 'equals', value: 'Answered' },
+              ],
+              sorts: [{ id: 'dls_2', propId: 'dl_asked', direction: 'desc' }],
+              groupByPropertyId: 'dl_area',
+            },
+          ],
           hlc: nextHlc(),
           properties: [
-            { id: 'dl_decision', name: 'Decision', type: 'title', width: 320 },
-            { id: 'dl_answered', name: 'Answered', type: 'person', width: 130 },
+            { id: 'dl_decision', name: 'Decision', type: 'title', width: 340 },
+            { id: 'dl_answered', name: 'Answered', type: 'person', width: 120 },
             {
               id: 'dl_area',
               name: 'Area',
@@ -1179,13 +1260,30 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
               },
               width: 175,
             },
-            { id: 'dl_asked', name: 'Asked', type: 'date', width: 130 },
-            { id: 'dl_blocks_work', name: 'Blocks work', type: 'checkbox', width: 105 },
-            { id: 'dl_default', name: 'Default in force', type: 'person', width: 290 },
+            { id: 'dl_asked', name: 'Asked', type: 'date', width: 135 },
+            { id: 'dl_blocks_work', name: 'Blocks work', type: 'checkbox', width: 100 },
+            { id: 'dl_default', name: 'Default in force', type: 'person', width: 260 },
+            { id: 'dl_kens_answer', name: "Ken's answer", type: 'person', width: 180 },
+            { id: 'dl_recommendation', name: 'My recommendation', type: 'person', width: 280 },
+            { id: 'dl_open_count', name: 'Open count', type: 'number', width: 105, calculation: 'sum' },
+            { id: 'dl_ref', name: 'Ref', type: 'person', width: 95 },
+            {
+              id: 'dl_status',
+              name: 'Status',
+              type: 'status',
+              options: ['Open', 'Answered', 'Deferred'],
+              optionColors: {
+                Open: 'rose',
+                Answered: 'green',
+                Deferred: 'gray',
+              },
+              width: 115,
+            },
           ],
           rows: {
             dl_1: {
               id: 'dl_1',
+              pageId: 'rowpage_page_decision_ledger_dl_1',
               order: ledgerRowKeys[0],
               hlc: nextHlc(),
               properties: {
@@ -1195,6 +1293,11 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
                 dl_asked: '2026-11-23',
                 dl_blocks_work: false,
                 dl_default: 'Not built. Own officers never defect; turned moles stay in place until cleared.',
+                dl_kens_answer: '',
+                dl_recommendation: 'Keep own officers immune to unscripted defection until loyalty ledger ships.',
+                dl_open_count: 1,
+                dl_ref: 'DEC-242',
+                dl_status: 'Open',
               },
             },
             dl_2: {
@@ -1208,19 +1311,34 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
                 dl_asked: '2026-11-23',
                 dl_blocks_work: false,
                 dl_default: 'Ruled: AUTO = order reader on every connection once SAYDO-ROOT lands.',
+                dl_kens_answer: 'Approved Stage B AUTO reader once SAYDO-ROOT lands.',
+                dl_recommendation: 'Enable AUTO reader globally after SAYDO-ROOT verification.',
+                dl_open_count: 0,
+                dl_ref: 'DEC-241',
+                dl_status: 'Answered',
               },
             },
             dl_3: {
               id: 'dl_3',
+              pageId: 'rowpage_page_decision_ledger_dl_3',
               order: ledgerRowKeys[2],
               hlc: nextHlc(),
+              notes: 'Council treasury ledger design notes — see X4 vanilla faction money invariants before enabling shipyard commissions.',
               properties: {
-                dl_decision: 'COUNCIL-BUILD-1 funding: give faction treasury hard cap?',
+                dl_decision:
+                  "COUNCIL-BUILD-1 funding: X4 gives NPC factions no money account - how should a realm's own council pay for the ships and station expansions it orders?",
                 dl_answered: '',
                 dl_area: 'Economy',
                 dl_asked: '2026-11-22',
                 dl_blocks_work: true,
-                dl_default: 'No council orders ships or expansions until answered.',
+                dl_default:
+                  'No council orders ships or expansions until answered (vanilla X4 build AI unchanged).',
+                dl_kens_answer: '',
+                dl_recommendation:
+                  'Real AiLive realm treasury ledger fed by actual trade tariffs and sector tax events, capped by shipyard hull slots.',
+                dl_open_count: 1,
+                dl_ref: 'DEC-240',
+                dl_status: 'Open',
               },
             },
             dl_4: {
@@ -1234,6 +1352,11 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
                 dl_asked: '2026-11-22',
                 dl_blocks_work: true,
                 dl_default: 'Approved specification requires payment from a real faction account.',
+                dl_kens_answer: '',
+                dl_recommendation: 'Route governor orders through the same realm treasury account as COUNCIL-BUILD-1.',
+                dl_open_count: 1,
+                dl_ref: 'DEC-238',
+                dl_status: 'Open',
               },
             },
             dl_5: {
@@ -1247,6 +1370,11 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
                 dl_asked: '2026-11-21',
                 dl_blocks_work: false,
                 dl_default: 'Current saves use the existing destination; docked board stays in view.',
+                dl_kens_answer: '',
+                dl_recommendation: 'Keep reports inline inside the docked side-peek discussions stream.',
+                dl_open_count: 1,
+                dl_ref: 'DEC-237',
+                dl_status: 'Open',
               },
             },
             dl_6: {
@@ -1260,6 +1388,11 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
                 dl_asked: '2026-11-20',
                 dl_blocks_work: true,
                 dl_default: 'S1 presentation awaits the ruling. S2 stays parked.',
+                dl_kens_answer: '',
+                dl_recommendation: 'Attach compact sector + witness timestamp citation under each news dispatch.',
+                dl_open_count: 1,
+                dl_ref: 'DEC-236',
+                dl_status: 'Open',
               },
             },
             dl_7: {
@@ -1273,6 +1406,11 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
                 dl_asked: '2026-11-19',
                 dl_blocks_work: false,
                 dl_default: 'Current workflow continues with automated pre-cutover probe.',
+                dl_kens_answer: 'Keep single automated probe; drop manual handoff copy.',
+                dl_recommendation: 'Auto-assemble brief from live state and run single verification gate.',
+                dl_open_count: 0,
+                dl_ref: 'DEC-234',
+                dl_status: 'Answered',
               },
             },
             dl_8: {
@@ -1286,11 +1424,245 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
                 dl_asked: '2026-11-18',
                 dl_blocks_work: false,
                 dl_default: 'APPROVED A AND SET UP 2026-11-18: pack.py + rollout.py.',
+                dl_kens_answer: 'Approved A.',
+                dl_recommendation: 'Run pack.py + verify hash before publishing release artifact.',
+                dl_open_count: 0,
+                dl_ref: 'DEC-233',
+                dl_status: 'Answered',
               },
             },
           },
         };
       })(),
+    },
+
+    page_skill_ailive_research: {
+      id: 'page_skill_ailive_research',
+      title: "AiLive — Daily Research Proposition Standard | Five W's + Evidence Trail (adopted 2026-11-07)",
+      icon: '📋',
+      cover: null,
+      parentId: 'page_proj_folio_rollout',
+      pageType: 'page',
+      objectType: 'skill',
+      objectProperties: {
+        description: '',
+        files: '',
+      },
+      skillEnabled: true,
+      skillUses: 32,
+      skillDescription: 'Reusable research and documentation standard for x4 AiLive feature research and experience-gap checks.',
+      skillDatabaseId: 'page_decision_ledger',
+      viewCount: 23,
+      isFavorite: true,
+      isTrashed: false,
+      mcpExposed: true,
+      mcpConsentHlc: nextHlc(),
+      tags: ['Skill', 'Research', 'AiLive'],
+      style: { font: 'sans', smallText: false, fullWidth: false },
+      order: pageOrder[14],
+      createdAt: SEED_TS + 8800,
+      updatedAt: SEED_TS + 9950,
+      hlc: nextHlc(),
+      blocks: makeBlocks(
+        [
+          {
+            type: 'paragraph',
+            content:
+              'Reusable research and documentation standard for x4 AiLive feature research and experience-gap checks. Applies to each research run, scheduled or manually requested, including a repair/validation recommendation rather than a new feature. Does not change X4 Forge or other projects, implement code, or authorize gameplay/deployment. The Folio entry is an audit trail, not a substitute for the canonical feature candidate, owning handoff or proof record.',
+          },
+          {
+            type: 'heading2',
+            content: 'Fixed destination and required inputs',
+          },
+          {
+            type: 'bulleted_list',
+            content: 'Project Hub: [[Folio Continuity Rollout]] — canonical project brief and active contract.',
+          },
+          {
+            type: 'bulleted_list',
+            content: 'Canonical decision ledger: [[AiLive - Decision ledger: questions waiting on Ken]].',
+          },
+          {
+            type: 'bulleted_list',
+            content: 'Repository: inspect actual connected branch/commit instead of assuming a default; distinguish source-built vs live-proven state.',
+          },
+          {
+            type: 'heading2',
+            content: 'Mandatory procedure — every run',
+          },
+          {
+            type: 'numbered_list',
+            content:
+              'Close previous feedback loop first. Fresh-read earlier propositions, their owned implementation/handoff status, current source, natural observations, and missing proofs.',
+          },
+          {
+            type: 'numbered_list',
+            content:
+              'Reassess every pillar, not only military. Explain why the selected gap matters now and how much is already in active ownership. If evidence favors a repair, integration, or simplification of existing code, report that — do not invent a feature for novelty.',
+          },
+          {
+            type: 'numbered_list',
+            content:
+              'Inspect real source, tests, persistence, settings, and producers/consumers. Explicitly record inspected branch, SHA, file path, and line ranges.',
+          },
+        ],
+        'skill_ailive',
+        nextHlc
+      ),
+    },
+
+    page_skill_release_gate: {
+      id: 'page_skill_release_gate',
+      title: 'Folio — Pre-Cutover Runtime & Diff Verification Standard',
+      icon: '⚡',
+      cover: null,
+      parentId: 'page_proj_folio_rollout',
+      pageType: 'page',
+      objectType: 'skill',
+      objectProperties: {
+        description: 'Zero-trust runtime & diff check before promoting any agent proposal to live pages.',
+        files: 'deploy/pack.py',
+      },
+      skillEnabled: false,
+      skillUses: 14,
+      skillDescription: 'Zero-trust runtime & diff check before promoting any agent proposal to live pages.',
+      skillDatabaseId: 'page_roadmap',
+      viewCount: 19,
+      isFavorite: false,
+      isTrashed: false,
+      mcpExposed: true,
+      mcpConsentHlc: nextHlc(),
+      tags: ['Skill', 'Verification'],
+      style: { font: 'sans', smallText: false, fullWidth: false },
+      order: pageOrder[15],
+      createdAt: SEED_TS + 8900,
+      updatedAt: SEED_TS + 9600,
+      hlc: nextHlc(),
+      blocks: makeBlocks(
+        [
+          {
+            type: 'paragraph',
+            content:
+              'Runs unit tests, build checks, and before/after block diff inspection prior to applying any connected-agent mutation.',
+          },
+          {
+            type: 'todo',
+            content: 'Verify unit test suite passes cleanly before staging diff',
+            checked: true,
+          },
+          {
+            type: 'todo',
+            content: 'Attach commit SHA or resolved decision thread to status claim',
+            checked: true,
+          },
+        ],
+        'skill_gate',
+        nextHlc
+      ),
+    },
+
+    rowpage_page_decision_ledger_dl_1: {
+      id: 'rowpage_page_decision_ledger_dl_1',
+      title: 'DEFECT-OWN-1 - Can your own officer defect during active siege?',
+      icon: '🛡️',
+      cover: null,
+      parentId: 'page_decision_ledger',
+      pageType: 'page',
+      isDatabaseRowPage: true,
+      sourceDatabasePageId: 'page_decision_ledger',
+      sourceRowId: 'dl_1',
+      isFavorite: false,
+      isTrashed: false,
+      mcpExposed: true,
+      mcpConsentHlc: nextHlc(),
+      tags: ['Decisions', 'Military'],
+      style: { font: 'sans', smallText: true, fullWidth: true },
+      order: 'A',
+      createdAt: SEED_TS + 8650,
+      updatedAt: SEED_TS + 9810,
+      hlc: nextHlc(),
+      blocks: makeBlocks(
+        [
+          {
+            type: 'heading2',
+            content: 'Engine & gameplay context',
+          },
+          {
+            type: 'paragraph',
+            content:
+              'During active station sieges, enemy counter-intelligence can flip NPC moles, while player-hired bridge officers currently lack an explicit loyalty ledger in [[Folio Continuity Rollout]].',
+          },
+          {
+            type: 'bulleted_list',
+            content: 'Option A (Recommended): Keep player-owned officers immune to unscripted defection until the loyalty ledger lands.',
+          },
+          {
+            type: 'bulleted_list',
+            content: 'Option B: Allow defection only when unpaid wage arrears exceed 3 cycles.',
+          },
+          {
+            type: 'todo',
+            content: 'Confirm ruling with Ken before enabling siege mole events',
+            checked: false,
+          },
+        ],
+        'row_dl1',
+        nextHlc
+      ),
+    },
+
+    rowpage_page_decision_ledger_dl_3: {
+      id: 'rowpage_page_decision_ledger_dl_3',
+      title:
+        "COUNCIL-BUILD-1 funding: X4 gives NPC factions no money account - how should a realm's own council pay for the ships and station expansions it orders?",
+      icon: '🏛️',
+      cover: null,
+      parentId: 'page_decision_ledger',
+      pageType: 'page',
+      isDatabaseRowPage: true,
+      sourceDatabasePageId: 'page_decision_ledger',
+      sourceRowId: 'dl_3',
+      isFavorite: false,
+      isTrashed: false,
+      mcpExposed: true,
+      mcpConsentHlc: nextHlc(),
+      tags: ['Decisions', 'Economy'],
+      style: { font: 'sans', smallText: true, fullWidth: true },
+      order: 'C',
+      createdAt: SEED_TS + 8660,
+      updatedAt: SEED_TS + 9820,
+      hlc: nextHlc(),
+      blocks: makeBlocks(
+        [
+          {
+            type: 'heading2',
+            content: 'Vanilla X4 faction credit constraint',
+          },
+          {
+            type: 'paragraph',
+            content:
+              'Vanilla X4 NPC factions have infinite engine credits and are throttled strictly by shipyard hull bays and ware storage. Ordering council commissions without a real account risks free-ship inflation.',
+          },
+          {
+            type: 'callout',
+            icon: '⚖️',
+            content:
+              'Proposed mechanism: Maintain a real AiLive realm treasury ledger funded by trade tariffs and sector tax events, capped by physical shipyard hull slots. Linked to [[AiLive - Decision ledger: questions waiting on Ken]].',
+          },
+          {
+            type: 'todo',
+            content: 'Verify sector tariff event hooks in Lua/MD bridge',
+            checked: true,
+          },
+          {
+            type: 'todo',
+            content: 'Record Ken’s ruling on deficit borrowing vs strict cash-on-hand',
+            checked: false,
+          },
+        ],
+        'row_dl3',
+        nextHlc
+      ),
     },
   };
 

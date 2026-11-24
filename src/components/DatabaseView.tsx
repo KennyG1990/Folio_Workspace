@@ -1,29 +1,50 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
+  ArrowDownAZ,
+  ArrowLeftToLine,
+  ArrowRightToLine,
+  ArrowUpAZ,
   ArrowUpDown,
   BarChart3,
   Calculator,
   CalendarRange,
+  ChevronsRight,
   Columns2,
   Columns3,
+  Copy,
+  Eye,
+  EyeOff,
+  Filter,
+  Globe,
+  GripVertical,
   LayoutGrid,
   Link2,
   List as ListIcon,
   Maximize2,
+  MessageSquare,
+  MoreHorizontal,
+  PanelRight,
+  Pin,
   Plus,
+  RefreshCw,
   Search,
+  Smile,
   Sparkles,
+  Star,
   Table2,
   Trash2,
   Upload,
-  X,
+  WrapText,
   Zap,
 } from 'lucide-react';
 import type {
   ButtonAutomationSpec,
+  ColumnCalculationType,
   DatabaseAutomationRule,
   DatabaseCanvasConfig,
   DatabaseProperty,
+  DatabasePropertyType,
   DatabaseRow,
   DatabaseSnapshotRecord,
   DatabaseViewType,
@@ -45,19 +66,60 @@ import {
 import { formatCanvasValue, generateDefaultCanvasConfig } from '../lib/dataCanvas';
 import { DatabaseCanvasView } from './DatabaseCanvasView';
 import { CategorySelectPopover } from './CategorySelectPopover';
-import { CATEGORY_COLOR_THEMES, resolveCategoryColorKey } from '../lib/notionOverhaul';
+import {
+  CATEGORY_COLOR_THEMES,
+  computeColumnCalculation,
+  formatNotionRelativeTime,
+  resolveCategoryColorKey,
+} from '../lib/notionOverhaul';
+import {
+  DATABASE_FILTER_OPERATOR_LABELS,
+  ensureDefaultSavedViews,
+  evaluateSavedDatabaseView,
+  getDefaultOperatorsForProperty,
+} from '../lib/betterThanNotion';
+import type {
+  DatabaseFilterOperator,
+  DatabaseFilterRule,
+  DatabaseSavedView,
+  DatabaseSortRule,
+} from '../types/notion';
 
 interface DatabaseViewProps {
   database: NotionDatabase;
   allPages?: Record<string, NotionPage>;
   readOnly?: boolean;
+  authorName?: string;
   onAddRow: (initialProps?: Record<string, PropertyValue>) => string;
   onUpdateRow: (rowId: string, propId: string, value: PropertyValue) => void;
   onDeleteRow: (rowId: string) => void;
+  onDuplicateRow?: (rowId: string) => string | void;
+  onUpdateRowMeta?: (
+    rowId: string,
+    patch: Partial<Pick<DatabaseRow, 'isFavorite' | 'icon' | 'notes' | 'comments' | 'cover'>>
+  ) => void;
   onAddProperty: (prop: Omit<DatabaseProperty, 'id'>) => void;
   onUpdateProperty?: (propId: string, patch: Partial<Omit<DatabaseProperty, 'id'>>) => void;
+  onDeleteProperty?: (propId: string) => void;
+  onDuplicateProperty?: (propId: string) => void;
+  onInsertPropertyRelative?: (
+    anchorPropId: string,
+    direction: 'left' | 'right',
+    propSpec?: Partial<Omit<DatabaseProperty, 'id'>>
+  ) => void;
   onUpdateDatabaseMeta?: (
-    patch: Partial<Pick<NotionDatabase, 'defaultView' | 'canvasConfig' | 'snapshots' | 'automations'>>
+    patch: Partial<
+      Pick<
+        NotionDatabase,
+        | 'defaultView'
+        | 'groupByPropertyId'
+        | 'canvasConfig'
+        | 'snapshots'
+        | 'automations'
+        | 'savedViews'
+        | 'activeViewId'
+      >
+    >
   ) => void;
   onImportCsv?: (csvText: string) => number;
   onExecuteButton?: (
@@ -66,6 +128,8 @@ interface DatabaseViewProps {
   ) => { matched: boolean; executedCount: number; summary: string };
   onBulkGenerateRows?: (count?: number) => number;
   onNavigatePage?: (pageId: string) => void;
+  onEnsureRowPage?: (rowId: string) => string | null;
+  renderRowPageEditor?: (rowPageId: string) => React.ReactNode;
 }
 
 const STATUS_DOT_TEXT: Record<string, string> = {
@@ -75,26 +139,87 @@ const STATUS_DOT_TEXT: Record<string, string> = {
   Shipped: 'text-emerald-700 dark:text-emerald-400',
 };
 
+const ROW_ICON_CYCLE = ['📄', '📋', '⚡', '🧭', '🗂️', '📌', '🧪'];
+
+function getPropertyGlyph(type: DatabasePropertyType, name?: string): string {
+  if (name === 'Ref') return '№';
+  switch (type) {
+    case 'title':
+      return 'Aa';
+    case 'checkbox':
+      return '☑';
+    case 'select':
+    case 'status':
+      return '▾';
+    case 'date':
+      return '📅';
+    case 'number':
+    case 'rollup':
+      return '#';
+    case 'url':
+    case 'relation':
+      return '🔗';
+    case 'formula':
+      return 'Σ';
+    default:
+      return '≡';
+  }
+}
+
+function formatReadableDate(isoStr: string): string {
+  if (!isoStr) return '';
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoStr.trim());
+  if (!m) return isoStr;
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0));
+  if (Number.isNaN(dt.getTime())) return isoStr;
+  return new Intl.DateTimeFormat('en-US', {
+    month: 'long',
+    day: 'numeric',
+    year: 'numeric',
+    timeZone: 'UTC',
+  }).format(dt);
+}
+
 export function DatabaseView({
   database,
   allPages,
   readOnly = false,
+  authorName = 'Ken Smith',
   onAddRow,
   onUpdateRow,
   onDeleteRow,
+  onDuplicateRow,
+  onUpdateRowMeta,
   onAddProperty,
   onUpdateProperty,
+  onDeleteProperty,
+  onDuplicateProperty,
+  onInsertPropertyRelative,
   onUpdateDatabaseMeta,
   onImportCsv,
   onExecuteButton,
   onBulkGenerateRows,
   onNavigatePage,
+  onEnsureRowPage,
+  renderRowPageEditor,
 }: DatabaseViewProps) {
-  const [view, setView] = useState<DatabaseViewType>(database.defaultView || 'table');
+  const savedViews = useMemo(() => ensureDefaultSavedViews(database), [database]);
+  const initialActiveSavedView =
+    savedViews.find((sv) => sv.id === database.activeViewId) ?? savedViews[0];
+
+  const [activeSavedViewId, setActiveSavedViewId] = useState<string>(initialActiveSavedView.id);
+  const [view, setView] = useState<DatabaseViewType>(
+    initialActiveSavedView.layout || database.defaultView || 'table'
+  );
   const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<string>('ALL');
-  const [sortBy, setSortBy] = useState<string>('order');
+  const [showFilterBuilder, setShowFilterBuilder] = useState(false);
+  const [showSortBuilder, setShowSortBuilder] = useState(false);
+  const [showNewViewPrompt, setShowNewViewPrompt] = useState(false);
+  const [newViewName, setNewViewName] = useState('');
   const [peekRowId, setPeekRowId] = useState<string | null>(null);
+  const [peekExpanded, setPeekExpanded] = useState(false);
+  const [selectedRowIds, setSelectedRowIds] = useState<Record<string, boolean>>({});
+  const [commentDraft, setCommentDraft] = useState('');
   const [showAddCol, setShowAddCol] = useState(false);
   const [newColName, setNewColName] = useState('');
   const [newColType, setNewColType] = useState<DatabaseProperty['type']>('select');
@@ -110,13 +235,61 @@ export function DatabaseView({
   const [autoTargetPropId, setAutoTargetPropId] = useState<string>('');
   const [autoTargetValue, setAutoTargetValue] = useState<string>('@qa-lead');
   const [csvNotice, setCsvNotice] = useState<string | null>(null);
+
+  // Column header property menu state
+  const [colMenuState, setColMenuState] = useState<{
+    propId: string;
+    top: number;
+    left: number;
+    subPanel: 'none' | 'type' | 'calc';
+  } | null>(null);
+
+  // Row context menu state
+  const [rowMenuState, setRowMenuState] = useState<{
+    rowId: string;
+    top: number;
+    left: number;
+    query: string;
+  } | null>(null);
+
   const csvInputRef = useRef<HTMLInputElement>(null);
+  const colMenuRef = useRef<HTMLDivElement | null>(null);
+  const rowMenuRef = useRef<HTMLDivElement | null>(null);
+  const commentInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    setView(database.defaultView || 'table');
-    setStatusFilter('ALL');
+    const nextViews = ensureDefaultSavedViews(database);
+    const chosen = nextViews.find((sv) => sv.id === database.activeViewId) ?? nextViews[0];
+    setActiveSavedViewId(chosen.id);
+    setView(chosen.layout || database.defaultView || 'table');
     setTableScrollTop(0);
-  }, [database.id, database.defaultView]);
+    setPeekRowId(null);
+    setShowFilterBuilder(false);
+    setShowSortBuilder(false);
+  }, [database.id]);
+
+  // Dismiss portaled column / row menus on outside click or Escape
+  useEffect(() => {
+    if (!colMenuState && !rowMenuState) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (colMenuRef.current?.contains(t) || rowMenuRef.current?.contains(t)) return;
+      setColMenuState(null);
+      setRowMenuState(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setColMenuState(null);
+        setRowMenuState(null);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [colMenuState, rowMenuState]);
 
   const stealthMode = Boolean(database.canvasConfig?.stealthMode);
 
@@ -125,35 +298,121 @@ export function DatabaseView({
     [database.properties]
   );
 
+  const visibleProperties = useMemo(
+    () => database.properties.filter((p) => p.type === 'title' || !p.hidden),
+    [database.properties]
+  );
+
+  const hiddenProperties = useMemo(
+    () => database.properties.filter((p) => p.type !== 'title' && Boolean(p.hidden)),
+    [database.properties]
+  );
+
+  const activeSavedView: DatabaseSavedView = useMemo(
+    () =>
+      savedViews.find((sv) => sv.id === activeSavedViewId) ??
+      savedViews.find((sv) => sv.id === database.activeViewId) ??
+      savedViews[0],
+    [activeSavedViewId, database.activeViewId, savedViews]
+  );
+
   const statusProp = useMemo(
     () =>
-      database.properties.find((p) => p.id === database.groupByPropertyId) ??
-      database.properties.find((p) => p.type === 'status' || p.type === 'select'),
-    [database.groupByPropertyId, database.properties]
+      database.properties.find(
+        (p) => p.id === (activeSavedView.groupByPropertyId ?? database.groupByPropertyId)
+      ) ?? database.properties.find((p) => p.type === 'status' || p.type === 'select'),
+    [activeSavedView.groupByPropertyId, database.groupByPropertyId, database.properties]
+  );
+
+  const persistUpdatedSavedView = useCallback(
+    (updater: (current: DatabaseSavedView) => DatabaseSavedView) => {
+      const updated = updater(activeSavedView);
+      const nextViews = savedViews.map((sv) => (sv.id === activeSavedView.id ? updated : sv));
+      onUpdateDatabaseMeta?.({
+        savedViews: nextViews,
+        activeViewId: updated.id,
+        defaultView: updated.layout,
+        ...(updated.groupByPropertyId ? { groupByPropertyId: updated.groupByPropertyId } : {}),
+      });
+    },
+    [activeSavedView, onUpdateDatabaseMeta, savedViews]
+  );
+
+  const selectSavedView = useCallback(
+    (sv: DatabaseSavedView) => {
+      setActiveSavedViewId(sv.id);
+      setView(sv.layout);
+      onUpdateDatabaseMeta?.({
+        savedViews,
+        activeViewId: sv.id,
+        defaultView: sv.layout,
+        ...(sv.groupByPropertyId ? { groupByPropertyId: sv.groupByPropertyId } : {}),
+      });
+    },
+    [onUpdateDatabaseMeta, savedViews]
+  );
+
+  const canvasActiveGroupFilter = useMemo(() => {
+    if (!statusProp) return 'all';
+    const match = activeSavedView.filters.find(
+      (f) => f.propId === statusProp.id && f.operator === 'equals'
+    );
+    return match?.value || 'all';
+  }, [activeSavedView.filters, statusProp]);
+
+  const applyCanvasGroupFilter = useCallback(
+    (groupValue: string) => {
+      if (!statusProp) return;
+      persistUpdatedSavedView((cur) => {
+        const rest = cur.filters.filter(
+          (f) => !(f.propId === statusProp.id && f.id === 'flt_canvas_group')
+        );
+        if (!groupValue || groupValue === 'all') {
+          return {
+            ...cur,
+            filters: cur.filters.filter(
+              (f) => !(f.propId === statusProp.id && f.operator === 'equals')
+            ),
+          };
+        }
+        return {
+          ...cur,
+          filters: [
+            ...rest.filter((f) => !(f.propId === statusProp.id && f.operator === 'equals')),
+            {
+              id: 'flt_canvas_group',
+              propId: statusProp.id,
+              operator: 'equals',
+              value: groupValue,
+            },
+          ],
+        };
+      });
+    },
+    [persistUpdatedSavedView, statusProp]
   );
 
   const allRows = useMemo(() => getOrderedRows(database), [database]);
 
-  const filteredRows = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const list = allRows.filter((row) => {
-      if (statusFilter !== 'ALL' && statusProp) {
-        if (String(row.properties[statusProp.id] ?? '') !== statusFilter) return false;
-      }
-      if (!q) return true;
-      return Object.values(row.properties).some((v) =>
-        String(v ?? '').toLowerCase().includes(q)
-      );
-    });
-
-    if (sortBy === 'order') return list;
-    return [...list].sort((a, b) => {
-      const av = a.properties[sortBy] ?? '';
-      const bv = b.properties[sortBy] ?? '';
-      if (typeof av === 'number' && typeof bv === 'number') return bv - av;
-      return String(av).localeCompare(String(bv));
-    });
-  }, [allRows, searchQuery, sortBy, statusFilter, statusProp]);
+  const filteredRows = useMemo(
+    () =>
+      evaluateSavedDatabaseView({
+        rows: allRows,
+        properties: database.properties,
+        filters: activeSavedView.filters,
+        filterConjunction: activeSavedView.filterConjunction,
+        sorts: activeSavedView.sorts,
+        searchQuery,
+      }),
+    [
+      activeSavedView.filterConjunction,
+      activeSavedView.filters,
+      activeSavedView.sorts,
+      allRows,
+      database.properties,
+      searchQuery,
+    ]
+  );
 
   const dateProp = useMemo(
     () => database.properties.find((p) => p.type === 'date') ?? null,
@@ -180,6 +439,38 @@ export function DatabaseView({
   );
 
   const peekRow = peekRowId ? database.rows[peekRowId] : null;
+
+  useEffect(() => {
+    if (!peekRowId || readOnly || !onEnsureRowPage) return;
+    const row = database.rows[peekRowId];
+    if (!row || row.deleted) return;
+    if (!row.pageId || (allPages && !allPages[row.pageId])) {
+      onEnsureRowPage(peekRowId);
+    }
+  }, [allPages, database.rows, onEnsureRowPage, peekRowId, readOnly]);
+  const activeColProp = colMenuState
+    ? database.properties.find((p) => p.id === colMenuState.propId) ?? null
+    : null;
+  const activeMenuRow = rowMenuState ? database.rows[rowMenuState.rowId] ?? null : null;
+
+  const openColumnMenu = useCallback((propId: string, anchorEl: HTMLElement) => {
+    const rect = anchorEl.getBoundingClientRect();
+    const menuW = 240;
+    const left = Math.max(12, Math.min(rect.left, window.innerWidth - menuW - 12));
+    const top = Math.min(rect.bottom + 4, window.innerHeight - 420);
+    setRowMenuState(null);
+    setColMenuState((prev) =>
+      prev?.propId === propId ? null : { propId, top: Math.max(12, top), left, subPanel: 'none' }
+    );
+  }, []);
+
+  const openRowMenu = useCallback((rowId: string, clientX: number, clientY: number) => {
+    const menuW = 252;
+    const left = Math.max(12, Math.min(clientX, window.innerWidth - menuW - 12));
+    const top = Math.max(12, Math.min(clientY, window.innerHeight - 360));
+    setColMenuState(null);
+    setRowMenuState({ rowId, top, left, query: '' });
+  }, []);
 
   const handleCreateProperty = (e: React.FormEvent) => {
     e.preventDefault();
@@ -235,8 +526,13 @@ export function DatabaseView({
     setShowAddCol(false);
   };
 
-  const renderCellEditor = (row: DatabaseRow, prop: DatabaseProperty) => {
+  const renderCellEditor = (
+    row: DatabaseRow,
+    prop: DatabaseProperty,
+    opts?: { inSidePeek?: boolean }
+  ) => {
     const val = row.properties[prop.id];
+    const inSidePeek = Boolean(opts?.inSidePeek);
 
     if (prop.type === 'relation') {
       const rel = resolveRelatedRows(prop, row, allPages ?? {});
@@ -245,7 +541,7 @@ export function DatabaseView({
       return (
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
           {rel.rows.length === 0 ? (
-            <span className="text-[#9B9A97]">—</span>
+            <span className="text-[#9B9A97]">{inSidePeek ? 'Empty' : '—'}</span>
           ) : (
             rel.rows.map((linkedRow, idx) => (
               <React.Fragment key={linkedRow.id}>
@@ -303,7 +599,9 @@ export function DatabaseView({
       return (
         <span
           title={`Rollup (${prop.rollupAggregation ?? 'count'})`}
-          className="block text-right font-mono text-[12.5px] font-medium tabular-nums text-[#2383E2] dark:text-[#7EB9F0]"
+          className={`block font-mono text-[12.5px] font-medium tabular-nums text-[#2383E2] dark:text-[#7EB9F0] ${
+            inSidePeek ? 'text-left' : 'text-right'
+          }`}
         >
           {roll.formatted}
         </span>
@@ -391,13 +689,13 @@ export function DatabaseView({
       const strVal = String(val ?? '');
       return (
         <CategorySelectPopover
-          ariaLabel={`${prop.name} for ${String(row.properties[titleProp?.id] ?? row.id)}`}
+          ariaLabel={`${prop.name} for ${String(row.properties[titleProp?.id] ?? row.id)}${inSidePeek ? ' (side peek)' : ''}`}
           value={strVal}
           options={prop.options ?? ['Backlog', 'In Progress', 'Shipped']}
           optionColors={prop.optionColors}
           readOnly={readOnly}
           placeholder="Empty"
-          testIdPrefix={`db-cat-${row.id}-${prop.id}`}
+          testIdPrefix={inSidePeek ? `peek-cat-${row.id}-${prop.id}` : `db-cat-${row.id}-${prop.id}`}
           onChange={(nextVal) => onUpdateRow(row.id, prop.id, nextVal)}
           onUpdateOptions={
             onUpdateProperty
@@ -417,17 +715,17 @@ export function DatabaseView({
       if (readOnly) {
         return (
           <span className="text-[12.5px] tabular-nums text-[#5A5852] dark:text-[#C8C7C3]">
-            {rawStr || ''}
+            {formatReadableDate(rawStr) || (inSidePeek ? 'Empty' : '')}
           </span>
         );
       }
       return (
         <input
           type="date"
-          aria-label={`${prop.name} for ${String(row.properties[titleProp?.id] ?? row.id)}`}
+          aria-label={`${prop.name} for ${String(row.properties[titleProp?.id] ?? row.id)}${inSidePeek ? ' (side peek)' : ''}`}
           value={rawStr}
           onChange={(e) => onUpdateRow(row.id, prop.id, e.target.value)}
-          className="w-full bg-transparent text-[12.5px] tabular-nums text-[#5A5852] outline-none dark:text-[#C8C7C3]"
+          className="w-full bg-transparent text-[12.5px] tabular-nums text-[#37352F] outline-none dark:text-[#E6E5E1]"
         />
       );
     }
@@ -435,7 +733,11 @@ export function DatabaseView({
     if (prop.type === 'number') {
       if (readOnly) {
         return (
-          <span className="block text-right font-mono text-[12.5px] tabular-nums text-[#37352F] dark:text-[#E6E5E1]">
+          <span
+            className={`block font-mono text-[12.5px] tabular-nums text-[#37352F] dark:text-[#E6E5E1] ${
+              inSidePeek ? 'text-left' : 'text-right'
+            }`}
+          >
             {typeof val === 'number' ? val : Number(val || 0)}
           </span>
         );
@@ -443,24 +745,134 @@ export function DatabaseView({
       return (
         <input
           type="number"
-          aria-label={`${prop.name} for ${String(row.properties[titleProp?.id] ?? row.id)}`}
+          aria-label={`${prop.name} for ${String(row.properties[titleProp?.id] ?? row.id)}${inSidePeek ? ' (side peek)' : ''}`}
           value={typeof val === 'number' ? val : Number(val || 0)}
           onChange={(e) => onUpdateRow(row.id, prop.id, Number(e.target.value))}
-          className="w-full bg-transparent text-right font-mono text-[12.5px] tabular-nums text-[#37352F] outline-none dark:text-[#E6E5E1]"
+          className={`w-full bg-transparent font-mono text-[12.5px] tabular-nums text-[#37352F] outline-none dark:text-[#E6E5E1] ${
+            inSidePeek ? 'text-left' : 'text-right'
+          }`}
         />
+      );
+    }
+
+    const strVal = String(val ?? '');
+
+    if (inSidePeek) {
+      if (readOnly) {
+        return (
+          <div className="text-[12.5px] leading-relaxed text-[#37352F] dark:text-[#E6E5E1]">
+            {strVal || <span className="text-[#9B9A97]">Empty</span>}
+          </div>
+        );
+      }
+      const estimatedRows = Math.max(1, Math.min(6, Math.ceil(strVal.length / 68)));
+      return (
+        <textarea
+          rows={estimatedRows}
+          aria-label={`${prop.name} for ${String(row.properties[titleProp?.id] ?? row.id)} (side peek)`}
+          value={strVal}
+          placeholder="Empty"
+          onChange={(e) => onUpdateRow(row.id, prop.id, e.target.value)}
+          className="w-full resize-none bg-transparent text-[12.5px] leading-relaxed text-[#37352F] outline-none placeholder:text-[#9B9A97] dark:text-[#E6E5E1] dark:placeholder:text-[#6E6D69]"
+        />
+      );
+    }
+
+    if (prop.type === 'title') {
+      const isRowOpen = peekRowId === row.id;
+      const isChecked = Boolean(selectedRowIds[row.id]);
+      return (
+        <div className="flex items-center gap-1.5">
+          {!readOnly && (
+            <div className="hidden shrink-0 items-center gap-0.5 text-[#9B9A97] group-hover:flex">
+              <button
+                type="button"
+                aria-label={`Insert row below ${strVal || 'item'}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onAddRow();
+                }}
+                className="flex h-4 w-4 items-center justify-center rounded hover:bg-black/[0.06] hover:text-[#37352F] dark:hover:bg-white/[0.08] dark:hover:text-white"
+              >
+                <Plus className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                data-testid={`db-row-menu-btn-${row.id}`}
+                aria-label={`Row actions for ${strVal || 'item'}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const r = e.currentTarget.getBoundingClientRect();
+                  openRowMenu(row.id, r.left, r.bottom + 4);
+                }}
+                className="flex h-4 w-4 items-center justify-center rounded hover:bg-black/[0.06] hover:text-[#37352F] dark:hover:bg-white/[0.08] dark:hover:text-white"
+              >
+                <GripVertical className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+
+          <input
+            type="checkbox"
+            aria-label={`Select row ${strVal || row.id}`}
+            checked={isChecked}
+            onChange={(e) =>
+              setSelectedRowIds((prev) => ({ ...prev, [row.id]: e.target.checked }))
+            }
+            className={`h-3.5 w-3.5 shrink-0 rounded accent-[#2383E2] transition-opacity ${
+              isChecked ? 'opacity-100' : 'opacity-0 group-hover:opacity-80'
+            }`}
+          />
+
+          <span className="shrink-0 text-[13px] leading-none opacity-85">
+            {row.icon || '📄'}
+          </span>
+
+          {readOnly ? (
+            <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-[#37352F] dark:text-[#F1F1EF]">
+              {strVal}
+            </span>
+          ) : (
+            <input
+              type="text"
+              aria-label={`${prop.name} for ${strVal || row.id}`}
+              value={strVal}
+              onChange={(e) => onUpdateRow(row.id, prop.id, e.target.value)}
+              className={`min-w-0 flex-1 bg-transparent text-[12.5px] font-medium text-[#37352F] outline-none dark:text-[#F1F1EF] ${
+                prop.wrap ? '' : 'truncate'
+              }`}
+            />
+          )}
+
+          <button
+            type="button"
+            data-testid={`db-open-row-btn-${row.id}`}
+            aria-label={`${isRowOpen ? 'Close' : 'Open'} ${strVal || 'item'} in side peek`}
+            onClick={(e) => {
+              e.stopPropagation();
+              setPeekRowId((cur) => (cur === row.id ? null : row.id));
+            }}
+            className={`inline-flex h-5 shrink-0 items-center gap-1 rounded border px-1.5 text-[10px] font-semibold tracking-wide transition-opacity ${
+              isRowOpen
+                ? 'border-[#2383E2]/45 bg-[#2383E2]/[0.12] text-[#2383E2] opacity-100 dark:border-[#6CB2F7]/40 dark:text-[#6CB2F7]'
+                : 'border-black/[0.12] bg-white text-[#5A5852] opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-black/[0.04] hover:text-[#37352F] dark:border-white/[0.15] dark:bg-[#262626] dark:text-[#D4D3CF] dark:hover:text-white'
+            }`}
+          >
+            <PanelRight className="h-3 w-3" />
+            <span>{isRowOpen ? 'CLOSE' : 'OPEN'}</span>
+          </button>
+        </div>
       );
     }
 
     if (readOnly) {
       return (
         <span
-          className={`block truncate text-[12.5px] ${
-            prop.type === 'title'
-              ? 'font-medium text-[#37352F] dark:text-[#F1F1EF]'
-              : 'text-[#5A5852] dark:text-[#C8C7C3]'
+          className={`block text-[12.5px] text-[#5A5852] dark:text-[#C8C7C3] ${
+            prop.wrap ? 'whitespace-normal' : 'truncate'
           }`}
         >
-          {String(val ?? '') || ''}
+          {strVal}
         </span>
       );
     }
@@ -469,1078 +881,2211 @@ export function DatabaseView({
       <input
         type="text"
         aria-label={`${prop.name} for ${String(row.properties[titleProp?.id] ?? row.id)}`}
-        value={String(val ?? '')}
+        value={strVal}
         onChange={(e) => onUpdateRow(row.id, prop.id, e.target.value)}
-        className={`w-full bg-transparent text-[12.5px] outline-none ${
-          prop.type === 'title'
-            ? 'font-medium text-[#37352F] dark:text-[#F1F1EF]'
-            : 'text-[#5A5852] dark:text-[#C8C7C3]'
+        className={`w-full bg-transparent text-[12.5px] text-[#5A5852] outline-none dark:text-[#C8C7C3] ${
+          prop.wrap ? '' : 'truncate'
         }`}
       />
     );
   };
 
-  return (
-    <section aria-label={`${database.title} database`} className="pt-2">
-      {/* Quiet Notion View Bar + Controls */}
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.07] pb-1.5 dark:border-white/[0.08]">
-        <div
-          role="tablist"
-          aria-label="Database views"
-          className="flex flex-wrap items-center gap-0.5"
-        >
-          {(
-            [
-              { id: 'table', label: 'Default view', icon: <Table2 className="h-3.5 w-3.5" /> },
-              { id: 'board', label: 'Board', icon: <Columns3 className="h-3.5 w-3.5" /> },
-              { id: 'list', label: 'List', icon: <ListIcon className="h-3.5 w-3.5" /> },
-              { id: 'gallery', label: 'Gallery', icon: <LayoutGrid className="h-3.5 w-3.5" /> },
-              { id: 'timeline', label: 'Timeline', icon: <CalendarRange className="h-3.5 w-3.5" /> },
-              { id: 'canvas', label: 'Canvas', icon: <BarChart3 className="h-3.5 w-3.5" /> },
-              { id: 'split', label: 'Sheet + Canvas', icon: <Columns2 className="h-3.5 w-3.5" /> },
-            ] as const
-          ).map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              data-testid={`db-view-tab-${tab.id}`}
-              aria-selected={view === tab.id}
-              onClick={() => {
-                setView(tab.id);
-                onUpdateDatabaseMeta?.({ defaultView: tab.id });
-              }}
-              className={`flex items-center gap-1.5 rounded px-2 py-1 text-[12px] font-medium whitespace-nowrap shrink-0 transition-colors ${
-                view === tab.id
-                  ? 'bg-black/[0.06] text-[#37352F] dark:bg-white/[0.09] dark:text-[#F1F1EF]'
-                  : 'text-[#787774] hover:bg-black/[0.035] hover:text-[#37352F] dark:text-[#8E8D89] dark:hover:bg-white/[0.05] dark:hover:text-[#E6E5E1]'
-              }`}
-            >
-              {tab.icon}
-              {tab.label}
-            </button>
-          ))}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1">
-          <div className="relative flex items-center">
-            <Search className="pointer-events-none absolute left-2 h-3.5 w-3.5 text-[#9B9A97]" />
-            <input
-              type="search"
-              aria-label="Filter database rows"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search..."
-              className="h-6.5 w-28 rounded bg-transparent pl-7 pr-2 text-[12px] text-[#37352F] outline-none transition-all placeholder:text-[#9B9A97] focus:w-40 focus:bg-black/[0.04] dark:text-[#E6E5E1] dark:focus:bg-white/[0.06]"
-            />
-          </div>
-
-          {statusProp?.options && (
-            <select
-              aria-label="Filter by status"
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-              className="h-6.5 cursor-pointer rounded bg-transparent px-1.5 text-[12px] text-[#787774] outline-none hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
-            >
-              <option value="ALL" className="bg-white dark:bg-[#252525]">Filter</option>
-              {statusProp.options.map((opt) => (
-                <option key={opt} value={opt} className="bg-white dark:bg-[#252525]">
-                  {opt}
-                </option>
-              ))}
-            </select>
-          )}
-
-          <div className="flex items-center gap-0.5 rounded px-1.5 hover:bg-black/[0.04] dark:hover:bg-white/[0.06]">
-            <ArrowUpDown className="h-3 w-3 text-[#787774]" />
-            <select
-              aria-label="Sort database rows"
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value)}
-              className="h-6.5 cursor-pointer bg-transparent text-[12px] text-[#787774] outline-none hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white"
-            >
-              <option value="order" className="bg-white dark:bg-[#252525]">Sort</option>
-              {database.properties.map((p) => (
-                <option key={p.id} value={p.id} className="bg-white dark:bg-[#252525]">
-                  {p.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {!readOnly && onUpdateDatabaseMeta && (
-            <button
-              type="button"
-              data-testid="db-automations-btn"
-              aria-expanded={showAutomations}
-              title="Database automations"
-              onClick={() => {
-                if (!autoTriggerPropId) {
-                  const defaultTrigger =
-                    statusProp?.id || database.properties[0]?.id || '';
-                  setAutoTriggerPropId(defaultTrigger);
-                }
-                if (!autoTargetPropId) {
-                  const nonTrigger = database.properties.find(
-                    (p) => p.id !== (statusProp?.id || '') && p.type !== 'title'
-                  );
-                  setAutoTargetPropId(nonTrigger?.id || database.properties[0]?.id || '');
-                }
-                setShowAutomations((prev) => !prev);
-              }}
-              className="inline-flex h-6.5 items-center gap-1 rounded px-1.5 text-[12px] text-[#787774] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
-            >
-              <Zap className="h-3.5 w-3.5" />
-              <span className="hidden 2xl:inline">Automations</span>
-            </button>
-          )}
-
-          {view === 'table' && (
-            <button
-              type="button"
-              data-testid="convert-to-canvas-btn"
-              title="Convert to Canvas"
-              onClick={() => {
-                const nextCfg = database.canvasConfig ?? generateDefaultCanvasConfig(database);
-                onUpdateDatabaseMeta?.({ canvasConfig: nextCfg, defaultView: 'split' });
-                setView('split');
-              }}
-              className="inline-flex h-6.5 items-center gap-1 rounded px-1.5 text-[12px] text-[#787774] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              <span className="hidden 2xl:inline">Canvas</span>
-            </button>
-          )}
-
-          {!readOnly && onImportCsv && (
-            <>
-              <input
-                ref={csvInputRef}
-                type="file"
-                accept=".csv,text/csv"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (!file) return;
-                  const reader = new FileReader();
-                  reader.onload = () => {
-                    const text = typeof reader.result === 'string' ? reader.result : '';
-                    const added = onImportCsv(text);
-                    setCsvNotice(
-                      added > 0
-                        ? `Imported ${added} row${added === 1 ? '' : 's'} from ${file.name}.`
-                        : `No rows found in ${file.name}.`
-                    );
-                  };
-                  reader.readAsText(file);
-                  e.target.value = '';
-                }}
-              />
-              <button
-                type="button"
-                data-testid="db-import-csv-btn"
-                title="Import CSV"
-                onClick={() => csvInputRef.current?.click()}
-                className="inline-flex h-6.5 items-center gap-1 rounded px-1.5 text-[12px] text-[#787774] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
-              >
-                <Upload className="h-3.5 w-3.5" />
-                <span className="hidden 2xl:inline">CSV</span>
-              </button>
-            </>
-          )}
-
-          {!readOnly && onBulkGenerateRows && (
-            <button
-              type="button"
-              data-testid="db-generate-10k-btn"
-              title="Generate 10k benchmark rows"
-              onClick={() => {
-                const added = onBulkGenerateRows(10000);
-                setCsvNotice(
-                  `Generated ${added.toLocaleString()} rows — virtualized table window active.`
-                );
-              }}
-              className="inline-flex h-6.5 items-center gap-1 rounded px-1.5 text-[11.5px] text-[#787774] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
-            >
-              10k
-            </button>
-          )}
-
-          {!readOnly && (
-            <button
-              type="button"
-              onClick={() => {
-                const id = onAddRow();
-                setPeekRowId(id);
-              }}
-              className="ml-1 flex h-7 items-center gap-1 rounded-[5px] bg-[#2383E2] px-2.5 text-[12px] font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#1B70C5]"
-            >
-              New
-            </button>
-          )}
-        </div>
-      </div>
-
-      {showAutomations && !readOnly && onUpdateDatabaseMeta && (
-        <div
-          data-testid="db-automations-panel"
-          className="mb-3 rounded-lg border border-black/[0.09] bg-[#FBFBFA] p-3.5 text-xs dark:border-white/[0.1] dark:bg-[#1E1E1E] space-y-3"
-        >
-          <div className="flex items-center justify-between">
-            <div>
-              <div className="font-semibold text-[#37352F] dark:text-white">
-                Database Property-Change Automations
-              </div>
-              <div className="text-[11px] text-[#787774] dark:text-[#9B9A97]">
-                Trigger assignee updates or Inbox notifications automatically when a tracker field changes.
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowAutomations(false)}
-              className="text-[11px] text-[#787774] hover:text-[#37352F] dark:hover:text-white"
-            >
-              Close
-            </button>
-          </div>
-
-          {(database.automations ?? []).length > 0 && (
-            <div className="space-y-1.5">
-              {(database.automations ?? []).map((rule) => {
-                const trigName =
-                  database.properties.find((p) => p.id === rule.triggerPropId)?.name ||
-                  rule.triggerPropId;
-                return (
-                  <div
-                    key={rule.id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded border border-black/[0.08] bg-white px-3 py-2 dark:border-white/[0.09] dark:bg-[#252525]"
-                  >
-                    <div className="text-[#37352F] dark:text-[#E6E5E1]">
-                      <span className="font-medium">{rule.name}</span>
-                      <span className="text-[#787774] dark:text-[#9B9A97]">
-                        {' '}
-                        · When {trigName} = {rule.triggerEquals}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const nextRules = (database.automations ?? []).map((r) =>
-                            r.id === rule.id ? { ...r, enabled: !r.enabled } : r
-                          );
-                          onUpdateDatabaseMeta({ automations: nextRules });
-                        }}
-                        className="text-[11px] font-medium text-[#2383E2] hover:underline whitespace-nowrap shrink-0"
-                      >
-                        {rule.enabled ? 'Enabled' : 'Paused'}
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={`Delete automation ${rule.name}`}
-                        onClick={() => {
-                          const nextRules = (database.automations ?? []).filter(
-                            (r) => r.id !== rule.id
-                          );
-                          onUpdateDatabaseMeta({ automations: nextRules });
-                        }}
-                        className="text-[#787774] hover:text-red-600"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 sm:grid-cols-5 gap-2 items-end pt-1">
-            <label className="flex flex-col gap-1 text-[11px] text-[#5C5A54] dark:text-[#A3A29E]">
-              <span>When Property</span>
-              <select
-                value={autoTriggerPropId}
-                onChange={(e) => setAutoTriggerPropId(e.target.value)}
-                className="h-8 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] dark:border-white/[0.14] dark:bg-[#252525] dark:text-[#E6E5E1]"
-              >
-                {database.properties.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            <label className="flex flex-col gap-1 text-[11px] text-[#5C5A54] dark:text-[#A3A29E]">
-              <span>Equals Value</span>
+  // Portaled Column Header Property Menu
+  const columnMenuPortal =
+    colMenuState && activeColProp && typeof document !== 'undefined'
+      ? createPortal(
+          <div
+            ref={colMenuRef}
+            role="menu"
+            aria-label={`${activeColProp.name} column options`}
+            data-testid="db-column-menu"
+            style={{ top: `${colMenuState.top}px`, left: `${colMenuState.left}px` }}
+            className="fixed z-[92] w-[240px] overflow-hidden rounded-lg border border-black/[0.1] bg-white p-1.5 text-[12.5px] text-[#37352F] shadow-2xl dark:border-white/[0.12] dark:bg-[#252525] dark:text-[#E6E5E1]"
+          >
+            {/* Inline Property Name Input */}
+            <div className="mb-1 flex items-center gap-1.5 px-1.5 py-1">
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded border border-black/[0.1] bg-[#F7F7F5] font-mono text-[11px] text-[#787774] dark:border-white/[0.12] dark:bg-[#2F2F2E] dark:text-[#B4B3AE]">
+                {getPropertyGlyph(activeColProp.type, activeColProp.name)}
+              </span>
               <input
                 type="text"
-                value={autoTriggerEquals}
-                onChange={(e) => setAutoTriggerEquals(e.target.value)}
-                placeholder="In Review"
-                className="h-8 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] dark:border-white/[0.14] dark:bg-[#252525] dark:text-[#E6E5E1]"
-              />
-            </label>
-
-            <label className="flex flex-col gap-1 text-[11px] text-[#5C5A54] dark:text-[#A3A29E]">
-              <span>Then Action</span>
-              <select
-                value={autoActionKind}
+                aria-label="Property name"
+                data-testid="db-col-rename-input"
+                disabled={readOnly}
+                value={activeColProp.name}
                 onChange={(e) =>
-                  setAutoActionKind(e.target.value as 'notify_inbox' | 'set_property')
+                  onUpdateProperty?.(activeColProp.id, { name: e.target.value })
                 }
-                className="h-8 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] dark:border-white/[0.14] dark:bg-[#252525] dark:text-[#E6E5E1]"
-              >
-                <option value="notify_inbox">Notify @handle in Inbox</option>
-                <option value="set_property">Set Another Property</option>
-              </select>
-            </label>
+                className="h-6 min-w-0 flex-1 rounded border border-black/[0.1] bg-[#F7F7F5] px-2 text-[12px] font-medium text-[#37352F] outline-none focus:border-[#2383E2] dark:border-white/[0.12] dark:bg-[#1F1F1F] dark:text-[#F1F1EF]"
+              />
+            </div>
 
-            {autoActionKind === 'set_property' ? (
-              <label className="flex flex-col gap-1 text-[11px] text-[#5C5A54] dark:text-[#A3A29E]">
-                <span>Target Property &amp; Value</span>
-                <div className="flex gap-1">
-                  <select
-                    value={autoTargetPropId}
-                    onChange={(e) => setAutoTargetPropId(e.target.value)}
-                    className="h-8 w-1/2 rounded border border-black/[0.12] bg-white px-1.5 text-xs text-[#37352F] dark:border-white/[0.14] dark:bg-[#252525] dark:text-[#E6E5E1]"
-                  >
-                    {database.properties
-                      .filter((p) => p.id !== autoTriggerPropId)
-                      .map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
-                  </select>
-                  <input
-                    type="text"
-                    value={autoTargetValue}
-                    onChange={(e) => setAutoTargetValue(e.target.value)}
-                    placeholder="@qa-lead"
-                    className="h-8 w-1/2 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] dark:border-white/[0.14] dark:bg-[#252525] dark:text-[#E6E5E1]"
-                  />
-                </div>
-              </label>
-            ) : (
-              <label className="flex flex-col gap-1 text-[11px] text-[#5C5A54] dark:text-[#A3A29E]">
-                <span>Recipient Handle</span>
-                <input
-                  type="text"
-                  value={autoTargetValue}
-                  onChange={(e) => setAutoTargetValue(e.target.value)}
-                  placeholder="@qa-lead"
-                  className="h-8 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] dark:border-white/[0.14] dark:bg-[#252525] dark:text-[#E6E5E1]"
-                />
-              </label>
+            {activeColProp.type !== 'title' && !readOnly && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() =>
+                    setColMenuState((prev) =>
+                      prev
+                        ? { ...prev, subPanel: prev.subPanel === 'type' ? 'none' : 'type' }
+                        : null
+                    )
+                  }
+                  className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <RefreshCw className="h-3.5 w-3.5 text-[#787774]" />
+                    Change type
+                  </span>
+                  <span className="text-[11px] text-[#787774]">{activeColProp.type}</span>
+                </button>
+
+                {colMenuState.subPanel === 'type' && (
+                  <div className="my-1 space-y-0.5 rounded bg-[#F7F7F5] p-1 dark:bg-[#1E1E1E]">
+                    {(
+                      [
+                        { id: 'person', label: 'Text' },
+                        { id: 'select', label: 'Select' },
+                        { id: 'status', label: 'Status' },
+                        { id: 'number', label: 'Number' },
+                        { id: 'date', label: 'Date' },
+                        { id: 'checkbox', label: 'Checkbox' },
+                      ] as const
+                    ).map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => {
+                          onUpdateProperty?.(activeColProp.id, {
+                            type: t.id,
+                            options:
+                              (t.id === 'select' || t.id === 'status') && !activeColProp.options
+                                ? ['Option A', 'Option B']
+                                : activeColProp.options,
+                          });
+                          setColMenuState(null);
+                        }}
+                        className="flex w-full items-center justify-between rounded px-2 py-1 text-left text-[12px] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+                      >
+                        <span>{t.label}</span>
+                        {activeColProp.type === t.id && (
+                          <span className="text-[#2383E2]">✓</span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+
+            <div className="my-1 border-t border-black/[0.07] dark:border-white/[0.08]" />
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                persistUpdatedSavedView((cur) => ({
+                  ...cur,
+                  sorts: [{ id: `sort_${Date.now().toString(36)}`, propId: activeColProp.id, direction: 'asc' }],
+                }));
+                setColMenuState(null);
+              }}
+              className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+            >
+              <ArrowUpAZ className="h-3.5 w-3.5 text-[#787774]" />
+              Sort ascending
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                persistUpdatedSavedView((cur) => ({
+                  ...cur,
+                  sorts: [{ id: `sort_${Date.now().toString(36)}`, propId: activeColProp.id, direction: 'desc' }],
+                }));
+                setColMenuState(null);
+              }}
+              className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+            >
+              <ArrowDownAZ className="h-3.5 w-3.5 text-[#787774]" />
+              Sort descending
+            </button>
+
+            {(activeColProp.type === 'select' || activeColProp.type === 'status') && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  onUpdateDatabaseMeta?.({ groupByPropertyId: activeColProp.id });
+                  setView('board');
+                  setColMenuState(null);
+                }}
+                className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+              >
+                <Columns3 className="h-3.5 w-3.5 text-[#787774]" />
+                Group by {activeColProp.name}
+              </button>
             )}
 
             <button
               type="button"
-              onClick={() => {
-                if (!autoTriggerPropId || !autoTriggerEquals.trim()) return;
-                const trigProp = database.properties.find((p) => p.id === autoTriggerPropId);
-                const newRule: DatabaseAutomationRule = {
-                  id: `auto_${Date.now().toString(36)}`,
-                  name:
-                    autoActionKind === 'notify_inbox'
-                      ? `Notify ${autoTargetValue || '@qa-lead'} on ${autoTriggerEquals}`
-                      : `Auto-set field on ${trigProp?.name || 'change'} = ${autoTriggerEquals}`,
-                  enabled: true,
-                  triggerPropId: autoTriggerPropId,
-                  triggerEquals: autoTriggerEquals.trim(),
-                  actions:
-                    autoActionKind === 'notify_inbox'
-                      ? [
-                          {
-                            kind: 'notify_inbox',
-                            recipient: autoTargetValue.trim() || '@qa-lead',
-                            messageTemplate: `{{row.title}} moved to ${autoTriggerEquals.trim()}`,
-                          },
-                        ]
-                      : [
-                          {
-                            kind: 'set_property',
-                            targetPropId: autoTargetPropId,
-                            value: autoTargetValue,
-                          },
-                        ],
-                };
-                onUpdateDatabaseMeta({
-                  automations: [...(database.automations ?? []), newRule],
-                });
-              }}
-              className="h-8 rounded-md bg-[#37352F] px-3 text-xs font-medium text-white whitespace-nowrap shrink-0 hover:bg-[#262520] dark:bg-[#E6E5E1] dark:text-[#191919]"
+              role="menuitem"
+              onClick={() =>
+                setColMenuState((prev) =>
+                  prev
+                    ? { ...prev, subPanel: prev.subPanel === 'calc' ? 'none' : 'calc' }
+                    : null
+                )
+              }
+              className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
             >
-              Add Rule
+              <span className="inline-flex items-center gap-2">
+                <Calculator className="h-3.5 w-3.5 text-[#787774]" />
+                Calculate
+              </span>
+              <span className="text-[11px] text-[#787774]">
+                {activeColProp.calculation ?? 'none'}
+              </span>
             </button>
-          </div>
-        </div>
-      )}
 
-      {csvNotice && (
-        <div className="mb-3 flex items-center justify-between rounded-md border border-emerald-600/25 bg-emerald-500/[0.07] px-3 py-1.5 text-xs text-emerald-800 dark:text-emerald-300">
-          <span>{csvNotice}</span>
-          <button type="button" onClick={() => setCsvNotice(null)} className="text-[11px] opacity-75 hover:opacity-100">
-            Dismiss
-          </button>
-        </div>
-      )}
+            {colMenuState.subPanel === 'calc' && (
+              <div className="my-1 space-y-0.5 rounded bg-[#F7F7F5] p-1 dark:bg-[#1E1E1E]">
+                {(
+                  [
+                    { id: 'none', label: 'None' },
+                    { id: 'count_all', label: 'Count all' },
+                    { id: 'count_values', label: 'Count values' },
+                    { id: 'count_empty', label: 'Count empty' },
+                    { id: 'sum', label: 'Sum' },
+                    { id: 'avg', label: 'Average' },
+                  ] as Array<{ id: ColumnCalculationType; label: string }>
+                ).map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => {
+                      onUpdateProperty?.(activeColProp.id, { calculation: c.id });
+                      setColMenuState(null);
+                    }}
+                    className="flex w-full items-center justify-between rounded px-2 py-1 text-left text-[12px] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+                  >
+                    <span>{c.label}</span>
+                    {(activeColProp.calculation ?? 'none') === c.id && (
+                      <span className="text-[#2383E2]">✓</span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            )}
 
-      {/* VIEW 0: FULL DATA CANVAS VIEW */}
-      {view === 'canvas' && (
-        <DatabaseCanvasView
-          database={database}
-          rows={filteredRows}
-          activeGroupFilter={statusFilter}
-          onFilterByGroup={(groupValue) => setStatusFilter(groupValue)}
-          onUpdateCanvasConfig={(nextCfg: DatabaseCanvasConfig) =>
-            onUpdateDatabaseMeta?.({ canvasConfig: nextCfg })
-          }
-          onRecordSnapshot={(snap: DatabaseSnapshotRecord) =>
-            onUpdateDatabaseMeta?.({ snapshots: [...(database.snapshots ?? []), snap] })
-          }
-        />
-      )}
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="db-col-freeze-btn"
+              onClick={() => {
+                onUpdateProperty?.(activeColProp.id, { frozen: !activeColProp.frozen });
+                setColMenuState(null);
+              }}
+              className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Pin className="h-3.5 w-3.5 text-[#787774]" />
+                {activeColProp.frozen ? 'Unfreeze column' : 'Freeze'}
+              </span>
+            </button>
 
-      {/* VIEW 1 & SPLIT: TABLE + OPTIONAL LIVE DATA CANVAS */}
-      {(view === 'table' || view === 'split') && (() => {
-        const virtualWin =
-          filteredRows.length > 80
-            ? computeVirtualWindow({
-                totalCount: filteredRows.length,
-                scrollTop: tableScrollTop,
-                viewportHeight: 600,
-                rowHeight: 40,
-                overscan: 10,
-              })
-            : null;
-        const visibleRows = virtualWin
-          ? filteredRows.slice(virtualWin.startIndex, virtualWin.endIndex)
-          : filteredRows;
+            {activeColProp.type !== 'title' && (
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="db-col-hide-btn"
+                onClick={() => {
+                  onUpdateProperty?.(activeColProp.id, { hidden: true });
+                  setColMenuState(null);
+                }}
+                className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+              >
+                <EyeOff className="h-3.5 w-3.5 text-[#787774]" />
+                Hide
+              </button>
+            )}
 
-        return (
-        <div className={view === 'split' ? 'grid grid-cols-1 gap-5 xl:grid-cols-12' : ''}>
-          <div className={view === 'split' ? 'xl:col-span-6' : ''}>
-        <div className="overflow-hidden border-t border-b border-black/[0.08] dark:border-white/[0.08]">
-          <div
-            data-testid="database-table-scroll"
-            onScroll={(e) => setTableScrollTop(e.currentTarget.scrollTop)}
-            className="max-h-[640px] overflow-auto"
-          >
-          <table className="w-full border-collapse text-left">
-            <thead className="sticky top-0 z-10">
-              <tr className="border-b border-black/[0.08] bg-white text-[11.5px] font-normal text-[#787774] dark:border-white/[0.08] dark:bg-[#191919] dark:text-[#8E8D89]">
-                {database.properties.map((prop) => {
-                  const typeGlyph =
-                    prop.type === 'title'
-                      ? 'Aa'
-                      : prop.type === 'checkbox'
-                        ? '☑'
-                        : prop.type === 'select' || prop.type === 'status'
-                          ? '▾'
-                          : prop.type === 'date'
-                            ? '📅'
-                            : prop.type === 'number'
-                              ? '#'
-                              : '≡';
-                  return (
-                    <th
-                      key={prop.id}
-                      className={`border-r border-black/[0.055] px-2.5 py-1.5 font-normal whitespace-nowrap last:border-r-0 dark:border-white/[0.06] ${
-                        prop.type === 'number' || prop.type === 'rollup' ? 'text-right' : ''
-                      }`}
-                      style={{
-                        minWidth: `${
-                          prop.type === 'title'
-                            ? Math.max(prop.width ?? 270, 270)
-                            : prop.width ?? 120
-                        }px`,
-                      }}
-                    >
-                      <span className="inline-flex items-center gap-1.5">
-                        <span className="text-[10.5px] opacity-70">{typeGlyph}</span>
-                        <span>{prop.name}</span>
-                      </span>
-                    </th>
-                  );
-                })}
-                <th className="w-16 px-2 py-1.5 text-right">
-                  {!readOnly && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onUpdateProperty?.(activeColProp.id, { wrap: !activeColProp.wrap });
+                setColMenuState(null);
+              }}
+              className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+            >
+              <span className="inline-flex items-center gap-2">
+                <WrapText className="h-3.5 w-3.5 text-[#787774]" />
+                Wrap content
+              </span>
+              {activeColProp.wrap && <span className="text-[#2383E2]">✓</span>}
+            </button>
+
+            {!readOnly && (
+              <>
+                <div className="my-1 border-t border-black/[0.07] dark:border-white/[0.08]" />
+
+                {onInsertPropertyRelative && (
+                  <>
                     <button
                       type="button"
-                      onClick={() => setShowAddCol((v) => !v)}
-                      aria-label="Add property column"
-                      className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-xs text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:hover:bg-white/[0.08] dark:hover:text-white"
+                      role="menuitem"
+                      onClick={() => {
+                        onInsertPropertyRelative(activeColProp.id, 'left');
+                        setColMenuState(null);
+                      }}
+                      className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
                     >
-                      <Plus className="h-3.5 w-3.5" />
+                      <ArrowLeftToLine className="h-3.5 w-3.5 text-[#787774]" />
+                      Insert left
                     </button>
-                  )}
-                </th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-black/[0.055] dark:divide-white/[0.055]">
-              {filteredRows.length === 0 ? (
-                <tr>
-                  <td
-                    colSpan={database.properties.length + 1}
-                    className="px-4 py-8 text-center text-xs text-[#787774]"
-                  >
-                    {readOnly
-                      ? 'No matching items found.'
-                      : 'No matching items found. Click "New" to add a row.'}
-                  </td>
-                </tr>
-              ) : (
-                <>
-                  {virtualWin && virtualWin.topSpacerPx > 0 && (
-                    <tr aria-hidden="true" style={{ height: `${virtualWin.topSpacerPx}px` }}>
-                      <td colSpan={database.properties.length + 1} />
-                    </tr>
-                  )}
-                  {visibleRows.map((row) => (
-                    <tr
-                      key={row.id}
-                      className="group h-[34px] transition-colors hover:bg-black/[0.02] dark:hover:bg-white/[0.03]"
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="db-col-insert-right-btn"
+                      onClick={() => {
+                        onInsertPropertyRelative(activeColProp.id, 'right');
+                        setColMenuState(null);
+                      }}
+                      className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
                     >
-                      {database.properties.map((prop) => (
-                        <td
-                          key={prop.id}
-                          className="border-r border-black/[0.05] px-2.5 py-1 last:border-r-0 dark:border-white/[0.055]"
-                        >
-                          {renderCellEditor(row, prop)}
-                        </td>
-                      ))}
-                      <td className="px-1.5 py-1 text-right">
-                        <div className="flex items-center justify-end gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-                          <button
-                            type="button"
-                            onClick={() => setPeekRowId(row.id)}
-                            aria-label={`Open ${String(row.properties[titleProp?.id] ?? 'item')}`}
-                            className="rounded p-1 text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:hover:bg-white/[0.08] dark:hover:text-white"
-                          >
-                            <Maximize2 className="h-3 w-3" />
-                          </button>
-                          {!readOnly && (
-                            <button
-                              type="button"
-                              onClick={() => onDeleteRow(row.id)}
-                              aria-label={`Delete ${String(row.properties[titleProp?.id] ?? 'item')}`}
-                              className="rounded p-1 text-[#787774] hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400"
-                            >
-                              <Trash2 className="h-3 w-3" />
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                  {virtualWin && virtualWin.bottomSpacerPx > 0 && (
-                    <tr aria-hidden="true" style={{ height: `${virtualWin.bottomSpacerPx}px` }}>
-                      <td colSpan={database.properties.length + 1} />
-                    </tr>
-                  )}
-                </>
-              )}
-            </tbody>
-            <tfoot>
-              <tr
-                data-testid="database-rollup-row"
-                className="border-t border-black/[0.08] bg-[#FBFBFA] text-[11.5px] text-[#787774] dark:border-white/[0.08] dark:bg-[#1E1E1E] dark:text-[#9B9A97]"
-              >
-                {database.properties.map((prop) => {
-                  const numStat = numericSumByProp.get(prop.id);
-                  let cellText = '';
-                  if (prop.type === 'title') {
-                    cellText = `Rollup · ${rollups.totalRows} items`;
-                  } else if (prop.type === 'checkbox' || prop.type === 'status') {
-                    cellText = `${rollups.completionPercent}% done`;
-                  } else if (numStat) {
-                    cellText = `Σ ${numStat.sum} · avg ${numStat.avg}`;
-                  } else if (prop.type === 'formula') {
-                    cellText = 'fx live';
-                  } else if (prop.type === 'rollup') {
-                    cellText = 'rollup';
-                  }
-                  return (
-                    <td
-                      key={prop.id}
-                      className={`border-r border-black/[0.05] px-3 py-1.5 font-mono tabular-nums last:border-r-0 dark:border-white/[0.05] ${
-                        prop.type === 'number' || prop.type === 'formula' || prop.type === 'rollup' ? 'text-right' : ''
-                      }`}
-                    >
-                      {cellText}
-                    </td>
-                  );
-                })}
-                <td className="px-2 py-1.5 text-right font-mono tabular-nums text-[11px]">
-                  {filteredRows.length} rows
-                </td>
-              </tr>
-            </tfoot>
-          </table>
-          </div>
+                      <ArrowRightToLine className="h-3.5 w-3.5 text-[#787774]" />
+                      Insert right
+                    </button>
+                  </>
+                )}
 
-          {showAddCol && (
-            <form
-              onSubmit={handleCreateProperty}
-              className="flex flex-wrap items-center gap-2 border-t border-black/[0.07] bg-[#FBFBFA] px-3 py-2 dark:border-white/[0.08] dark:bg-[#202020]"
+                {activeColProp.type !== 'title' && onDuplicateProperty && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      onDuplicateProperty(activeColProp.id);
+                      setColMenuState(null);
+                    }}
+                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+                  >
+                    <Copy className="h-3.5 w-3.5 text-[#787774]" />
+                    Duplicate property
+                  </button>
+                )}
+
+                {activeColProp.type !== 'title' && onDeleteProperty && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      onDeleteProperty(activeColProp.id);
+                      setColMenuState(null);
+                    }}
+                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Delete property
+                  </button>
+                )}
+              </>
+            )}
+          </div>,
+          document.body
+        )
+      : null;
+
+  // Portaled Row Context Menu (023502_12ba7068.png)
+  const rowMenuPortal =
+    rowMenuState && activeMenuRow && typeof document !== 'undefined'
+      ? (() => {
+          const q = rowMenuState.query.trim().toLowerCase();
+          const rowActions = [
+            {
+              id: 'fav',
+              label: activeMenuRow.isFavorite ? 'Remove from Favorites' : 'Add to Favorites',
+              icon: <Star className="h-3.5 w-3.5" />,
+              danger: false,
+              onSelect: () => {
+                onUpdateRowMeta?.(activeMenuRow.id, {
+                  isFavorite: !activeMenuRow.isFavorite,
+                });
+                setRowMenuState(null);
+              },
+            },
+            {
+              id: 'icon',
+              label: 'Edit icon',
+              icon: <Smile className="h-3.5 w-3.5" />,
+              danger: false,
+              onSelect: () => {
+                const curIdx = ROW_ICON_CYCLE.indexOf(activeMenuRow.icon || '📄');
+                const nextIcon = ROW_ICON_CYCLE[(curIdx + 1) % ROW_ICON_CYCLE.length];
+                onUpdateRowMeta?.(activeMenuRow.id, { icon: nextIcon });
+                setRowMenuState(null);
+              },
+            },
+            {
+              id: 'peek',
+              label: 'Open in side peek',
+              icon: <PanelRight className="h-3.5 w-3.5" />,
+              danger: false,
+              onSelect: () => {
+                setPeekRowId(activeMenuRow.id);
+                setRowMenuState(null);
+              },
+            },
+            {
+              id: 'comment',
+              label: 'Comment',
+              icon: <MessageSquare className="h-3.5 w-3.5" />,
+              danger: false,
+              onSelect: () => {
+                setPeekRowId(activeMenuRow.id);
+                setRowMenuState(null);
+                window.setTimeout(() => commentInputRef.current?.focus(), 40);
+              },
+            },
+            {
+              id: 'link',
+              label: 'Copy link',
+              icon: <Link2 className="h-3.5 w-3.5" />,
+              danger: false,
+              onSelect: () => {
+                try {
+                  void navigator.clipboard.writeText(
+                    `${window.location.origin}/?row=${activeMenuRow.id}`
+                  );
+                } catch {
+                  // ignore clipboard errors
+                }
+                setCsvNotice('Copied link to database item.');
+                setRowMenuState(null);
+              },
+            },
+            ...(readOnly
+              ? []
+              : [
+                  {
+                    id: 'dup',
+                    label: 'Duplicate',
+                    icon: <Copy className="h-3.5 w-3.5" />,
+                    danger: false,
+                    onSelect: () => {
+                      onDuplicateRow?.(activeMenuRow.id);
+                      setRowMenuState(null);
+                    },
+                  },
+                  {
+                    id: 'trash',
+                    label: 'Move to Trash',
+                    icon: <Trash2 className="h-3.5 w-3.5" />,
+                    danger: true,
+                    onSelect: () => {
+                      if (peekRowId === activeMenuRow.id) setPeekRowId(null);
+                      onDeleteRow(activeMenuRow.id);
+                      setRowMenuState(null);
+                    },
+                  },
+                ]),
+          ].filter((a) => !q || a.label.toLowerCase().includes(q));
+
+          return createPortal(
+            <div
+              ref={rowMenuRef}
+              role="menu"
+              aria-label="Database row actions"
+              data-testid="db-row-context-menu"
+              style={{ top: `${rowMenuState.top}px`, left: `${rowMenuState.left}px` }}
+              className="fixed z-[92] w-[252px] overflow-hidden rounded-lg border border-black/[0.1] bg-white p-1.5 text-[12.5px] text-[#37352F] shadow-2xl dark:border-white/[0.12] dark:bg-[#252525] dark:text-[#E6E5E1]"
             >
-              <input
-                type="text"
-                data-testid="new-column-name-input"
-                value={newColName}
-                onChange={(e) => setNewColName(e.target.value)}
-                placeholder="Property name..."
-                required
-                className="h-7 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#252525] dark:text-white"
-              />
-              <select
-                data-testid="new-column-type-select"
-                value={newColType}
-                onChange={(e) => setNewColType(e.target.value as DatabaseProperty['type'])}
-                className="h-7 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#252525] dark:text-white"
-              >
-                <option value="select">Select</option>
-                <option value="person">Text / Person</option>
-                <option value="number">Number</option>
-                <option value="date">Date</option>
-                <option value="checkbox">Checkbox</option>
-                <option value="relation">Relation (Cross-DB)</option>
-                <option value="rollup">Rollup</option>
-                <option value="button">Action Button</option>
-                <option value="formula">Formula (fx)</option>
-              </select>
-              {newColType === 'relation' && databasePages.length > 0 && (
-                <select
-                  aria-label="Target database for relation"
-                  value={newColRelTarget}
-                  onChange={(e) => setNewColRelTarget(e.target.value)}
-                  className="h-7 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#252525] dark:text-white"
-                >
-                  <option value="">Auto target DB</option>
-                  {databasePages.map((dp) => (
-                    <option key={dp.id} value={dp.id}>
-                      {dp.icon} {dp.title}
-                    </option>
-                  ))}
-                </select>
-              )}
-              {newColType === 'rollup' && (
-                <select
-                  aria-label="Rollup aggregation"
-                  value={newColRollupAgg}
-                  onChange={(e) => setNewColRollupAgg(e.target.value as RollupAggregationType)}
-                  className="h-7 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#252525] dark:text-white"
-                >
-                  <option value="sum">Sum</option>
-                  <option value="count">Count</option>
-                  <option value="avg">Average</option>
-                  <option value="percent_checked">% Done</option>
-                  <option value="list_titles">List Titles</option>
-                </select>
-              )}
-              {newColType === 'formula' && (
+              <div className="mb-1.5 px-1 pt-0.5">
                 <input
                   type="text"
-                  data-testid="new-column-formula-input"
-                  value={newColFormula}
-                  onChange={(e) => setNewColFormula(e.target.value)}
-                  placeholder="e.g. if(Done, Points * 10, Points * 2) or daysUntil(Due Date)"
-                  className="h-7 min-w-[230px] flex-1 rounded border border-black/[0.12] bg-white px-2 font-mono text-xs text-[#0F7B6C] outline-none dark:border-white/[0.12] dark:bg-[#252525] dark:text-[#4DAA95]"
+                  autoFocus
+                  data-testid="db-row-menu-search"
+                  aria-label="Search row actions"
+                  value={rowMenuState.query}
+                  onChange={(e) =>
+                    setRowMenuState((prev) =>
+                      prev ? { ...prev, query: e.target.value } : null
+                    )
+                  }
+                  placeholder="Search actions..."
+                  className="h-7 w-full rounded-md border border-[#2383E2] bg-[#F7F7F5] px-2.5 text-[12px] text-[#37352F] outline-none placeholder:text-[#9B9A97] dark:bg-[#1E1E1E] dark:text-[#F1F1EF]"
                 />
+              </div>
+
+              <div className="space-y-0.5">
+                {rowActions.map((act) => (
+                  <button
+                    key={act.id}
+                    type="button"
+                    role="menuitem"
+                    data-testid={`db-row-action-${act.id}`}
+                    onClick={act.onSelect}
+                    className={`flex w-full items-center gap-2.5 rounded px-2 py-1.5 text-left transition-colors ${
+                      act.danger
+                        ? 'text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40'
+                        : 'text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]'
+                    }`}
+                  >
+                    <span className={act.danger ? '' : 'text-[#787774] dark:text-[#9B9A97]'}>
+                      {act.icon}
+                    </span>
+                    <span>{act.label}</span>
+                  </button>
+                ))}
+              </div>
+
+              <div className="mt-1.5 border-t border-black/[0.07] px-2 pt-1.5 pb-0.5 text-[11px] text-[#787774] dark:border-white/[0.08] dark:text-[#8E8D89]">
+                <div>Last edited by {authorName}</div>
+                <div className="tabular-nums">
+                  {activeMenuRow.updatedAt
+                    ? formatNotionRelativeTime(activeMenuRow.updatedAt)
+                    : 'Recently'}
+                </div>
+              </div>
+            </div>,
+            document.body
+          );
+        })()
+      : null;
+
+  const isPeekOpen = Boolean(peekRow && !peekRow.deleted);
+
+  return (
+    <section aria-label={`${database.title} database`} className="pt-2">
+      <div
+        className={
+          isPeekOpen
+            ? 'flex flex-col items-stretch gap-0 lg:flex-row'
+            : ''
+        }
+      >
+        {/* LEFT PANE: Database Toolbar + Active View */}
+        <div
+          className={
+            isPeekOpen
+              ? peekExpanded
+                ? 'hidden lg:block lg:w-[34%] lg:min-w-0 lg:pr-4'
+                : 'min-w-0 flex-1 lg:w-[50%] lg:pr-4'
+              : 'w-full'
+          }
+        >
+          {/* Persisted Named Database Views + Compound Filter & Multi-Sort Controls */}
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.07] pb-1.5 dark:border-white/[0.08]">
+            <div className="flex flex-wrap items-center gap-1">
+              <div
+                role="tablist"
+                aria-label="Saved database views"
+                className="flex flex-wrap items-center gap-0.5"
+              >
+                {savedViews.map((sv) => {
+                  const isActiveSv = sv.id === activeSavedView.id;
+                  const layoutIcon =
+                    sv.layout === 'board' ? (
+                      <Columns3 className="h-3.5 w-3.5" />
+                    ) : sv.layout === 'list' ? (
+                      <ListIcon className="h-3.5 w-3.5" />
+                    ) : sv.layout === 'gallery' ? (
+                      <LayoutGrid className="h-3.5 w-3.5" />
+                    ) : sv.layout === 'timeline' ? (
+                      <CalendarRange className="h-3.5 w-3.5" />
+                    ) : sv.layout === 'canvas' ? (
+                      <BarChart3 className="h-3.5 w-3.5" />
+                    ) : sv.layout === 'split' ? (
+                      <Columns2 className="h-3.5 w-3.5" />
+                    ) : (
+                      <Table2 className="h-3.5 w-3.5" />
+                    );
+                  return (
+                    <button
+                      key={sv.id}
+                      type="button"
+                      role="tab"
+                      data-testid={`db-saved-view-tab-${sv.id}`}
+                      aria-selected={isActiveSv}
+                      onClick={() => selectSavedView(sv)}
+                      className={`inline-flex items-center gap-1.5 rounded px-2 py-1 text-[12px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+                        isActiveSv
+                          ? 'bg-black/[0.06] text-[#37352F] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
+                          : 'text-[#787774] hover:bg-black/[0.035] hover:text-[#37352F] dark:text-[#8E8D89] dark:hover:bg-white/[0.05] dark:hover:text-[#E6E5E1]'
+                      }`}
+                    >
+                      {layoutIcon}
+                      <span>{sv.name}</span>
+                      {sv.filters.length > 0 && (
+                        <span className="font-mono text-[10.5px] tabular-nums opacity-70">
+                          · {sv.filters.length}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+
+                {!readOnly && onUpdateDatabaseMeta && (
+                  <button
+                    type="button"
+                    data-testid="db-add-saved-view-btn"
+                    onClick={() => {
+                      setNewViewName(`View ${savedViews.length + 1}`);
+                      setShowNewViewPrompt((prev) => !prev);
+                    }}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11.5px] text-[#787774] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
+                  >
+                    <Plus className="h-3 w-3" />
+                    <span>View</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Compact Layout Switcher for Active Saved View */}
+              <span aria-hidden="true" className="mx-0.5 h-3.5 w-[1px] bg-black/[0.08] dark:bg-white/[0.1]" />
+              <div className="flex items-center gap-0.5" role="group" aria-label="View layout">
+                {(
+                  [
+                    { id: 'table', title: 'Table layout', icon: <Table2 className="h-3.5 w-3.5" /> },
+                    { id: 'board', title: 'Board layout', icon: <Columns3 className="h-3.5 w-3.5" /> },
+                    { id: 'list', title: 'List layout', icon: <ListIcon className="h-3.5 w-3.5" /> },
+                    { id: 'gallery', title: 'Gallery layout', icon: <LayoutGrid className="h-3.5 w-3.5" /> },
+                    { id: 'timeline', title: 'Timeline layout', icon: <CalendarRange className="h-3.5 w-3.5" /> },
+                    { id: 'canvas', title: 'Canvas layout', icon: <BarChart3 className="h-3.5 w-3.5" /> },
+                    { id: 'split', title: 'Sheet + Canvas layout', icon: <Columns2 className="h-3.5 w-3.5" /> },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    data-testid={`db-view-tab-${tab.id}`}
+                    aria-label={tab.title}
+                    title={tab.title}
+                    onClick={() => {
+                      setView(tab.id);
+                      persistUpdatedSavedView((cur) => ({ ...cur, layout: tab.id }));
+                    }}
+                    className={`flex h-6.5 w-6.5 items-center justify-center rounded shrink-0 transition-colors ${
+                      view === tab.id
+                        ? 'bg-black/[0.07] text-[#37352F] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
+                        : 'text-[#9B9A97] hover:bg-black/[0.035] hover:text-[#37352F] dark:text-[#787774] dark:hover:bg-white/[0.05] dark:hover:text-[#E6E5E1]'
+                    }`}
+                  >
+                    {tab.icon}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1">
+              {hiddenProperties.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    for (const hp of hiddenProperties) {
+                      onUpdateProperty?.(hp.id, { hidden: false });
+                    }
+                  }}
+                  className="inline-flex h-6.5 items-center gap-1 rounded px-1.5 text-[11.5px] tabular-nums text-[#2383E2] whitespace-nowrap shrink-0 hover:bg-[#2383E2]/[0.08] dark:text-[#6CB2F7]"
+                >
+                  <Eye className="h-3 w-3" />
+                  <span>{hiddenProperties.length} hidden</span>
+                </button>
               )}
+
+              <div className="relative flex items-center">
+                <Search className="pointer-events-none absolute left-2 h-3.5 w-3.5 text-[#9B9A97]" />
+                <input
+                  type="search"
+                  aria-label="Filter database rows"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search..."
+                  className="h-6.5 w-24 rounded bg-transparent pl-7 pr-2 text-[12px] text-[#37352F] outline-none transition-all placeholder:text-[#9B9A97] focus:w-36 focus:bg-black/[0.04] dark:text-[#E6E5E1] dark:focus:bg-white/[0.06]"
+                />
+              </div>
+
+              <button
+                type="button"
+                data-testid="db-filter-popover-btn"
+                aria-expanded={showFilterBuilder}
+                onClick={() => {
+                  setShowFilterBuilder((v) => !v);
+                  setShowSortBuilder(false);
+                }}
+                className={`inline-flex h-6.5 items-center gap-1 rounded px-2 text-[12px] tabular-nums whitespace-nowrap shrink-0 transition-colors ${
+                  activeSavedView.filters.length > 0 || showFilterBuilder
+                    ? 'bg-[#2383E2]/[0.1] font-medium text-[#2383E2] dark:bg-[#2383E2]/[0.18] dark:text-[#6CB2F7]'
+                    : 'text-[#787774] hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white'
+                }`}
+              >
+                <Filter className="h-3 w-3" />
+                <span>
+                  Filter{activeSavedView.filters.length > 0 ? ` (${activeSavedView.filters.length})` : ''}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="db-sort-popover-btn"
+                aria-expanded={showSortBuilder}
+                onClick={() => {
+                  setShowSortBuilder((v) => !v);
+                  setShowFilterBuilder(false);
+                }}
+                className={`inline-flex h-6.5 items-center gap-1 rounded px-2 text-[12px] tabular-nums whitespace-nowrap shrink-0 transition-colors ${
+                  activeSavedView.sorts.length > 0 || showSortBuilder
+                    ? 'bg-[#2383E2]/[0.1] font-medium text-[#2383E2] dark:bg-[#2383E2]/[0.18] dark:text-[#6CB2F7]'
+                    : 'text-[#787774] hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white'
+                }`}
+              >
+                <ArrowUpDown className="h-3 w-3" />
+                <span>
+                  Sort{activeSavedView.sorts.length > 0 ? ` (${activeSavedView.sorts.length})` : ''}
+                </span>
+              </button>
+
+              {!readOnly && onUpdateDatabaseMeta && !isPeekOpen && (
+                <button
+                  type="button"
+                  data-testid="db-automations-btn"
+                  aria-expanded={showAutomations}
+                  title="Database automations"
+                  onClick={() => {
+                    if (!autoTriggerPropId) {
+                      const defaultTrigger =
+                        statusProp?.id || database.properties[0]?.id || '';
+                      setAutoTriggerPropId(defaultTrigger);
+                    }
+                    if (!autoTargetPropId) {
+                      const nonTrigger = database.properties.find(
+                        (p) => p.id !== (statusProp?.id || '') && p.type !== 'title'
+                      );
+                      setAutoTargetPropId(nonTrigger?.id || database.properties[0]?.id || '');
+                    }
+                    setShowAutomations((prev) => !prev);
+                  }}
+                  className="inline-flex h-6.5 items-center gap-1 rounded px-1.5 text-[12px] text-[#787774] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
+                >
+                  <Zap className="h-3.5 w-3.5" />
+                  <span className="hidden 2xl:inline">Automations</span>
+                </button>
+              )}
+
+              {view === 'table' && !isPeekOpen && (
+                <button
+                  type="button"
+                  data-testid="convert-to-canvas-btn"
+                  title="Convert to Canvas"
+                  onClick={() => {
+                    const nextCfg = database.canvasConfig ?? generateDefaultCanvasConfig(database);
+                    onUpdateDatabaseMeta?.({ canvasConfig: nextCfg, defaultView: 'split' });
+                    setView('split');
+                  }}
+                  className="inline-flex h-6.5 items-center gap-1 rounded px-1.5 text-[12px] text-[#787774] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span className="hidden 2xl:inline">Canvas</span>
+                </button>
+              )}
+
+              {!readOnly && onImportCsv && !isPeekOpen && (
+                <>
+                  <input
+                    ref={csvInputRef}
+                    type="file"
+                    accept=".csv,text/csv"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      const reader = new FileReader();
+                      reader.onload = () => {
+                        const text = typeof reader.result === 'string' ? reader.result : '';
+                        const added = onImportCsv(text);
+                        setCsvNotice(
+                          added > 0
+                            ? `Imported ${added} row${added === 1 ? '' : 's'} from ${file.name}.`
+                            : `No rows found in ${file.name}.`
+                        );
+                      };
+                      reader.readAsText(file);
+                      e.target.value = '';
+                    }}
+                  />
+                  <button
+                    type="button"
+                    data-testid="db-import-csv-btn"
+                    title="Import CSV"
+                    onClick={() => csvInputRef.current?.click()}
+                    className="inline-flex h-6.5 items-center gap-1 rounded px-1.5 text-[12px] text-[#787774] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    <span className="hidden 2xl:inline">CSV</span>
+                  </button>
+                </>
+              )}
+
+              {!readOnly && onBulkGenerateRows && !isPeekOpen && (
+                <button
+                  type="button"
+                  data-testid="db-generate-10k-btn"
+                  title="Generate 10k benchmark rows"
+                  onClick={() => {
+                    const added = onBulkGenerateRows(10000);
+                    setCsvNotice(
+                      `Generated ${added.toLocaleString()} rows — virtualized table window active.`
+                    );
+                  }}
+                  className="inline-flex h-6.5 items-center gap-1 rounded px-1.5 text-[11.5px] text-[#787774] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
+                >
+                  10k
+                </button>
+              )}
+
+              {!readOnly && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const id = onAddRow();
+                    setPeekRowId(id);
+                  }}
+                  className="ml-1 flex h-7 items-center gap-1 rounded-[5px] bg-[#2383E2] px-2.5 text-[12px] font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#1B70C5]"
+                >
+                  New
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* New Saved View Inline Prompt */}
+          {showNewViewPrompt && !readOnly && onUpdateDatabaseMeta && (
+            <form
+              data-testid="db-new-saved-view-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const name = newViewName.trim() || `View ${savedViews.length + 1}`;
+                const created: DatabaseSavedView = {
+                  id: `view_${Date.now().toString(36)}`,
+                  name,
+                  layout: view,
+                  filterConjunction: 'and',
+                  filters: [],
+                  sorts: [],
+                  groupByPropertyId: database.groupByPropertyId,
+                };
+                const nextViews = [...savedViews, created];
+                setActiveSavedViewId(created.id);
+                onUpdateDatabaseMeta({
+                  savedViews: nextViews,
+                  activeViewId: created.id,
+                  defaultView: created.layout,
+                });
+                setShowNewViewPrompt(false);
+                setNewViewName('');
+              }}
+              className="mb-2.5 flex flex-wrap items-center gap-2 rounded-md border border-black/[0.08] bg-[#FBFBFA] px-3 py-2 text-xs dark:border-white/[0.1] dark:bg-[#1E1E1E]"
+            >
+              <span className="font-medium text-[#37352F] dark:text-[#E6E5E1]">New saved view:</span>
+              <input
+                type="text"
+                aria-label="Saved view name"
+                data-testid="db-new-saved-view-input"
+                value={newViewName}
+                onChange={(e) => setNewViewName(e.target.value)}
+                placeholder="e.g. Blocked items"
+                className="h-7 w-48 rounded border border-black/[0.1] bg-white px-2 text-xs text-[#37352F] outline-none focus:border-[#2383E2] dark:border-white/[0.12] dark:bg-[#262626] dark:text-[#F1F1EF]"
+              />
               <button
                 type="submit"
-                data-testid="submit-add-column-btn"
-                className="h-7 rounded bg-[#37352F] px-2.5 text-xs font-medium text-white dark:bg-[#E6E5E1] dark:text-[#191919]"
+                data-testid="db-save-new-view-btn"
+                className="h-7 rounded bg-[#2383E2] px-2.5 text-xs font-medium text-white whitespace-nowrap shrink-0 hover:bg-[#1B6EC2]"
               >
-                Add Column
+                Create view
               </button>
               <button
                 type="button"
-                onClick={() => setShowAddCol(false)}
-                className="h-7 px-2 text-xs text-[#787774]"
+                onClick={() => setShowNewViewPrompt(false)}
+                className="h-7 rounded px-2 text-xs text-[#787774] whitespace-nowrap shrink-0 hover:text-[#37352F] dark:hover:text-white"
               >
                 Cancel
               </button>
             </form>
           )}
 
-          <div className="flex items-center justify-between border-t border-black/[0.06] px-3 py-1.5 text-xs text-[#787774] dark:border-white/[0.06]">
-            {!readOnly ? (
-              <button
-                type="button"
-                onClick={() => onAddRow()}
-                className="flex items-center gap-1 hover:text-[#37352F] dark:hover:text-white"
-              >
-                <Plus className="h-3.5 w-3.5" /> New row
-              </button>
-            ) : (
-              <span className="text-[11px] text-[#9B9A97]">Read-only table</span>
-            )}
-            <span className="tabular-nums">Count {filteredRows.length}</span>
-          </div>
-        </div>
-          </div>
+          {/* Compound AND / OR Filter Rule Builder */}
+          {showFilterBuilder && (
+            <div
+              data-testid="db-filter-panel"
+              className="mb-2.5 space-y-2 rounded-md border border-black/[0.08] bg-[#FBFBFA] p-3 text-xs dark:border-white/[0.1] dark:bg-[#1E1E1E]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="font-medium text-[#37352F] dark:text-[#E6E5E1]">
+                    Filters for &ldquo;{activeSavedView.name}&rdquo;
+                  </span>
+                  <div className="inline-flex items-center rounded border border-black/[0.09] bg-white p-0.5 dark:border-white/[0.12] dark:bg-[#252525]">
+                    {(['and', 'or'] as const).map((conj) => (
+                      <button
+                        key={conj}
+                        type="button"
+                        data-testid={`db-filter-conj-${conj}`}
+                        onClick={() =>
+                          persistUpdatedSavedView((cur) => ({ ...cur, filterConjunction: conj }))
+                        }
+                        className={`rounded px-2 py-0.5 text-[11px] font-medium uppercase whitespace-nowrap shrink-0 transition-colors ${
+                          activeSavedView.filterConjunction === conj
+                            ? 'bg-[#2383E2] text-white'
+                            : 'text-[#787774] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white'
+                        }`}
+                      >
+                        {conj}
+                      </button>
+                    ))}
+                  </div>
+                </div>
 
-          {view === 'split' && (
-            <div className="xl:col-span-6">
-              <DatabaseCanvasView
-                database={database}
-                rows={filteredRows}
-                compact
-                activeGroupFilter={statusFilter}
-                onFilterByGroup={(groupValue) => setStatusFilter(groupValue)}
-                onUpdateCanvasConfig={(nextCfg: DatabaseCanvasConfig) =>
-                  onUpdateDatabaseMeta?.({ canvasConfig: nextCfg })
-                }
-                onRecordSnapshot={(snap: DatabaseSnapshotRecord) =>
-                  onUpdateDatabaseMeta?.({ snapshots: [...(database.snapshots ?? []), snap] })
-                }
-              />
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="db-add-filter-rule-btn"
+                    onClick={() => {
+                      const defaultProp = statusProp ?? database.properties[0];
+                      if (!defaultProp) return;
+                      const defaultOp = getDefaultOperatorsForProperty(defaultProp)[0] ?? 'contains';
+                      const defaultVal =
+                        defaultProp.options && defaultProp.options.length > 0
+                          ? defaultProp.options[0]
+                          : '';
+                      const nextRule: DatabaseFilterRule = {
+                        id: `f_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+                        propId: defaultProp.id,
+                        operator: defaultOp,
+                        value: defaultVal,
+                      };
+                      persistUpdatedSavedView((cur) => ({
+                        ...cur,
+                        filters: [...cur.filters, nextRule],
+                      }));
+                    }}
+                    className="inline-flex items-center gap-1 rounded bg-white px-2 py-1 text-[11.5px] font-medium text-[#2383E2] border border-black/[0.09] whitespace-nowrap shrink-0 hover:bg-black/[0.03] dark:border-white/[0.12] dark:bg-[#262626] dark:text-[#6CB2F7]"
+                  >
+                    <Plus className="h-3 w-3" />
+                    <span>Add filter</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowFilterBuilder(false)}
+                    className="text-[11px] text-[#787774] hover:text-[#37352F] dark:hover:text-white"
+                  >
+                    Done
+                  </button>
+                </div>
+              </div>
+
+              {activeSavedView.filters.length === 0 ? (
+                <div className="text-[11.5px] text-[#787774] dark:text-[#9B9A97]">
+                  No active filter rules on this view. Click &ldquo;Add filter&rdquo; to add a rule.
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {activeSavedView.filters.map((rule, idx) => {
+                    const ruleProp =
+                      database.properties.find((p) => p.id === rule.propId) ??
+                      database.properties[0];
+                    const allowedOps = getDefaultOperatorsForProperty(ruleProp);
+                    const needsValue =
+                      rule.operator !== 'is_empty' &&
+                      rule.operator !== 'is_not_empty' &&
+                      rule.operator !== 'is_checked' &&
+                      rule.operator !== 'is_unchecked';
+                    return (
+                      <div
+                        key={rule.id}
+                        data-testid={`db-filter-rule-${idx}`}
+                        className="flex flex-wrap items-center gap-1.5"
+                      >
+                        <span className="w-12 text-[11px] font-mono text-[#787774] dark:text-[#9B9A97]">
+                          {idx === 0 ? 'Where' : activeSavedView.filterConjunction.toUpperCase()}
+                        </span>
+                        <select
+                          aria-label={`Filter rule ${idx + 1} property`}
+                          value={rule.propId}
+                          onChange={(e) => {
+                            const nextProp = database.properties.find(
+                              (p) => p.id === e.target.value
+                            );
+                            const nextOp = getDefaultOperatorsForProperty(nextProp)[0] ?? 'contains';
+                            const nextVal = nextProp?.options?.[0] ?? '';
+                            persistUpdatedSavedView((cur) => ({
+                              ...cur,
+                              filters: cur.filters.map((r) =>
+                                r.id === rule.id
+                                  ? { ...r, propId: e.target.value, operator: nextOp, value: nextVal }
+                                  : r
+                              ),
+                            }));
+                          }}
+                          className="h-7 rounded border border-black/[0.1] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#262626] dark:text-[#F1F1EF]"
+                        >
+                          {database.properties.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </select>
+
+                        <select
+                          aria-label={`Filter rule ${idx + 1} operator`}
+                          value={rule.operator}
+                          onChange={(e) => {
+                            const op = e.target.value as DatabaseFilterOperator;
+                            persistUpdatedSavedView((cur) => ({
+                              ...cur,
+                              filters: cur.filters.map((r) =>
+                                r.id === rule.id ? { ...r, operator: op } : r
+                              ),
+                            }));
+                          }}
+                          className="h-7 rounded border border-black/[0.1] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#262626] dark:text-[#F1F1EF]"
+                        >
+                          {allowedOps.map((op) => (
+                            <option key={op} value={op}>
+                              {DATABASE_FILTER_OPERATOR_LABELS[op]}
+                            </option>
+                          ))}
+                        </select>
+
+                        {needsValue &&
+                          (ruleProp?.options && ruleProp.options.length > 0 ? (
+                            <select
+                              aria-label={`Filter rule ${idx + 1} value`}
+                              value={rule.value ?? ''}
+                              onChange={(e) =>
+                                persistUpdatedSavedView((cur) => ({
+                                  ...cur,
+                                  filters: cur.filters.map((r) =>
+                                    r.id === rule.id ? { ...r, value: e.target.value } : r
+                                  ),
+                                }))
+                              }
+                              className="h-7 rounded border border-black/[0.1] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#262626] dark:text-[#F1F1EF]"
+                            >
+                              {ruleProp.options.map((opt) => (
+                                <option key={opt} value={opt}>
+                                  {opt}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <input
+                              type="text"
+                              aria-label={`Filter rule ${idx + 1} value`}
+                              value={rule.value ?? ''}
+                              onChange={(e) =>
+                                persistUpdatedSavedView((cur) => ({
+                                  ...cur,
+                                  filters: cur.filters.map((r) =>
+                                    r.id === rule.id ? { ...r, value: e.target.value } : r
+                                  ),
+                                }))
+                              }
+                              placeholder="Value..."
+                              className="h-7 w-36 rounded border border-black/[0.1] bg-white px-2 text-xs text-[#37352F] outline-none focus:border-[#2383E2] dark:border-white/[0.12] dark:bg-[#262626] dark:text-[#F1F1EF]"
+                            />
+                          ))}
+
+                        <button
+                          type="button"
+                          aria-label={`Remove filter rule ${idx + 1}`}
+                          onClick={() =>
+                            persistUpdatedSavedView((cur) => ({
+                              ...cur,
+                              filters: cur.filters.filter((r) => r.id !== rule.id),
+                            }))
+                          }
+                          className="flex h-7 w-7 items-center justify-center rounded text-[#787774] hover:bg-black/[0.05] hover:text-red-600 dark:hover:bg-white/[0.07]"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Multi-Column Sort Stack Builder */}
+          {showSortBuilder && (
+            <div
+              data-testid="db-sort-panel"
+              className="mb-2.5 space-y-2 rounded-md border border-black/[0.08] bg-[#FBFBFA] p-3 text-xs dark:border-white/[0.1] dark:bg-[#1E1E1E]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-[#37352F] dark:text-[#E6E5E1]">
+                  Sort order for &ldquo;{activeSavedView.name}&rdquo;
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="db-add-sort-rule-btn"
+                    onClick={() => {
+                      const defaultProp = database.properties[0];
+                      if (!defaultProp) return;
+                      const nextSort: DatabaseSortRule = {
+                        id: `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+                        propId: defaultProp.id,
+                        direction: 'asc',
+                      };
+                      persistUpdatedSavedView((cur) => ({
+                        ...cur,
+                        sorts: [...cur.sorts, nextSort],
+                      }));
+                    }}
+                    className="inline-flex items-center gap-1 rounded bg-white px-2 py-1 text-[11.5px] font-medium text-[#2383E2] border border-black/[0.09] whitespace-nowrap shrink-0 hover:bg-black/[0.03] dark:border-white/[0.12] dark:bg-[#262626] dark:text-[#6CB2F7]"
+                  >
+                    <Plus className="h-3 w-3" />
+                    <span>Add sort</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowSortBuilder(false)}
+                    className="text-[11px] text-[#787774] hover:text-[#37352F] dark:hover:text-white"
+                  >
+                    Done
+                  </button>
+                </div>
+              </div>
+
+              {activeSavedView.sorts.length === 0 ? (
+                <div className="text-[11.5px] text-[#787774] dark:text-[#9B9A97]">
+                  Manual CRDT row order active. Click &ldquo;Add sort&rdquo; to stack multi-column sorts.
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {activeSavedView.sorts.map((sortRule, idx) => (
+                    <div
+                      key={sortRule.id}
+                      data-testid={`db-sort-rule-${idx}`}
+                      className="flex flex-wrap items-center gap-1.5"
+                    >
+                      <span className="w-12 text-[11px] font-mono tabular-nums text-[#787774] dark:text-[#9B9A97]">
+                        #{idx + 1}
+                      </span>
+                      <select
+                        aria-label={`Sort rule ${idx + 1} property`}
+                        value={sortRule.propId}
+                        onChange={(e) =>
+                          persistUpdatedSavedView((cur) => ({
+                            ...cur,
+                            sorts: cur.sorts.map((s) =>
+                              s.id === sortRule.id ? { ...s, propId: e.target.value } : s
+                            ),
+                          }))
+                        }
+                        className="h-7 rounded border border-black/[0.1] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#262626] dark:text-[#F1F1EF]"
+                      >
+                        {database.properties.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                          </option>
+                        ))}
+                      </select>
+
+                      <select
+                        aria-label={`Sort rule ${idx + 1} direction`}
+                        value={sortRule.direction}
+                        onChange={(e) =>
+                          persistUpdatedSavedView((cur) => ({
+                            ...cur,
+                            sorts: cur.sorts.map((s) =>
+                              s.id === sortRule.id
+                                ? { ...s, direction: e.target.value as 'asc' | 'desc' }
+                                : s
+                            ),
+                          }))
+                        }
+                        className="h-7 rounded border border-black/[0.1] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#262626] dark:text-[#F1F1EF]"
+                      >
+                        <option value="asc">Ascending</option>
+                        <option value="desc">Descending</option>
+                      </select>
+
+                      <button
+                        type="button"
+                        aria-label={`Remove sort rule ${idx + 1}`}
+                        onClick={() =>
+                          persistUpdatedSavedView((cur) => ({
+                            ...cur,
+                            sorts: cur.sorts.filter((s) => s.id !== sortRule.id),
+                          }))
+                        }
+                        className="flex h-7 w-7 items-center justify-center rounded text-[#787774] hover:bg-black/[0.05] hover:text-red-600 dark:hover:bg-white/[0.07]"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {showAutomations && !readOnly && onUpdateDatabaseMeta && (
+            <div
+              data-testid="db-automations-panel"
+              className="mb-3 rounded-lg border border-black/[0.09] bg-[#FBFBFA] p-3.5 text-xs dark:border-white/[0.1] dark:bg-[#1E1E1E] space-y-3"
+            >
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="font-semibold text-[#37352F] dark:text-white">
+                    Database Property-Change Automations
+                  </div>
+                  <div className="text-[11px] text-[#787774] dark:text-[#9B9A97]">
+                    Trigger assignee updates or Inbox notifications automatically when a tracker field changes.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAutomations(false)}
+                  className="text-[11px] text-[#787774] hover:text-[#37352F] dark:hover:text-white"
+                >
+                  Close
+                </button>
+              </div>
+
+              {(database.automations ?? []).length > 0 && (
+                <div className="space-y-1.5">
+                  {(database.automations ?? []).map((rule) => {
+                    const trigName =
+                      database.properties.find((p) => p.id === rule.triggerPropId)?.name ||
+                      rule.triggerPropId;
+                    return (
+                      <div
+                        key={rule.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded border border-black/[0.08] bg-white px-3 py-2 dark:border-white/[0.09] dark:bg-[#252525]"
+                      >
+                        <div className="text-[#37352F] dark:text-[#E6E5E1]">
+                          <span className="font-medium">{rule.name}</span>
+                          <span className="text-[#787774] dark:text-[#9B9A97]">
+                            {' '}
+                            · When {trigName} = {rule.triggerEquals}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextRules = (database.automations ?? []).map((r) =>
+                                r.id === rule.id ? { ...r, enabled: !r.enabled } : r
+                              );
+                              onUpdateDatabaseMeta({ automations: nextRules });
+                            }}
+                            className="text-[11px] font-medium text-[#2383E2] hover:underline whitespace-nowrap shrink-0"
+                          >
+                            {rule.enabled ? 'Enabled' : 'Paused'}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Delete automation ${rule.name}`}
+                            onClick={() => {
+                              const nextRules = (database.automations ?? []).filter(
+                                (r) => r.id !== rule.id
+                              );
+                              onUpdateDatabaseMeta({ automations: nextRules });
+                            }}
+                            className="text-[#787774] hover:text-red-600"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-5 gap-2 items-end pt-1">
+                <label className="flex flex-col gap-1 text-[11px] text-[#5C5A54] dark:text-[#A3A29E]">
+                  <span>When Property</span>
+                  <select
+                    value={autoTriggerPropId}
+                    onChange={(e) => setAutoTriggerPropId(e.target.value)}
+                    className="h-8 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] dark:border-white/[0.14] dark:bg-[#252525] dark:text-[#E6E5E1]"
+                  >
+                    {database.properties.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="flex flex-col gap-1 text-[11px] text-[#5C5A54] dark:text-[#A3A29E]">
+                  <span>Equals Value</span>
+                  <input
+                    type="text"
+                    value={autoTriggerEquals}
+                    onChange={(e) => setAutoTriggerEquals(e.target.value)}
+                    placeholder="In Review"
+                    className="h-8 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] dark:border-white/[0.14] dark:bg-[#252525] dark:text-[#E6E5E1]"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1 text-[11px] text-[#5C5A54] dark:text-[#A3A29E]">
+                  <span>Then Action</span>
+                  <select
+                    value={autoActionKind}
+                    onChange={(e) =>
+                      setAutoActionKind(e.target.value as 'notify_inbox' | 'set_property')
+                    }
+                    className="h-8 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] dark:border-white/[0.14] dark:bg-[#252525] dark:text-[#E6E5E1]"
+                  >
+                    <option value="notify_inbox">Notify @handle in Inbox</option>
+                    <option value="set_property">Set Another Property</option>
+                  </select>
+                </label>
+
+                {autoActionKind === 'set_property' ? (
+                  <label className="flex flex-col gap-1 text-[11px] text-[#5C5A54] dark:text-[#A3A29E]">
+                    <span>Target Property &amp; Value</span>
+                    <div className="flex gap-1">
+                      <select
+                        value={autoTargetPropId}
+                        onChange={(e) => setAutoTargetPropId(e.target.value)}
+                        className="h-8 w-1/2 rounded border border-black/[0.12] bg-white px-1.5 text-xs text-[#37352F] dark:border-white/[0.14] dark:bg-[#252525] dark:text-[#E6E5E1]"
+                      >
+                        {database.properties
+                          .filter((p) => p.id !== autoTriggerPropId)
+                          .map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))}
+                      </select>
+                      <input
+                        type="text"
+                        value={autoTargetValue}
+                        onChange={(e) => setAutoTargetValue(e.target.value)}
+                        placeholder="@qa-lead"
+                        className="h-8 w-1/2 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] dark:border-white/[0.14] dark:bg-[#252525] dark:text-[#E6E5E1]"
+                      />
+                    </div>
+                  </label>
+                ) : (
+                  <label className="flex flex-col gap-1 text-[11px] text-[#5C5A54] dark:text-[#A3A29E]">
+                    <span>Recipient Handle</span>
+                    <input
+                      type="text"
+                      value={autoTargetValue}
+                      onChange={(e) => setAutoTargetValue(e.target.value)}
+                      placeholder="@qa-lead"
+                      className="h-8 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] dark:border-white/[0.14] dark:bg-[#252525] dark:text-[#E6E5E1]"
+                    />
+                  </label>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!autoTriggerPropId || !autoTriggerEquals.trim()) return;
+                    const trigProp = database.properties.find((p) => p.id === autoTriggerPropId);
+                    const newRule: DatabaseAutomationRule = {
+                      id: `auto_${Date.now().toString(36)}`,
+                      name:
+                        autoActionKind === 'notify_inbox'
+                          ? `Notify ${autoTargetValue || '@qa-lead'} on ${autoTriggerEquals}`
+                          : `Auto-set field on ${trigProp?.name || 'change'} = ${autoTriggerEquals}`,
+                      enabled: true,
+                      triggerPropId: autoTriggerPropId,
+                      triggerEquals: autoTriggerEquals.trim(),
+                      actions:
+                        autoActionKind === 'notify_inbox'
+                          ? [
+                              {
+                                kind: 'notify_inbox',
+                                recipient: autoTargetValue.trim() || '@qa-lead',
+                                messageTemplate: `{{row.title}} moved to ${autoTriggerEquals.trim()}`,
+                              },
+                            ]
+                          : [
+                              {
+                                kind: 'set_property',
+                                targetPropId: autoTargetPropId,
+                                value: autoTargetValue,
+                              },
+                            ],
+                    };
+                    onUpdateDatabaseMeta({
+                      automations: [...(database.automations ?? []), newRule],
+                    });
+                  }}
+                  className="h-8 rounded-md bg-[#37352F] px-3 text-xs font-medium text-white whitespace-nowrap shrink-0 hover:bg-[#262520] dark:bg-[#E6E5E1] dark:text-[#191919]"
+                >
+                  Add Rule
+                </button>
+              </div>
+            </div>
+          )}
+
+          {csvNotice && (
+            <div className="mb-3 flex items-center justify-between rounded-md border border-emerald-600/25 bg-emerald-500/[0.07] px-3 py-1.5 text-xs text-emerald-800 dark:text-emerald-300">
+              <span>{csvNotice}</span>
+              <button type="button" onClick={() => setCsvNotice(null)} className="text-[11px] opacity-75 hover:opacity-100">
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {/* VIEW 0: FULL DATA CANVAS VIEW */}
+          {view === 'canvas' && (
+            <DatabaseCanvasView
+              database={database}
+              rows={filteredRows}
+              activeGroupFilter={canvasActiveGroupFilter}
+              onFilterByGroup={applyCanvasGroupFilter}
+              onUpdateCanvasConfig={(nextCfg: DatabaseCanvasConfig) =>
+                onUpdateDatabaseMeta?.({ canvasConfig: nextCfg })
+              }
+              onRecordSnapshot={(snap: DatabaseSnapshotRecord) =>
+                onUpdateDatabaseMeta?.({ snapshots: [...(database.snapshots ?? []), snap] })
+              }
+            />
+          )}
+
+          {/* VIEW 1 & SPLIT: TABLE + OPTIONAL LIVE DATA CANVAS */}
+          {(view === 'table' || view === 'split') && (() => {
+            const virtualWin =
+              filteredRows.length > 80
+                ? computeVirtualWindow({
+                    totalCount: filteredRows.length,
+                    scrollTop: tableScrollTop,
+                    viewportHeight: 600,
+                    rowHeight: 40,
+                    overscan: 10,
+                  })
+                : null;
+            const visibleRows = virtualWin
+              ? filteredRows.slice(virtualWin.startIndex, virtualWin.endIndex)
+              : filteredRows;
+
+            return (
+              <div className={view === 'split' ? 'grid grid-cols-1 gap-5 xl:grid-cols-12' : ''}>
+                <div className={view === 'split' ? 'xl:col-span-6' : ''}>
+                  <div className="overflow-hidden border-t border-b border-black/[0.08] dark:border-white/[0.08]">
+                    <div
+                      data-testid="database-table-scroll"
+                      onScroll={(e) => setTableScrollTop(e.currentTarget.scrollTop)}
+                      className="max-h-[680px] overflow-auto"
+                    >
+                      <table className="w-full border-collapse text-left">
+                        <thead className="sticky top-0 z-10">
+                          <tr className="border-b border-black/[0.08] bg-white text-[11.5px] font-normal text-[#787774] dark:border-white/[0.08] dark:bg-[#191919] dark:text-[#8E8D89]">
+                            {visibleProperties.map((prop) => {
+                              const typeGlyph = getPropertyGlyph(prop.type, prop.name);
+                              const isFrozen = Boolean(prop.frozen);
+                              return (
+                                <th
+                                  key={prop.id}
+                                  className={`border-r border-black/[0.055] p-0 font-normal whitespace-nowrap last:border-r-0 dark:border-white/[0.06] ${
+                                    isFrozen
+                                      ? 'sticky left-0 z-20 bg-white dark:bg-[#191919]'
+                                      : ''
+                                  } ${prop.type === 'number' || prop.type === 'rollup' ? 'text-right' : ''}`}
+                                  style={{
+                                    minWidth: `${
+                                      prop.type === 'title'
+                                        ? Math.max(prop.width ?? 270, 270)
+                                        : prop.width ?? 120
+                                    }px`,
+                                  }}
+                                >
+                                  <button
+                                    type="button"
+                                    data-testid={`db-col-header-${prop.id}`}
+                                    onClick={(e) => openColumnMenu(prop.id, e.currentTarget)}
+                                    className={`flex w-full items-center gap-1.5 px-2.5 py-1.5 transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.05] ${
+                                      prop.type === 'number' || prop.type === 'rollup'
+                                        ? 'justify-end'
+                                        : 'justify-start'
+                                    }`}
+                                  >
+                                    <span className="text-[10.5px] opacity-75">{typeGlyph}</span>
+                                    <span>{prop.name}</span>
+                                    {isFrozen && <Pin className="h-2.5 w-2.5 text-[#2383E2]" />}
+                                  </button>
+                                </th>
+                              );
+                            })}
+                            <th className="w-12 px-2 py-1.5 text-right">
+                              {!readOnly && (
+                                <button
+                                  type="button"
+                                  onClick={() => setShowAddCol((v) => !v)}
+                                  aria-label="Add property column"
+                                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-xs text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:hover:bg-white/[0.08] dark:hover:text-white"
+                                >
+                                  <Plus className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-black/[0.055] dark:divide-white/[0.055]">
+                          {filteredRows.length === 0 ? (
+                            <tr>
+                              <td
+                                colSpan={visibleProperties.length + 1}
+                                className="px-4 py-8 text-center text-xs text-[#787774]"
+                              >
+                                {readOnly
+                                  ? 'No matching items found.'
+                                  : 'No matching items found. Click "New" to add a row.'}
+                              </td>
+                            </tr>
+                          ) : (
+                            <>
+                              {virtualWin && virtualWin.topSpacerPx > 0 && (
+                                <tr aria-hidden="true" style={{ height: `${virtualWin.topSpacerPx}px` }}>
+                                  <td colSpan={visibleProperties.length + 1} />
+                                </tr>
+                              )}
+                              {visibleRows.map((row) => {
+                                const isActiveRow = peekRowId === row.id;
+                                return (
+                                  <tr
+                                    key={row.id}
+                                    data-testid={`db-table-row-${row.id}`}
+                                    onContextMenu={(e) => {
+                                      e.preventDefault();
+                                      openRowMenu(row.id, e.clientX, e.clientY);
+                                    }}
+                                    className={`group h-[34px] transition-colors ${
+                                      isActiveRow
+                                        ? 'bg-[#2383E2]/[0.06] ring-1 ring-inset ring-[#2383E2] dark:bg-[#2383E2]/[0.12]'
+                                        : 'hover:bg-black/[0.02] dark:hover:bg-white/[0.03]'
+                                    }`}
+                                  >
+                                    {visibleProperties.map((prop) => {
+                                      const isFrozen = Boolean(prop.frozen);
+                                      return (
+                                        <td
+                                          key={prop.id}
+                                          className={`border-r border-black/[0.05] px-2.5 py-1 last:border-r-0 dark:border-white/[0.055] ${
+                                            isFrozen
+                                              ? 'sticky left-0 z-10 bg-white dark:bg-[#191919]'
+                                              : ''
+                                          }`}
+                                        >
+                                          {renderCellEditor(row, prop)}
+                                        </td>
+                                      );
+                                    })}
+                                    <td className="px-1.5 py-1 text-right">
+                                      <div className="flex items-center justify-end gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            const r = e.currentTarget.getBoundingClientRect();
+                                            openRowMenu(row.id, r.left - 220, r.bottom + 4);
+                                          }}
+                                          aria-label={`More actions for ${String(row.properties[titleProp?.id] ?? 'item')}`}
+                                          className="rounded p-1 text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:hover:bg-white/[0.08] dark:hover:text-white"
+                                        >
+                                          <MoreHorizontal className="h-3.5 w-3.5" />
+                                        </button>
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                              {virtualWin && virtualWin.bottomSpacerPx > 0 && (
+                                <tr aria-hidden="true" style={{ height: `${virtualWin.bottomSpacerPx}px` }}>
+                                  <td colSpan={visibleProperties.length + 1} />
+                                </tr>
+                              )}
+                            </>
+                          )}
+                        </tbody>
+                        <tfoot>
+                          <tr
+                            data-testid="database-rollup-row"
+                            className="border-t border-black/[0.08] bg-[#FBFBFA] text-[11.5px] text-[#787774] dark:border-white/[0.08] dark:bg-[#1E1E1E] dark:text-[#9B9A97]"
+                          >
+                            {visibleProperties.map((prop) => {
+                              const explicitCalc = computeColumnCalculation(filteredRows, prop);
+                              const numStat = numericSumByProp.get(prop.id);
+                              let cellText = '';
+                              if (explicitCalc) {
+                                cellText = `${explicitCalc.label} ${explicitCalc.value}`;
+                              } else if (prop.type === 'title') {
+                                cellText = `Count ${rollups.totalRows}`;
+                              } else if (prop.type === 'checkbox' || prop.type === 'status') {
+                                cellText = `${rollups.completionPercent}% done`;
+                              } else if (numStat) {
+                                cellText = `Σ ${numStat.sum}`;
+                              } else if (prop.type === 'formula') {
+                                cellText = 'fx live';
+                              } else if (prop.type === 'rollup') {
+                                cellText = 'rollup';
+                              }
+                              return (
+                                <td
+                                  key={prop.id}
+                                  className={`border-r border-black/[0.05] px-2.5 py-1.5 font-mono tabular-nums last:border-r-0 dark:border-white/[0.05] ${
+                                    prop.type === 'number' || prop.type === 'formula' || prop.type === 'rollup'
+                                      ? 'text-right'
+                                      : ''
+                                  }`}
+                                >
+                                  {cellText}
+                                </td>
+                              );
+                            })}
+                            <td className="px-2 py-1.5 text-right font-mono tabular-nums text-[11px]">
+                              {filteredRows.length}
+                            </td>
+                          </tr>
+                        </tfoot>
+                      </table>
+                    </div>
+
+                    {showAddCol && (
+                      <form
+                        onSubmit={handleCreateProperty}
+                        className="flex flex-wrap items-center gap-2 border-t border-black/[0.07] bg-[#FBFBFA] px-3 py-2 dark:border-white/[0.08] dark:bg-[#202020]"
+                      >
+                        <input
+                          type="text"
+                          data-testid="new-column-name-input"
+                          value={newColName}
+                          onChange={(e) => setNewColName(e.target.value)}
+                          placeholder="Property name..."
+                          required
+                          className="h-7 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#252525] dark:text-white"
+                        />
+                        <select
+                          data-testid="new-column-type-select"
+                          value={newColType}
+                          onChange={(e) => setNewColType(e.target.value as DatabaseProperty['type'])}
+                          className="h-7 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#252525] dark:text-white"
+                        >
+                          <option value="select">Select</option>
+                          <option value="person">Text / Person</option>
+                          <option value="number">Number</option>
+                          <option value="date">Date</option>
+                          <option value="checkbox">Checkbox</option>
+                          <option value="relation">Relation (Cross-DB)</option>
+                          <option value="rollup">Rollup</option>
+                          <option value="button">Action Button</option>
+                          <option value="formula">Formula (fx)</option>
+                        </select>
+                        {newColType === 'relation' && databasePages.length > 0 && (
+                          <select
+                            aria-label="Target database for relation"
+                            value={newColRelTarget}
+                            onChange={(e) => setNewColRelTarget(e.target.value)}
+                            className="h-7 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#252525] dark:text-white"
+                          >
+                            <option value="">Auto target DB</option>
+                            {databasePages.map((dp) => (
+                              <option key={dp.id} value={dp.id}>
+                                {dp.icon} {dp.title}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        {newColType === 'rollup' && (
+                          <select
+                            aria-label="Rollup aggregation"
+                            value={newColRollupAgg}
+                            onChange={(e) => setNewColRollupAgg(e.target.value as RollupAggregationType)}
+                            className="h-7 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#252525] dark:text-white"
+                          >
+                            <option value="sum">Sum</option>
+                            <option value="count">Count</option>
+                            <option value="avg">Average</option>
+                            <option value="percent_checked">% Done</option>
+                            <option value="list_titles">List Titles</option>
+                          </select>
+                        )}
+                        {newColType === 'formula' && (
+                          <input
+                            type="text"
+                            data-testid="new-column-formula-input"
+                            value={newColFormula}
+                            onChange={(e) => setNewColFormula(e.target.value)}
+                            placeholder="e.g. if(Done, Points * 10, Points * 2) or daysUntil(Due Date)"
+                            className="h-7 min-w-[230px] flex-1 rounded border border-black/[0.12] bg-white px-2 font-mono text-xs text-[#0F7B6C] outline-none dark:border-white/[0.12] dark:bg-[#252525] dark:text-[#4DAA95]"
+                          />
+                        )}
+                        <button
+                          type="submit"
+                          data-testid="submit-add-column-btn"
+                          className="h-7 rounded bg-[#37352F] px-2.5 text-xs font-medium text-white dark:bg-[#E6E5E1] dark:text-[#191919]"
+                        >
+                          Add Column
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowAddCol(false)}
+                          className="h-7 px-2 text-xs text-[#787774]"
+                        >
+                          Cancel
+                        </button>
+                      </form>
+                    )}
+
+                    <div className="flex items-center justify-between border-t border-black/[0.06] px-3 py-1.5 text-xs text-[#787774] dark:border-white/[0.06]">
+                      {!readOnly ? (
+                        <button
+                          type="button"
+                          onClick={() => onAddRow()}
+                          className="flex items-center gap-1 hover:text-[#37352F] dark:hover:text-white"
+                        >
+                          <Plus className="h-3.5 w-3.5" /> New page
+                        </button>
+                      ) : (
+                        <span className="text-[11px] text-[#9B9A97]">Read-only table</span>
+                      )}
+                      <span className="tabular-nums">Count {filteredRows.length}</span>
+                    </div>
+                  </div>
+                </div>
+
+                {view === 'split' && (
+                  <div className="xl:col-span-6">
+                    <DatabaseCanvasView
+                      database={database}
+                      rows={filteredRows}
+                      compact
+                      activeGroupFilter={canvasActiveGroupFilter}
+                      onFilterByGroup={applyCanvasGroupFilter}
+                      onUpdateCanvasConfig={(nextCfg: DatabaseCanvasConfig) =>
+                        onUpdateDatabaseMeta?.({ canvasConfig: nextCfg })
+                      }
+                      onRecordSnapshot={(snap: DatabaseSnapshotRecord) =>
+                        onUpdateDatabaseMeta?.({ snapshots: [...(database.snapshots ?? []), snap] })
+                      }
+                    />
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* VIEW 2: BOARD (KANBAN) VIEW */}
+          {view === 'board' && statusProp && (
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
+              {(statusProp.options ?? ['Backlog', 'In Progress', 'In Review', 'Shipped']).map((group) => {
+                const groupRows = filteredRows.filter(
+                  (r) => String(r.properties[statusProp.id] ?? '') === group
+                );
+                return (
+                  <div
+                    key={group}
+                    onDragOver={(e) => {
+                      if (!readOnly) e.preventDefault();
+                    }}
+                    onDrop={(e) => {
+                      if (readOnly) return;
+                      e.preventDefault();
+                      if (dragRowId) {
+                        onUpdateRow(dragRowId, statusProp.id, group);
+                        setDragRowId(null);
+                      }
+                    }}
+                    className="flex min-h-[260px] flex-col rounded-lg border border-black/[0.07] bg-[#FBFBFA] p-2.5 dark:border-white/[0.08] dark:bg-[#202020]"
+                  >
+                    <div className="mb-2.5 flex items-center justify-between px-1">
+                      <span
+                        className={`inline-flex items-center rounded-[4px] px-1.5 py-0.5 text-[12px] font-medium ${
+                          CATEGORY_COLOR_THEMES[
+                            resolveCategoryColorKey(group, statusProp.optionColors)
+                          ].chipClass
+                        }`}
+                      >
+                        {group}
+                      </span>
+                      <span className="tabular-nums text-xs text-[#787774]">{groupRows.length}</span>
+                    </div>
+
+                    <div className="flex-1 space-y-2">
+                      {groupRows.map((row) => (
+                        <div
+                          key={row.id}
+                          draggable={!readOnly}
+                          onDragStart={() => {
+                            if (!readOnly) setDragRowId(row.id);
+                          }}
+                          className={`rounded-md border bg-white p-3 transition-shadow hover:shadow-sm dark:bg-[#262626] ${
+                            peekRowId === row.id
+                              ? 'border-[#2383E2]'
+                              : 'border-black/[0.08] dark:border-white/[0.09]'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setPeekRowId(row.id)}
+                            className="w-full text-left text-[13.5px] font-medium leading-snug text-[#37352F] hover:underline dark:text-[#E6E5E1]"
+                          >
+                            {String(row.properties[titleProp?.id] ?? 'Untitled')}
+                          </button>
+                          <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-[#787774] dark:text-[#9B9A97]">
+                            {database.properties
+                              .filter((p) => p.id !== titleProp?.id && p.id !== statusProp.id)
+                              .slice(0, 3)
+                              .map((p, idx) => {
+                                const v = row.properties[p.id];
+                                if (v === undefined || v === '' || typeof v === 'boolean') return null;
+                                return (
+                                  <React.Fragment key={p.id}>
+                                    {idx > 0 && <span aria-hidden="true">·</span>}
+                                    <span className={p.type === 'number' || p.type === 'date' ? 'font-mono tabular-nums' : ''}>
+                                      {String(v)}
+                                    </span>
+                                  </React.Fragment>
+                                );
+                              })}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {!readOnly && (
+                      <button
+                        type="button"
+                        aria-label={`Add item to ${group}`}
+                        onClick={() => {
+                          const id = onAddRow({ [statusProp.id]: group });
+                          setPeekRowId(id);
+                        }}
+                        className="mt-2 flex items-center gap-1 rounded px-2 py-1.5 text-xs text-[#787774] hover:bg-black/[0.05] hover:text-[#37352F] dark:hover:bg-white/[0.07] dark:hover:text-white"
+                      >
+                        <Plus className="h-3.5 w-3.5" /> New
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* VIEW 3: LIST VIEW */}
+          {view === 'list' && (
+            <div className="divide-y divide-black/[0.06] rounded-lg border border-black/[0.08] dark:divide-white/[0.07] dark:border-white/[0.09]">
+              {filteredRows.map((row) => (
+                <div
+                  key={row.id}
+                  className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setPeekRowId(row.id)}
+                    className="text-left text-[14px] font-medium text-[#37352F] hover:underline dark:text-[#E6E5E1]"
+                  >
+                    {String(row.properties[titleProp?.id] ?? 'Untitled')}
+                  </button>
+                  <div className="flex items-center gap-3 text-xs text-[#787774] dark:text-[#9B9A97]">
+                    {statusProp && (
+                      <span className={`font-medium ${STATUS_DOT_TEXT[String(row.properties[statusProp.id])] ?? ''}`}>
+                        {String(row.properties[statusProp.id] ?? '')}
+                      </span>
+                    )}
+                    {database.properties
+                      .filter((p) => p.type === 'person' || p.type === 'date')
+                      .slice(0, 2)
+                      .map((p) => (
+                        <span key={p.id} className={p.type === 'date' ? 'font-mono tabular-nums' : ''}>
+                          {String(row.properties[p.id] ?? '')}
+                        </span>
+                      ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* VIEW 4: GALLERY VIEW */}
+          {view === 'gallery' && (
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              {filteredRows.map((row) => (
+                <button
+                  key={row.id}
+                  type="button"
+                  onClick={() => setPeekRowId(row.id)}
+                  className="group flex flex-col overflow-hidden rounded-lg border border-black/[0.08] bg-white text-left transition-shadow hover:shadow-md dark:border-white/[0.09] dark:bg-[#222222]"
+                >
+                  {row.cover ? (
+                    <img
+                      src={row.cover}
+                      alt={String(row.properties[titleProp?.id] ?? 'Card cover')}
+                      referrerPolicy="no-referrer"
+                      className="h-32 w-full object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-32 w-full items-center justify-center bg-[#F7F6F3] px-4 text-xs text-[#9B9A97] dark:bg-[#282828]">
+                      {database.title}
+                    </div>
+                  )}
+                  <div className="p-3.5">
+                    <div className="text-[14px] font-semibold text-[#37352F] dark:text-[#E6E5E1]">
+                      {String(row.properties[titleProp?.id] ?? 'Untitled')}
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-[#787774] dark:text-[#9B9A97]">
+                      {statusProp && (
+                        <span className={`font-medium ${STATUS_DOT_TEXT[String(row.properties[statusProp.id])] ?? ''}`}>
+                          {String(row.properties[statusProp.id] ?? '')}
+                        </span>
+                      )}
+                      <span aria-hidden="true">·</span>
+                      <span>{String(row.properties.prop_owner ?? row.properties.prop_priority ?? 'Unassigned')}</span>
+                    </div>
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* VIEW 5: TIMELINE (ROADMAP) VIEW */}
+          {view === 'timeline' && (
+            <div
+              data-testid="database-timeline-view"
+              className="overflow-hidden rounded-lg border border-black/[0.08] bg-white dark:border-white/[0.09] dark:bg-[#1E1E1E]"
+            >
+              {(() => {
+                const parsedItems = filteredRows.map((row, idx) => {
+                  const rawDate = dateProp ? String(row.properties[dateProp.id] ?? '') : '';
+                  const ts = rawDate ? Date.parse(rawDate) : Number.NaN;
+                  const fallbackTs = Date.now() + idx * 3 * 86400 * 1000;
+                  return {
+                    row,
+                    ts: Number.isFinite(ts) ? ts : fallbackTs,
+                    hasExplicitDate: Number.isFinite(ts),
+                    dateLabel: Number.isFinite(ts) ? rawDate : 'Unscheduled',
+                  };
+                });
+                parsedItems.sort((a, b) => a.ts - b.ts);
+                const minTs = parsedItems.length > 0 ? parsedItems[0].ts - 2 * 86400 * 1000 : Date.now();
+                const maxTs =
+                  parsedItems.length > 0
+                    ? Math.max(parsedItems[parsedItems.length - 1].ts + 4 * 86400 * 1000, minTs + 10 * 86400 * 1000)
+                    : minTs + 14 * 86400 * 1000;
+                const span = Math.max(1, maxTs - minTs);
+                const todayPct = Math.max(0, Math.min(100, ((Date.now() - minTs) / span) * 100));
+
+                return (
+                  <div>
+                    <div className="flex items-center justify-between border-b border-black/[0.07] bg-[#FBFBFA] px-4 py-2 text-xs text-[#787774] dark:border-white/[0.08] dark:bg-[#232323]">
+                      <span className="font-medium text-[#37352F] dark:text-[#E6E5E1]">
+                        Schedule Timeline {dateProp ? `· by ${dateProp.name}` : '· auto-spaced'}
+                      </span>
+                      <span className="font-mono text-[11px] tabular-nums">
+                        {new Date(minTs).toISOString().slice(0, 10)} → {new Date(maxTs).toISOString().slice(0, 10)}
+                      </span>
+                    </div>
+                    <div className="relative divide-y divide-black/[0.05] dark:divide-white/[0.06]">
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute top-0 bottom-0 z-10 w-px bg-[#2383E2]/45"
+                        style={{ left: `calc(220px + (100% - 220px) * ${todayPct / 100})` }}
+                      />
+                      {parsedItems.length === 0 ? (
+                        <div className="px-4 py-8 text-center text-xs text-[#787774]">
+                          No items in timeline.
+                        </div>
+                      ) : (
+                        parsedItems.map(({ row, ts, dateLabel, hasExplicitDate }) => {
+                          const leftPct = Math.max(1, Math.min(78, ((ts - minTs) / span) * 100));
+                          const statusText = statusProp ? String(row.properties[statusProp.id] ?? '') : '';
+                          const isDone = statusText === 'Shipped' || statusText === 'Done';
+                          return (
+                            <div key={row.id} className="flex items-center">
+                              <button
+                                type="button"
+                                onClick={() => setPeekRowId(row.id)}
+                                className="w-[220px] shrink-0 truncate border-r border-black/[0.06] px-3.5 py-2.5 text-left text-xs font-medium text-[#37352F] hover:bg-black/[0.03] dark:border-white/[0.06] dark:text-[#E6E5E1] dark:hover:bg-white/[0.04]"
+                              >
+                                {String(row.properties[titleProp?.id] ?? 'Untitled')}
+                              </button>
+                              <div className="relative h-10 flex-1 overflow-hidden px-3">
+                                <button
+                                  type="button"
+                                  onClick={() => setPeekRowId(row.id)}
+                                  style={{ left: `${leftPct}%` }}
+                                  className={`absolute top-1.5 flex h-7 max-w-[240px] items-center gap-2 rounded-md border px-2.5 text-xs font-medium shadow-2xs transition-colors ${
+                                    isDone
+                                      ? 'border-emerald-600/30 bg-emerald-500/12 text-emerald-800 dark:text-emerald-300'
+                                      : hasExplicitDate
+                                        ? 'border-[#2383E2]/35 bg-[#2383E2]/12 text-[#1A5FA8] dark:text-[#7EB9F0]'
+                                        : 'border-black/[0.12] bg-[#F7F6F3] text-[#5C5A54] dark:border-white/[0.14] dark:bg-[#2A2A2A] dark:text-[#C5C4C0]'
+                                  }`}
+                                >
+                                  <span className="truncate">
+                                    {String(row.properties[titleProp?.id] ?? 'Item')}
+                                  </span>
+                                  <span className="shrink-0 font-mono text-[10px] opacity-75 tabular-nums">
+                                    {dateLabel}
+                                  </span>
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           )}
         </div>
-        );
-      })()}
 
-      {/* VIEW 2: BOARD (KANBAN) VIEW */}
-      {view === 'board' && statusProp && (
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
-          {(statusProp.options ?? ['Backlog', 'In Progress', 'In Review', 'Shipped']).map((group) => {
-            const groupRows = filteredRows.filter(
-              (r) => String(r.properties[statusProp.id] ?? '') === group
-            );
-            return (
-              <div
-                key={group}
-                onDragOver={(e) => {
-                  if (!readOnly) e.preventDefault();
-                }}
-                onDrop={(e) => {
-                  if (readOnly) return;
-                  e.preventDefault();
-                  if (dragRowId) {
-                    onUpdateRow(dragRowId, statusProp.id, group);
-                    setDragRowId(null);
-                  }
-                }}
-                className="flex min-h-[260px] flex-col rounded-lg border border-black/[0.07] bg-[#FBFBFA] p-2.5 dark:border-white/[0.08] dark:bg-[#202020]"
-              >
-                <div className="mb-2.5 flex items-center justify-between px-1">
-                  <span
-                    className={`inline-flex items-center rounded-[4px] px-1.5 py-0.5 text-[12px] font-medium ${
-                      CATEGORY_COLOR_THEMES[
-                        resolveCategoryColorKey(group, statusProp.optionColors)
-                      ].chipClass
-                    }`}
+        {/* RIGHT PANE: Side-by-Side Docked Row Detail Sheet (023433_7475f714.png — zero dark modal backdrop!) */}
+        {peekRow && !peekRow.deleted && (
+          <aside
+            role="region"
+            aria-label="Database item details"
+            data-testid="database-side-peek-sheet"
+            className={`mt-4 flex flex-col border-t border-black/[0.08] bg-white pt-3 lg:mt-0 lg:shrink-0 lg:border-t-0 lg:border-l lg:pl-7 lg:pr-2 lg:pt-0 dark:border-white/[0.08] dark:bg-[#191919] ${
+              peekExpanded ? 'lg:w-[66%]' : 'lg:w-[50%]'
+            }`}
+          >
+            {/* Top Sheet Controls */}
+            <div className="mb-4 flex items-center justify-between">
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  data-testid="db-side-peek-close-btn"
+                  onClick={() => setPeekRowId(null)}
+                  aria-label="Close item side peek"
+                  className="flex h-7 w-7 items-center justify-center rounded text-[#787774] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
+                >
+                  <ChevronsRight className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPeekExpanded((v) => !v)}
+                  aria-label={peekExpanded ? 'Restore split width' : 'Expand side peek width'}
+                  className="flex h-7 w-7 items-center justify-center rounded text-[#787774] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
+                >
+                  <Maximize2 className="h-3.5 w-3.5" />
+                </button>
+                {onNavigatePage && (
+                  <button
+                    type="button"
+                    data-testid="db-peek-open-full-page-btn"
+                    onClick={() => {
+                      const ensuredId =
+                        peekRow.pageId ?? onEnsureRowPage?.(peekRow.id) ?? null;
+                      if (ensuredId) {
+                        onNavigatePage(ensuredId);
+                      }
+                    }}
+                    className="inline-flex h-7 items-center gap-1 rounded px-2 text-[12px] font-medium text-[#5A5852] whitespace-nowrap shrink-0 hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#C8C7C3] dark:hover:bg-white/[0.06] dark:hover:text-white"
                   >
-                    {group}
-                  </span>
-                  <span className="tabular-nums text-xs text-[#787774]">{groupRows.length}</span>
-                </div>
+                    <span>Open in full page</span>
+                  </button>
+                )}
+              </div>
 
-                <div className="flex-1 space-y-2">
-                  {groupRows.map((row) => (
-                    <div
-                      key={row.id}
-                      draggable={!readOnly}
-                      onDragStart={() => {
-                        if (!readOnly) setDragRowId(row.id);
-                      }}
-                      className="rounded-md border border-black/[0.08] bg-white p-3 transition-shadow hover:shadow-sm dark:border-white/[0.09] dark:bg-[#262626]"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => setPeekRowId(row.id)}
-                        className="w-full text-left text-[13.5px] font-medium leading-snug text-[#37352F] hover:underline dark:text-[#E6E5E1]"
-                      >
-                        {String(row.properties[titleProp?.id] ?? 'Untitled')}
-                      </button>
-                      <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-[#787774] dark:text-[#9B9A97]">
-                        {database.properties
-                          .filter((p) => p.id !== titleProp?.id && p.id !== statusProp.id)
-                          .slice(0, 3)
-                          .map((p, idx) => {
-                            const v = row.properties[p.id];
-                            if (v === undefined || v === '' || typeof v === 'boolean') return null;
-                            return (
-                              <React.Fragment key={p.id}>
-                                {idx > 0 && <span aria-hidden="true">·</span>}
-                                <span className={p.type === 'number' || p.type === 'date' ? 'font-mono tabular-nums' : ''}>
-                                  {String(v)}
-                                </span>
-                              </React.Fragment>
-                            );
-                          })}
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    try {
+                      void navigator.clipboard.writeText(
+                        `${window.location.origin}/?row=${peekRow.id}`
+                      );
+                    } catch {
+                      // ignore
+                    }
+                    setCsvNotice('Copied row share link.');
+                  }}
+                  className="inline-flex h-7 items-center gap-1.5 rounded px-2 text-[12px] text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#C8C7C3] dark:hover:bg-white/[0.06] dark:hover:text-white"
+                >
+                  <Globe className="h-3.5 w-3.5 opacity-75" />
+                  <span>Share</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label={peekRow.isFavorite ? 'Remove item from Favorites' : 'Add item to Favorites'}
+                  onClick={() =>
+                    onUpdateRowMeta?.(peekRow.id, { isFavorite: !peekRow.isFavorite })
+                  }
+                  className={`flex h-7 w-7 items-center justify-center rounded hover:bg-black/[0.05] dark:hover:bg-white/[0.06] ${
+                    peekRow.isFavorite
+                      ? 'text-amber-500'
+                      : 'text-[#787774] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white'
+                  }`}
+                >
+                  <Star className={`h-4 w-4 ${peekRow.isFavorite ? 'fill-current' : ''}`} />
+                </button>
+                <button
+                  type="button"
+                  aria-label="More item actions"
+                  onClick={(e) => {
+                    const r = e.currentTarget.getBoundingClientRect();
+                    openRowMenu(peekRow.id, r.left - 220, r.bottom + 4);
+                  }}
+                  className="flex h-7 w-7 items-center justify-center rounded text-[#787774] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
+                >
+                  <MoreHorizontal className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Large Multiline Editable Row Title */}
+            {titleProp &&
+              (() => {
+                const rawTitle = String(peekRow.properties[titleProp.id] ?? '');
+                const titleRows = Math.max(1, Math.min(4, Math.ceil(rawTitle.length / 54)));
+                return readOnly ? (
+                  <h2 className="mb-5 text-[24px] font-bold leading-snug tracking-tight text-[#37352F] dark:text-[#F1F1EF]">
+                    {rawTitle || 'Untitled'}
+                  </h2>
+                ) : (
+                  <textarea
+                    rows={titleRows}
+                    aria-label="Item title"
+                    data-testid="side-peek-title-input"
+                    value={rawTitle}
+                    onChange={(e) => onUpdateRow(peekRow.id, titleProp.id, e.target.value)}
+                    placeholder="Untitled"
+                    className="mb-5 w-full resize-none bg-transparent text-[24px] font-bold leading-snug tracking-tight text-[#37352F] outline-none placeholder:text-[#9B9A97] dark:text-[#F1F1EF]"
+                  />
+                );
+              })()}
+
+            {/* Borderless Notion 2-Column Vertical Property List */}
+            <div className="space-y-0.5">
+              {database.properties
+                .filter((p) => p.id !== titleProp?.id)
+                .map((prop) => (
+                  <div
+                    key={prop.id}
+                    className="grid grid-cols-[148px_1fr] items-start gap-3 rounded px-1.5 py-1.5 transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
+                  >
+                    <div className="flex items-center gap-2 pt-0.5 text-[12.5px] text-[#787774] dark:text-[#9B9A97]">
+                      <span className="w-4 shrink-0 text-center font-mono text-[11px] opacity-80">
+                        {getPropertyGlyph(prop.type, prop.name)}
+                      </span>
+                      <span className="truncate">{prop.name}</span>
+                    </div>
+                    <div className="min-w-0">
+                      {renderCellEditor(peekRow, prop, { inSidePeek: true })}
+                    </div>
+                  </div>
+                ))}
+
+              {!readOnly && (
+                <button
+                  type="button"
+                  data-testid="side-peek-add-property-btn"
+                  onClick={() => setShowAddCol(true)}
+                  className="mt-1 inline-flex items-center gap-1.5 rounded px-1.5 py-1 text-[12px] text-[#787774] hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.05] dark:hover:text-white"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Add a property</span>
+                </button>
+              )}
+            </div>
+
+            {/* Discussions Section */}
+            <div className="mt-5 border-t border-black/[0.07] pt-4 dark:border-white/[0.07]">
+              <div className="mb-2.5 text-[11.5px] font-medium text-[#787774] dark:text-[#9B9A97]">
+                Discussions
+              </div>
+
+              {(peekRow.comments ?? []).length > 0 && (
+                <div className="mb-3 space-y-2">
+                  {(peekRow.comments ?? []).map((c) => (
+                    <div key={c.id} className="flex items-start gap-2 text-[12.5px]">
+                      <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#337EA9] text-[10px] font-semibold text-white">
+                        {(c.author || 'K').slice(0, 1).toUpperCase()}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium text-[#37352F] dark:text-[#EAE9E5]">
+                            {c.author}
+                          </span>
+                          <span className="text-[11px] tabular-nums text-[#787774]">
+                            {formatNotionRelativeTime(c.createdAt)}
+                          </span>
+                        </div>
+                        <p className="text-[#5A5852] dark:text-[#C8C7C3]">{c.text}</p>
                       </div>
                     </div>
                   ))}
                 </div>
-
-                {!readOnly && (
-                  <button
-                    type="button"
-                    aria-label={`Add item to ${group}`}
-                    onClick={() => {
-                      const id = onAddRow({ [statusProp.id]: group });
-                      setPeekRowId(id);
-                    }}
-                    className="mt-2 flex items-center gap-1 rounded px-2 py-1.5 text-xs text-[#787774] hover:bg-black/[0.05] hover:text-[#37352F] dark:hover:bg-white/[0.07] dark:hover:text-white"
-                  >
-                    <Plus className="h-3.5 w-3.5" /> New
-                  </button>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      {/* VIEW 3: LIST VIEW */}
-      {view === 'list' && (
-        <div className="divide-y divide-black/[0.06] rounded-lg border border-black/[0.08] dark:divide-white/[0.07] dark:border-white/[0.09]">
-          {filteredRows.map((row) => (
-            <div
-              key={row.id}
-              className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
-            >
-              <button
-                type="button"
-                onClick={() => setPeekRowId(row.id)}
-                className="text-left text-[14px] font-medium text-[#37352F] hover:underline dark:text-[#E6E5E1]"
-              >
-                {String(row.properties[titleProp?.id] ?? 'Untitled')}
-              </button>
-              <div className="flex items-center gap-3 text-xs text-[#787774] dark:text-[#9B9A97]">
-                {statusProp && (
-                  <span className={`font-medium ${STATUS_DOT_TEXT[String(row.properties[statusProp.id])] ?? ''}`}>
-                    {String(row.properties[statusProp.id] ?? '')}
-                  </span>
-                )}
-                {database.properties
-                  .filter((p) => p.type === 'person' || p.type === 'date')
-                  .map((p) => (
-                    <span key={p.id} className={p.type === 'date' ? 'font-mono tabular-nums' : ''}>
-                      {String(row.properties[p.id] ?? '')}
-                    </span>
-                  ))}
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {/* VIEW 4: GALLERY VIEW */}
-      {view === 'gallery' && (
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {filteredRows.map((row) => (
-            <button
-              key={row.id}
-              type="button"
-              onClick={() => setPeekRowId(row.id)}
-              className="group flex flex-col overflow-hidden rounded-lg border border-black/[0.08] bg-white text-left transition-shadow hover:shadow-md dark:border-white/[0.09] dark:bg-[#222222]"
-            >
-              {row.cover ? (
-                <img
-                  src={row.cover}
-                  alt={String(row.properties[titleProp?.id] ?? 'Card cover')}
-                  referrerPolicy="no-referrer"
-                  className="h-32 w-full object-cover"
-                />
-              ) : (
-                <div className="flex h-32 w-full items-center justify-center bg-[#F7F6F3] px-4 text-xs text-[#9B9A97] dark:bg-[#282828]">
-                  {database.title}
-                </div>
               )}
-              <div className="p-3.5">
-                <div className="text-[14px] font-semibold text-[#37352F] dark:text-[#E6E5E1]">
-                  {String(row.properties[titleProp?.id] ?? 'Untitled')}
-                </div>
-                <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-[#787774] dark:text-[#9B9A97]">
-                  {statusProp && (
-                    <span className={`font-medium ${STATUS_DOT_TEXT[String(row.properties[statusProp.id])] ?? ''}`}>
-                      {String(row.properties[statusProp.id] ?? '')}
-                    </span>
-                  )}
-                  <span aria-hidden="true">·</span>
-                  <span>{String(row.properties.prop_owner ?? row.properties.prop_priority ?? 'Unassigned')}</span>
-                </div>
-              </div>
-            </button>
-          ))}
-        </div>
-      )}
 
-      {/* VIEW 5: TIMELINE (ROADMAP) VIEW */}
-      {view === 'timeline' && (
-        <div
-          data-testid="database-timeline-view"
-          className="overflow-hidden rounded-lg border border-black/[0.08] bg-white dark:border-white/[0.09] dark:bg-[#1E1E1E]"
-        >
-          {(() => {
-            const parsedItems = filteredRows.map((row, idx) => {
-              const rawDate = dateProp ? String(row.properties[dateProp.id] ?? '') : '';
-              const ts = rawDate ? Date.parse(rawDate) : Number.NaN;
-              const fallbackTs = Date.now() + idx * 3 * 86400 * 1000;
-              return {
-                row,
-                ts: Number.isFinite(ts) ? ts : fallbackTs,
-                hasExplicitDate: Number.isFinite(ts),
-                dateLabel: Number.isFinite(ts) ? rawDate : 'Unscheduled',
-              };
-            });
-            parsedItems.sort((a, b) => a.ts - b.ts);
-            const minTs = parsedItems.length > 0 ? parsedItems[0].ts - 2 * 86400 * 1000 : Date.now();
-            const maxTs =
-              parsedItems.length > 0
-                ? Math.max(parsedItems[parsedItems.length - 1].ts + 4 * 86400 * 1000, minTs + 10 * 86400 * 1000)
-                : minTs + 14 * 86400 * 1000;
-            const span = Math.max(1, maxTs - minTs);
-            const todayPct = Math.max(0, Math.min(100, ((Date.now() - minTs) / span) * 100));
-
-            return (
-              <div>
-                <div className="flex items-center justify-between border-b border-black/[0.07] bg-[#FBFBFA] px-4 py-2 text-xs text-[#787774] dark:border-white/[0.08] dark:bg-[#232323]">
-                  <span className="font-medium text-[#37352F] dark:text-[#E6E5E1]">
-                    Schedule Timeline {dateProp ? `· by ${dateProp.name}` : '· auto-spaced'}
-                  </span>
-                  <span className="font-mono text-[11px] tabular-nums">
-                    {new Date(minTs).toISOString().slice(0, 10)} → {new Date(maxTs).toISOString().slice(0, 10)}
-                  </span>
-                </div>
-                <div className="relative divide-y divide-black/[0.05] dark:divide-white/[0.06]">
-                  {/* Today vertical guideline */}
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute top-0 bottom-0 z-10 w-px bg-[#2383E2]/45"
-                    style={{ left: `calc(220px + (100% - 220px) * ${todayPct / 100})` }}
-                  />
-                  {parsedItems.length === 0 ? (
-                    <div className="px-4 py-8 text-center text-xs text-[#787774]">
-                      No items in timeline.
-                    </div>
-                  ) : (
-                    parsedItems.map(({ row, ts, dateLabel, hasExplicitDate }) => {
-                      const leftPct = Math.max(1, Math.min(78, ((ts - minTs) / span) * 100));
-                      const statusText = statusProp ? String(row.properties[statusProp.id] ?? '') : '';
-                      const isDone = statusText === 'Shipped' || statusText === 'Done';
-                      return (
-                        <div key={row.id} className="flex items-center">
-                          <button
-                            type="button"
-                            onClick={() => setPeekRowId(row.id)}
-                            className="w-[220px] shrink-0 truncate border-r border-black/[0.06] px-3.5 py-2.5 text-left text-xs font-medium text-[#37352F] hover:bg-black/[0.03] dark:border-white/[0.06] dark:text-[#E6E5E1] dark:hover:bg-white/[0.04]"
-                          >
-                            {String(row.properties[titleProp?.id] ?? 'Untitled')}
-                          </button>
-                          <div className="relative h-10 flex-1 overflow-hidden px-3">
-                            <button
-                              type="button"
-                              onClick={() => setPeekRowId(row.id)}
-                              style={{ left: `${leftPct}%` }}
-                              className={`absolute top-1.5 flex h-7 max-w-[240px] items-center gap-2 rounded-md border px-2.5 text-xs font-medium shadow-2xs transition-colors ${
-                                isDone
-                                  ? 'border-emerald-600/30 bg-emerald-500/12 text-emerald-800 dark:text-emerald-300'
-                                  : hasExplicitDate
-                                    ? 'border-[#2383E2]/35 bg-[#2383E2]/12 text-[#1A5FA8] dark:text-[#7EB9F0]'
-                                    : 'border-black/[0.12] bg-[#F7F6F3] text-[#5C5A54] dark:border-white/[0.14] dark:bg-[#2A2A2A] dark:text-[#C5C4C0]'
-                              }`}
-                            >
-                              <span className="truncate">
-                                {String(row.properties[titleProp?.id] ?? 'Item')}
-                              </span>
-                              <span className="shrink-0 font-mono text-[10px] opacity-75 tabular-nums">
-                                {dateLabel}
-                              </span>
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              </div>
-            );
-          })()}
-        </div>
-      )}
-
-      {/* Side Peek Drawer */}
-      {peekRow && !peekRow.deleted && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-black/20">
-          <div
-            role="dialog"
-            aria-label="Database item details"
-            className="flex h-full w-full max-w-md flex-col border-l border-black/[0.1] bg-white p-6 shadow-2xl dark:border-white/[0.1] dark:bg-[#1E1E1E]"
-          >
-            <div className="mb-5 flex items-center justify-between">
-              <span className="text-xs font-medium text-[#787774]">{database.title}</span>
-              <button
-                type="button"
-                onClick={() => setPeekRowId(null)}
-                aria-label="Close item side peek"
-                className="flex h-7 w-7 items-center justify-center rounded-md text-[#787774] hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            {titleProp &&
-              (readOnly ? (
-                <h2 className="mb-6 text-2xl font-bold tracking-tight text-[#37352F] dark:text-white">
-                  {String(peekRow.properties[titleProp.id] ?? 'Untitled')}
-                </h2>
-              ) : (
-                <input
-                  type="text"
-                  aria-label="Item title"
-                  value={String(peekRow.properties[titleProp.id] ?? '')}
-                  onChange={(e) => onUpdateRow(peekRow.id, titleProp.id, e.target.value)}
-                  className="mb-6 bg-transparent text-2xl font-bold tracking-tight text-[#37352F] outline-none dark:text-white"
-                />
-              ))}
-
-            <div className="space-y-3 border-t border-black/[0.07] pt-4 dark:border-white/[0.08]">
-              {database.properties
-                .filter((p) => p.id !== titleProp?.id)
-                .map((prop) => (
-                  <div key={prop.id} className="grid grid-cols-3 items-center gap-3">
-                    <span className="text-xs text-[#787774] dark:text-[#9B9A97]">{prop.name}</span>
-                    <div className="col-span-2 rounded-md border border-black/[0.08] px-2.5 py-1.5 dark:border-white/[0.1]">
-                      {renderCellEditor(peekRow, prop)}
-                    </div>
-                  </div>
-                ))}
-            </div>
-
-            <div className="mt-auto flex items-center justify-between border-t border-black/[0.07] pt-4 dark:border-white/[0.08]">
-              {!readOnly ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onDeleteRow(peekRow.id);
-                    setPeekRowId(null);
+              {!readOnly && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const trimmed = commentDraft.trim();
+                    if (!trimmed) return;
+                    const nextComments = [
+                      ...(peekRow.comments ?? []),
+                      {
+                        id: `rc_${Date.now().toString(36)}`,
+                        author: authorName,
+                        text: trimmed,
+                        createdAt: Date.now(),
+                      },
+                    ];
+                    onUpdateRowMeta?.(peekRow.id, { comments: nextComments });
+                    setCommentDraft('');
                   }}
-                  className="flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
+                  className="flex items-center gap-2"
                 >
-                  <Trash2 className="h-3.5 w-3.5" /> Delete item
-                </button>
-              ) : (
-                <span className="text-xs text-[#9B9A97]">Read-only item view</span>
+                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#337EA9] text-[10px] font-semibold text-white">
+                    {(authorName || 'K').slice(0, 1).toUpperCase()}
+                  </span>
+                  <input
+                    ref={commentInputRef}
+                    type="text"
+                    aria-label="Add a comment to this item"
+                    value={commentDraft}
+                    onChange={(e) => setCommentDraft(e.target.value)}
+                    placeholder="Add a comment..."
+                    className="h-7 flex-1 bg-transparent text-[12.5px] text-[#37352F] outline-none placeholder:text-[#9B9A97] dark:text-[#E6E5E1] dark:placeholder:text-[#6E6D69]"
+                  />
+                </form>
               )}
-              <button
-                type="button"
-                onClick={() => setPeekRowId(null)}
-                className="rounded-md bg-[#37352F] px-3.5 py-1.5 text-xs font-medium text-white dark:bg-[#E6E5E1] dark:text-[#191919]"
-              >
-                Done
-              </button>
             </div>
-          </div>
-        </div>
-      )}
+
+            {/* Full Recursive BlockEditor Row Page Body */}
+            <div
+              data-testid="db-row-page-body"
+              className="mt-4 flex-1 border-t border-black/[0.07] pt-3 dark:border-white/[0.07]"
+            >
+              {peekRow.pageId && renderRowPageEditor ? (
+                renderRowPageEditor(peekRow.pageId)
+              ) : (
+                <textarea
+                  rows={4}
+                  readOnly={readOnly}
+                  aria-label="Item page notes"
+                  value={peekRow.notes ?? ''}
+                  onChange={(e) =>
+                    onUpdateRowMeta?.(peekRow.id, { notes: e.target.value })
+                  }
+                  placeholder="Press 'enter' to continue with an empty page, or write notes..."
+                  className="w-full resize-none bg-transparent text-[13px] leading-relaxed text-[#37352F] outline-none placeholder:text-[#9B9A97] dark:text-[#E6E5E1] dark:placeholder:text-[#6E6D69]"
+                />
+              )}
+            </div>
+          </aside>
+        )}
+      </div>
+
+      {columnMenuPortal}
+      {rowMenuPortal}
     </section>
   );
 }

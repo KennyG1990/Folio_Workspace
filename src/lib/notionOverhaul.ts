@@ -1,4 +1,10 @@
-import type { CategoryColorKey, NotionPage } from '../types/notion';
+import type {
+  CategoryColorKey,
+  ColumnCalculationType,
+  DatabaseProperty,
+  DatabaseRow,
+  NotionPage,
+} from '../types/notion';
 
 export const SIDEBAR_MIN_WIDTH = 200;
 export const SIDEBAR_MAX_WIDTH = 420;
@@ -279,6 +285,7 @@ export type LibraryTabId =
   | 'shared'
   | 'private'
   | 'meetings'
+  | 'skills'
   | 'boards';
 
 export interface LibraryRowItem {
@@ -332,6 +339,9 @@ export function buildLibraryRows(
     if (tab === 'meetings' && p.objectType !== 'meeting' && p.objectType !== 'daily_note') {
       return false;
     }
+    if (tab === 'skills' && p.objectType !== 'skill') {
+      return false;
+    }
     if (
       tab === 'boards' &&
       p.pageType !== 'database' &&
@@ -377,3 +387,101 @@ export function buildLibraryRows(
     };
   });
 }
+
+export interface SkillLibraryRowItem {
+  page: NotionPage;
+  description: string;
+  databaseLabel: string;
+  databaseIcon: string;
+  createdBy: string;
+  uses: number;
+  enabled: boolean;
+}
+
+export function buildSkillLibraryRows(
+  pages: Record<string, NotionPage>,
+  filterMode: 'enabled' | 'discover',
+  searchQuery: string
+): SkillLibraryRowItem[] {
+  const q = searchQuery.trim().toLowerCase();
+  const skills = Object.values(pages).filter(
+    (p) => !p.isTrashed && p.objectType === 'skill'
+  );
+
+  const filtered = skills.filter((p) => {
+    const isEnabled = Boolean(p.skillEnabled ?? true);
+    if (filterMode === 'enabled' && !isEnabled) return false;
+    if (!q) return true;
+    const desc = String(p.skillDescription ?? p.objectProperties?.description ?? '').toLowerCase();
+    return p.title.toLowerCase().includes(q) || desc.includes(q);
+  });
+
+  filtered.sort((a, b) => (b.skillUses ?? 0) - (a.skillUses ?? 0) || b.updatedAt - a.updatedAt);
+
+  return filtered.map((page) => {
+    const dbPage = page.skillDatabaseId
+      ? pages[page.skillDatabaseId]
+      : page.parentId
+        ? pages[page.parentId]
+        : undefined;
+    const desc = String(
+      page.skillDescription ??
+        page.objectProperties?.description ??
+        ''
+    ).trim();
+    return {
+      page,
+      description: desc,
+      databaseLabel: dbPage && !dbPage.isTrashed ? dbPage.title : 'Workspace',
+      databaseIcon: dbPage && !dbPage.isTrashed ? dbPage.icon || '🗂️' : '⚡',
+      createdBy: 'Ken Smith',
+      uses: page.skillUses ?? 0,
+      enabled: Boolean(page.skillEnabled ?? true),
+    };
+  });
+}
+
+export function computeColumnCalculation(
+  rows: DatabaseRow[],
+  prop: DatabaseProperty,
+  overrideCalc?: ColumnCalculationType
+): { label: string; value: string } | null {
+  const calc = overrideCalc ?? prop.calculation ?? 'none';
+  if (!calc || calc === 'none') return null;
+
+  const liveRows = rows.filter((r) => !r.deleted);
+  if (calc === 'count_all') {
+    return { label: 'Count', value: String(liveRows.length) };
+  }
+
+  const nonEmpty = liveRows.filter((r) => {
+    const v = r.properties[prop.id];
+    if (v === undefined || v === null || v === '') return false;
+    if (typeof v === 'boolean') return v === true;
+    if (Array.isArray(v)) return v.length > 0;
+    return true;
+  });
+
+  if (calc === 'count_values') {
+    return { label: 'Values', value: String(nonEmpty.length) };
+  }
+  if (calc === 'count_empty') {
+    return { label: 'Empty', value: String(liveRows.length - nonEmpty.length) };
+  }
+
+  const nums = liveRows
+    .map((r) => Number(r.properties[prop.id]))
+    .filter((n) => Number.isFinite(n));
+
+  if (calc === 'sum') {
+    const sum = nums.reduce((acc, n) => acc + n, 0);
+    return { label: 'Sum', value: Number.isInteger(sum) ? String(sum) : sum.toFixed(1) };
+  }
+  if (calc === 'avg') {
+    if (nums.length === 0) return { label: 'Avg', value: '0' };
+    const avg = nums.reduce((acc, n) => acc + n, 0) / nums.length;
+    return { label: 'Avg', value: Number.isInteger(avg) ? String(avg) : avg.toFixed(1) };
+  }
+  return null;
+}
+
