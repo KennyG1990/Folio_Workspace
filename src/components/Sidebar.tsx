@@ -53,6 +53,7 @@ import {
 import type { AppViewId, AuthUserProfile, NotionPage, SyncStatus } from '../types/notion';
 import type { HonestSyncSummary } from '../lib/activeProjectReadiness';
 import { pageToMarkdown } from '../lib/markdown';
+import { usePresenceTransition } from '../hooks/usePresenceTransition';
 import {
   clampSidebarWidth,
   formatCompactSidebarEvents,
@@ -214,6 +215,7 @@ export function Sidebar({
   onOpenAuth,
   onLogout,
 }: SidebarProps) {
+  const sidebarPresence = usePresenceTransition(isOpen, 175);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({
     page_proj_folio_rollout: false,
     page_proj_kotor_switch: false,
@@ -659,23 +661,38 @@ export function Sidebar({
 
   const spaceInitial = spaceDisplayLabel.slice(0, 1).toUpperCase() || 'K';
 
+  if (!sidebarPresence.shouldRender) {
+    return null;
+  }
+
+  const sidebarMotionClass =
+    sidebarPresence.stage === 'entered'
+      ? 'folio-drawer-left-entered'
+      : sidebarPresence.stage === 'exiting'
+        ? 'folio-drawer-left-exiting pointer-events-none'
+        : 'folio-drawer-left-entering';
+
   return (
     <>
-      {isOpen && (
-        <div
-          onClick={onCloseMobile}
-          aria-hidden="true"
-          className="fixed inset-0 z-30 bg-black/30 lg:hidden"
-        />
-      )}
+      <div
+        onClick={onCloseMobile}
+        aria-hidden="true"
+        className={`folio-scrim-fade fixed inset-0 z-30 bg-black/30 lg:hidden ${
+          sidebarPresence.stage === 'entered'
+            ? 'opacity-100'
+            : 'pointer-events-none opacity-0'
+        }`}
+      />
 
       <aside
         ref={asideRef}
         aria-label="Workspace navigation"
+        aria-hidden={sidebarPresence.isExiting ? true : undefined}
+        data-presence-stage={sidebarPresence.stage}
         style={{ ['--sidebar-w' as string]: `${width}px` }}
-        className={`fixed inset-y-0 left-0 z-40 flex w-[264px] shrink-0 select-none flex-col border-r border-black/[0.06] bg-[#F6F6F4] transition-transform duration-150 dark:border-white/[0.07] dark:bg-[#1E1E1D] lg:relative lg:w-[var(--sidebar-w)] ${
-          isOpen ? 'translate-x-0' : '-translate-x-full lg:hidden'
-        }`}
+        className={`folio-drawer-left fixed inset-y-0 left-0 z-40 flex w-[264px] shrink-0 select-none flex-col border-r border-black/[0.06] bg-[#F6F6F4] dark:border-white/[0.07] dark:bg-[#1E1E1D] lg:w-[var(--sidebar-w)] ${
+          sidebarPresence.isExiting ? '' : 'lg:relative'
+        } ${sidebarMotionClass}`}
       >
         {/* 1. Unified Workspace Header: Space Switcher on left, Inbox + Collapse on right */}
         <div className="flex h-11 shrink-0 items-center justify-between gap-1 px-2.5 pt-1">

@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { useWorkspaceEngine } from './hooks/useWorkspaceEngine';
+import { usePresenceTransition } from './hooks/usePresenceTransition';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
+import { PageBreadcrumbBar } from './components/PageBreadcrumbBar';
 import { BlockEditor } from './components/BlockEditor';
 import { DatabaseView } from './components/DatabaseView';
 import { QuickSearchModal } from './components/QuickSearchModal';
@@ -402,6 +404,12 @@ export default function App() {
     }
   };
 
+  const candidateSplitPage =
+    splitPageId && engine.workspace.pages[splitPageId] && !engine.workspace.pages[splitPageId].isTrashed
+      ? engine.workspace.pages[splitPageId]
+      : null;
+  const splitPresence = usePresenceTransition(candidateSplitPage, 175);
+
   if (publicSnapshotParams) {
     return (
       <PublicSnapshotViewer
@@ -449,10 +457,8 @@ export default function App() {
   }
 
   const activePage = engine.activePage;
-  const splitPage =
-    splitPageId && engine.workspace.pages[splitPageId] && !engine.workspace.pages[splitPageId].isTrashed
-      ? engine.workspace.pages[splitPageId]
-      : null;
+  const splitPage = candidateSplitPage;
+  const renderedSplitPage = splitPresence.retainedValue;
 
   const openPageInSidePeek = (pageId: string) => {
     if (!engine.workspace.pages[pageId]) return;
@@ -1332,7 +1338,17 @@ export default function App() {
           }}
         />
 
-        <div className="flex flex-1 min-h-0 overflow-hidden">
+        {activeView === 'page' && activePage && (
+          <PageBreadcrumbBar
+            page={activePage}
+            pages={engine.workspace.pages}
+            onSelectHome={() => navigateToView('home')}
+            onSelectProjects={() => navigateToView('projects')}
+            onSelectPage={(id) => navigateToPage(id)}
+          />
+        )}
+
+        <div className="relative flex flex-1 min-h-0 overflow-hidden">
           <main className="flex-1 min-w-0 overflow-y-auto">
           {activeView === 'home' ? (
             <HomeContinuityView
@@ -1805,40 +1821,50 @@ export default function App() {
           </main>
 
           {/* Global Side-by-Side Board / Page Peek (works alongside Library, Home, Projects, or Page) */}
-          {splitPage && (
+          {splitPresence.shouldRender && renderedSplitPage && (
             <>
-              <div
-                role="separator"
-                aria-orientation="vertical"
-                aria-label="Resize side peek pane"
-                data-testid="split-pane-resizer"
-                onPointerDown={(e) => {
-                  e.preventDefault();
-                  const parent = e.currentTarget.parentElement;
-                  if (!parent) return;
-                  const rect = parent.getBoundingClientRect();
-                  const onMove = (ev: PointerEvent) => {
-                    const rightPx = rect.right - ev.clientX;
-                    const pct = Math.max(32, Math.min(72, (rightPx / Math.max(1, rect.width)) * 100));
-                    setSplitPaneWidthPct(Math.round(pct * 10) / 10);
-                  };
-                  const onUp = () => {
-                    window.removeEventListener('pointermove', onMove);
-                    window.removeEventListener('pointerup', onUp);
-                  };
-                  window.addEventListener('pointermove', onMove);
-                  window.addEventListener('pointerup', onUp);
-                }}
-                className="group relative z-20 hidden w-[1px] shrink-0 cursor-col-resize bg-black/[0.08] transition-colors hover:bg-[#2383E2]/70 lg:block dark:bg-white/[0.09] dark:hover:bg-[#529CCA]/70"
-              >
-                <span className="absolute inset-y-0 -left-1.5 -right-1.5" />
-              </div>
+              {!splitPresence.isExiting && (
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label="Resize side peek pane"
+                  data-testid="split-pane-resizer"
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    const parent = e.currentTarget.parentElement;
+                    if (!parent) return;
+                    const rect = parent.getBoundingClientRect();
+                    const onMove = (ev: PointerEvent) => {
+                      const rightPx = rect.right - ev.clientX;
+                      const pct = Math.max(32, Math.min(72, (rightPx / Math.max(1, rect.width)) * 100));
+                      setSplitPaneWidthPct(Math.round(pct * 10) / 10);
+                    };
+                    const onUp = () => {
+                      window.removeEventListener('pointermove', onMove);
+                      window.removeEventListener('pointerup', onUp);
+                    };
+                    window.addEventListener('pointermove', onMove);
+                    window.addEventListener('pointerup', onUp);
+                  }}
+                  className="group relative z-20 hidden w-[1px] shrink-0 cursor-col-resize bg-black/[0.08] transition-colors hover:bg-[#2383E2]/70 lg:block dark:bg-white/[0.09] dark:hover:bg-[#529CCA]/70"
+                >
+                  <span className="absolute inset-y-0 -left-1.5 -right-1.5" />
+                </div>
+              )}
 
               <aside
                 data-testid="split-pane-right"
-                aria-label={`Side peek: ${splitPage.title || 'Untitled'}`}
+                data-presence-stage={splitPresence.stage}
+                aria-hidden={splitPresence.isExiting ? true : undefined}
+                aria-label={`Side peek: ${renderedSplitPage.title || 'Untitled'}`}
                 style={{ width: `${splitPaneWidthPct}%` }}
-                className="flex h-full min-w-[320px] shrink-0 flex-col overflow-hidden border-l border-black/[0.07] bg-white lg:border-l-0 dark:border-white/[0.08] dark:bg-[#191919]"
+                className={`folio-peek-right flex h-full min-w-[320px] shrink-0 flex-col overflow-hidden border-l border-black/[0.07] bg-white lg:border-l-0 dark:border-white/[0.08] dark:bg-[#191919] ${
+                  splitPresence.stage === 'entered'
+                    ? 'folio-peek-right-entered'
+                    : splitPresence.stage === 'exiting'
+                      ? 'folio-peek-right-exiting pointer-events-none absolute inset-y-0 right-0 z-30 lg:border-l'
+                      : 'folio-peek-right-entering'
+                }`}
               >
                 {/* Notion Side-Peek Top Controls (`»` close, `⤢` expand to full page, switcher, Share, Star) */}
                 <div className="flex h-10 shrink-0 items-center justify-between gap-2 px-3 text-[12px]">
@@ -1857,7 +1883,7 @@ export default function App() {
                       type="button"
                       data-testid="expand-split-pane-btn"
                       onClick={() => {
-                        const targetId = splitPage.id;
+                        const targetId = renderedSplitPage.id;
                         setSplitPageId(null);
                         navigateToPage(targetId);
                       }}
@@ -1871,7 +1897,7 @@ export default function App() {
                     <select
                       aria-label="Choose split pane page"
                       data-testid="split-pane-select"
-                      value={splitPage.id}
+                      value={renderedSplitPage.id}
                       onChange={(e) => openPageInSidePeek(e.target.value)}
                       className="max-w-[230px] truncate rounded px-1.5 py-0.5 text-[12px] font-medium text-[#5A5852] outline-none hover:bg-black/[0.04] dark:text-[#B4B3AE] dark:hover:bg-white/[0.06]"
                     >
@@ -1893,7 +1919,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => {
-                        engine.setActivePageId(splitPage.id);
+                        engine.setActivePageId(renderedSplitPage.id);
                         setPublishOpen(true);
                       }}
                       className="inline-flex h-6 items-center gap-1 rounded px-2 text-[12px] font-medium text-[#5A5852] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#B4B3AE] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]"
@@ -1903,31 +1929,42 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      aria-label={splitPage.isFavorite ? 'Remove side page from favorites' : 'Add side page to favorites'}
+                      aria-label={
+                        renderedSplitPage.isFavorite
+                          ? 'Remove side page from favorites'
+                          : 'Add side page to favorites'
+                      }
                       onClick={() =>
-                        engine.updatePageMeta(splitPage.id, { isFavorite: !splitPage.isFavorite })
+                        engine.updatePageMeta(renderedSplitPage.id, {
+                          isFavorite: !renderedSplitPage.isFavorite,
+                        })
                       }
                       className={`flex h-6 w-6 items-center justify-center rounded transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.07] ${
-                        splitPage.isFavorite
+                        renderedSplitPage.isFavorite
                           ? 'text-amber-500'
                           : 'text-[#787774] dark:text-[#9B9A97]'
                       }`}
                     >
-                      <Star className={`h-3.5 w-3.5 ${splitPage.isFavorite ? 'fill-current' : ''}`} />
+                      <Star
+                        className={`h-3.5 w-3.5 ${renderedSplitPage.isFavorite ? 'fill-current' : ''}`}
+                      />
                     </button>
                   </div>
                 </div>
 
-                <div className="flex-1 overflow-y-auto">
+                <div key={renderedSplitPage.id} className="folio-peek-swap flex-1 overflow-y-auto">
                   <BlockEditor
-                    page={splitPage}
+                    page={renderedSplitPage}
                     allPages={engine.workspace.pages}
                     editorMode="blocks"
                     compactSidePeek
                     collaborators={engine.collaborators}
                     selfClientId={engine.selfClientId}
                     onAttachInlineDatabase={() =>
-                      engine.attachInlineDatabase(splitPage.id, `${splitPage.title} · Database`)
+                      engine.attachInlineDatabase(
+                        renderedSplitPage.id,
+                        `${renderedSplitPage.title} · Database`
+                      )
                     }
                     onUpdateSourceDbRow={(sourcePageId, rowId, propId, value) => {
                       engine.updateDatabaseRow(sourcePageId, rowId, propId, value);
@@ -1939,31 +1976,45 @@ export default function App() {
                     onUpdateSourceDbProperty={(sourcePageId, propId, patch) =>
                       engine.updateDatabaseProperty(sourcePageId, propId, patch)
                     }
-                    onUpdatePageMeta={(patch) => engine.updatePageMeta(splitPage.id, patch)}
+                    onUpdatePageMeta={(patch) => engine.updatePageMeta(renderedSplitPage.id, patch)}
                     onSplitBlock={(blockId, start, end) =>
-                      engine.splitBlockAtOffset(splitPage.id, blockId, start, end)
+                      engine.splitBlockAtOffset(renderedSplitPage.id, blockId, start, end)
                     }
                     onMergeBlockIntoPrevious={(blockId) =>
-                      engine.mergeBlockIntoPrevious(splitPage.id, blockId)
+                      engine.mergeBlockIntoPrevious(renderedSplitPage.id, blockId)
                     }
-                    onRunSkill={() => handleRunSkillOnPage(splitPage)}
+                    onRunSkill={() => handleRunSkillOnPage(renderedSplitPage)}
                     onNavigateToHomeWaiting={() => setActiveView('home')}
-                    onAddBlock={(afterId, initial) => engine.addBlock(splitPage.id, afterId, initial)}
-                    onUpdateBlock={(blockId, patch) => engine.updateBlock(splitPage.id, blockId, patch)}
-                    onDeleteBlock={(blockId) => engine.deleteBlock(splitPage.id, blockId)}
-                    onMoveBlock={(blockId, targetIdx) => engine.moveBlock(splitPage.id, blockId, targetIdx)}
-                    onBatchDeleteBlocks={(blockIds) => engine.batchDeleteBlocks(splitPage.id, blockIds)}
+                    onAddBlock={(afterId, initial) =>
+                      engine.addBlock(renderedSplitPage.id, afterId, initial)
+                    }
+                    onUpdateBlock={(blockId, patch) =>
+                      engine.updateBlock(renderedSplitPage.id, blockId, patch)
+                    }
+                    onDeleteBlock={(blockId) =>
+                      engine.deleteBlock(renderedSplitPage.id, blockId)
+                    }
+                    onMoveBlock={(blockId, targetIdx) =>
+                      engine.moveBlock(renderedSplitPage.id, blockId, targetIdx)
+                    }
+                    onBatchDeleteBlocks={(blockIds) =>
+                      engine.batchDeleteBlocks(renderedSplitPage.id, blockIds)
+                    }
                     onBatchApplyStyle={(blockIds, action) =>
-                      engine.batchApplyBlockStyle(splitPage.id, blockIds, action)
+                      engine.batchApplyBlockStyle(renderedSplitPage.id, blockIds, action)
                     }
                     onBatchMoveBlocks={(blockIds, target) =>
-                      engine.batchMoveBlocks(splitPage.id, blockIds, target)
+                      engine.batchMoveBlocks(renderedSplitPage.id, blockIds, target)
                     }
                     onBatchMoveBlocksToPage={(targetPageId, blockIds) =>
-                      engine.batchMoveBlocksToPage(splitPage.id, targetPageId, blockIds)
+                      engine.batchMoveBlocksToPage(
+                        renderedSplitPage.id,
+                        targetPageId,
+                        blockIds
+                      )
                     }
                     onReplaceBlocksFromMarkdown={(md) =>
-                      engine.replacePageBlocksFromMarkdown(splitPage.id, md)
+                      engine.replacePageBlocksFromMarkdown(renderedSplitPage.id, md)
                     }
                     onNavigatePage={(pageId) => openPageInSidePeek(pageId)}
                     onSelectTag={(tag) => {
@@ -1972,10 +2023,14 @@ export default function App() {
                       setSearchOpen(true);
                     }}
                     onCreateSyncedMirror={(sourceBlockId, targetPageId) =>
-                      engine.createSyncedBlockMirror(splitPage.id, sourceBlockId, targetPageId)
+                      engine.createSyncedBlockMirror(
+                        renderedSplitPage.id,
+                        sourceBlockId,
+                        targetPageId
+                      )
                     }
                     onExecuteBlockButton={(spec) =>
-                      engine.executeButtonAutomation(spec, { pageId: splitPage.id })
+                      engine.executeButtonAutomation(spec, { pageId: renderedSplitPage.id })
                     }
                     proposals={proposals}
                     currentUserName={effectiveViewerName}
@@ -1983,47 +2038,62 @@ export default function App() {
                     onCreateDecisionForProject={handleCreateDecisionForProject}
                     onHandBriefToAgentBoard={handleHandBriefToAgentBoard}
                   >
-                    {splitPage.database && (
+                    {renderedSplitPage.database && (
                       <DatabaseView
-                        database={splitPage.database}
+                        database={renderedSplitPage.database}
                         allPages={engine.workspace.pages}
-                        readOnly={Boolean(splitPage.isReadOnly)}
+                        readOnly={Boolean(renderedSplitPage.isReadOnly)}
                         authorName={effectiveViewerName === 'Ken' ? 'Ken Smith' : effectiveViewerName}
-                        onAddRow={(initialProps) => engine.addDatabaseRow(splitPage.id, initialProps)}
+                        onAddRow={(initialProps) =>
+                          engine.addDatabaseRow(renderedSplitPage.id, initialProps)
+                        }
                         onUpdateRow={(rowId, propId, value) => {
-                          engine.updateDatabaseRow(splitPage.id, rowId, propId, value);
+                          engine.updateDatabaseRow(renderedSplitPage.id, rowId, propId, value);
                           setInboxRefreshTick((t) => t + 1);
                         }}
-                        onDeleteRow={(rowId) => engine.deleteDatabaseRow(splitPage.id, rowId)}
-                        onDuplicateRow={(rowId) => engine.duplicateDatabaseRow(splitPage.id, rowId)}
-                        onUpdateRowMeta={(rowId, patch) =>
-                          engine.updateDatabaseRowMeta(splitPage.id, rowId, patch)
+                        onDeleteRow={(rowId) =>
+                          engine.deleteDatabaseRow(renderedSplitPage.id, rowId)
                         }
-                        onAddProperty={(prop) => engine.addDatabaseProperty(splitPage.id, prop)}
+                        onDuplicateRow={(rowId) =>
+                          engine.duplicateDatabaseRow(renderedSplitPage.id, rowId)
+                        }
+                        onUpdateRowMeta={(rowId, patch) =>
+                          engine.updateDatabaseRowMeta(renderedSplitPage.id, rowId, patch)
+                        }
+                        onAddProperty={(prop) =>
+                          engine.addDatabaseProperty(renderedSplitPage.id, prop)
+                        }
                         onUpdateProperty={(propId, patch) =>
-                          engine.updateDatabaseProperty(splitPage.id, propId, patch)
+                          engine.updateDatabaseProperty(renderedSplitPage.id, propId, patch)
                         }
                         onDeleteProperty={(propId) =>
-                          engine.deleteDatabaseProperty(splitPage.id, propId)
+                          engine.deleteDatabaseProperty(renderedSplitPage.id, propId)
                         }
                         onDuplicateProperty={(propId) =>
-                          engine.duplicateDatabaseProperty(splitPage.id, propId)
+                          engine.duplicateDatabaseProperty(renderedSplitPage.id, propId)
                         }
                         onInsertPropertyRelative={(anchorPropId, direction, spec) =>
                           engine.insertDatabasePropertyRelative(
-                            splitPage.id,
+                            renderedSplitPage.id,
                             anchorPropId,
                             direction,
                             spec
                           )
                         }
-                        onUpdateDatabaseMeta={(patch) => engine.updateDatabaseMeta(splitPage.id, patch)}
-                        onImportCsv={(csvText) => engine.importCsvIntoDatabase(splitPage.id, csvText)}
+                        onUpdateDatabaseMeta={(patch) =>
+                          engine.updateDatabaseMeta(renderedSplitPage.id, patch)
+                        }
+                        onImportCsv={(csvText) =>
+                          engine.importCsvIntoDatabase(renderedSplitPage.id, csvText)
+                        }
                         onExecuteButton={(spec, rowId) =>
-                          engine.executeButtonAutomation(spec, { pageId: splitPage.id, rowId })
+                          engine.executeButtonAutomation(spec, {
+                            pageId: renderedSplitPage.id,
+                            rowId,
+                          })
                         }
                         onBulkGenerateRows={(count) =>
-                          engine.bulkGenerateDatabaseRows(splitPage.id, count)
+                          engine.bulkGenerateDatabaseRows(renderedSplitPage.id, count)
                         }
                         onNavigatePage={(pageId) => {
                           engine.setActivePageId(pageId);
@@ -2031,7 +2101,7 @@ export default function App() {
                           setSplitPageId(null);
                         }}
                         onEnsureRowPage={(rowId) =>
-                          engine.ensureDatabaseRowPage(splitPage.id, rowId)
+                          engine.ensureDatabaseRowPage(renderedSplitPage.id, rowId)
                         }
                         renderRowPageEditor={renderEmbeddedRowPageEditor}
                       />
