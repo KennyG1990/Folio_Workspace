@@ -19,8 +19,14 @@ import type {
   ApplicationReceiptItem,
   ChangeProposalItem,
   NotionPage,
+  PageCommentThreadRecord,
+  WorkspaceNotificationRecord,
 } from '../types/notion';
-import { buildHomeContinuityModel } from '../lib/workspaceSwitchContinuity';
+import {
+  buildHomeContinuityModel,
+  resolveOwningProjectId,
+  type HomeNeedsMeItem,
+} from '../lib/workspaceSwitchContinuity';
 
 export interface ProposalReviewOutcome {
   ok: boolean;
@@ -42,14 +48,17 @@ interface HomeContinuityViewProps {
   onOpenPage: (pageId: string, projectId?: string | null) => void;
   onOpenProjectsDirectory: () => void;
   onCreateProject: () => void;
-  onStartEmptyWorkspace?: () => void;
-  onLoadSampleProjects?: () => void;
-  onReviewProposal?: (
+  onStartEmptyWorkspace: () => void;
+  onLoadSampleProjects: () => void;
+  onReviewProposal: (
     proposal: ChangeProposalItem,
     decision: 'approve' | 'request_revision' | 'dismiss',
     reviewerNote?: string
   ) => Promise<ProposalReviewOutcome>;
-  onRefreshProposals?: () => void;
+  onRefreshProposals: () => void;
+  openCommentThreads?: PageCommentThreadRecord[];
+  unreadMentions?: WorkspaceNotificationRecord[];
+  onOpenCommentsOnPage?: (pageId: string, projectId?: string | null) => void;
 }
 
 interface PersistedHomeTriageState {
@@ -111,6 +120,9 @@ export function HomeContinuityView({
   onLoadSampleProjects,
   onReviewProposal,
   onRefreshProposals,
+  openCommentThreads = [],
+  unreadMentions = [],
+  onOpenCommentsOnPage,
 }: HomeContinuityViewProps) {
   const [triage, setTriage] = useState<PersistedHomeTriageState>(() => loadHomeTriageState());
   const [scopeProjectId, setScopeProjectId] = useState<string>('all');
@@ -180,6 +192,95 @@ export function HomeContinuityView({
     ]
   );
 
+  const liveSignalItems = useMemo(() => {
+    const nowMs = Date.now();
+    const extra: Array<
+      HomeNeedsMeItem & { signalKind: 'comment_thread' | 'mention' }
+    > = [];
+    let hiddenExtra = 0;
+
+    for (const thread of openCommentThreads) {
+      if (thread.status !== 'open') continue;
+      const targetPage = pages[thread.pageId];
+      if (!targetPage || targetPage.isTrashed) continue;
+      const projId = resolveOwningProjectId(targetPage.id, pages) ?? targetPage.id;
+      if (allowedProjectIds && !allowedProjectIds.has(projId)) continue;
+      const proj = pages[projId] ?? targetPage;
+      const itemId = `needs_thread_${thread.id}`;
+      const snoozedUntil = triage.snoozedUntilById[itemId] ?? 0;
+      if (dismissedSet.has(itemId) || snoozedUntil > nowMs) {
+        hiddenExtra += 1;
+        continue;
+      }
+      const lastMsg = thread.messages[thread.messages.length - 1];
+      extra.push({
+        id: itemId,
+        kind: 'decision',
+        signalKind: 'comment_thread',
+        projectId: proj.id,
+        projectTitle: proj.title,
+        projectIcon: proj.icon,
+        title: `Unresolved thread on ${targetPage.title}`,
+        summary: lastMsg
+          ? `${lastMsg.authorName}: "${lastMsg.bodyMarkdown}"${thread.anchorQuote ? ` · Anchor: "${thread.anchorQuote}"` : ''}`
+          : thread.anchorQuote || 'Open inline discussion awaiting resolution',
+        owner: currentUserName || 'Ken',
+        targetPageId: targetPage.id,
+        createdAtMs: Date.parse(thread.updatedAt) || targetPage.updatedAt,
+      });
+    }
+
+    for (const mention of unreadMentions) {
+      if (!mention.pageId) continue;
+      if (
+        mention.threadId &&
+        openCommentThreads.some((t) => t.id === mention.threadId && t.status === 'open')
+      ) {
+        continue;
+      }
+      const targetPage = pages[mention.pageId];
+      if (!targetPage || targetPage.isTrashed) continue;
+      const projId = resolveOwningProjectId(targetPage.id, pages) ?? targetPage.id;
+      if (allowedProjectIds && !allowedProjectIds.has(projId)) continue;
+      const proj = pages[projId] ?? targetPage;
+      const itemId = `needs_mention_${mention.id}`;
+      const snoozedUntil = triage.snoozedUntilById[itemId] ?? 0;
+      if (dismissedSet.has(itemId) || snoozedUntil > nowMs) {
+        hiddenExtra += 1;
+        continue;
+      }
+      extra.push({
+        id: itemId,
+        kind: 'decision',
+        signalKind: 'mention',
+        projectId: proj.id,
+        projectTitle: proj.title,
+        projectIcon: proj.icon,
+        title: mention.title,
+        summary: mention.body,
+        owner: mention.recipient || currentUserName || 'Ken',
+        targetPageId: targetPage.id,
+        createdAtMs: Date.parse(mention.createdAt) || targetPage.updatedAt,
+      });
+    }
+
+    return { items: extra, hiddenExtra };
+  }, [
+    allowedProjectIds,
+    currentUserName,
+    dismissedSet,
+    openCommentThreads,
+    pages,
+    triage.snoozedUntilById,
+    unreadMentions,
+  ]);
+
+  const combinedNeedsMe = useMemo(
+    () => [...model.needsMe, ...liveSignalItems.items],
+    [liveSignalItems.items, model.needsMe]
+  );
+  const totalHiddenCount = model.hiddenByDismissOrSnoozeCount + liveSignalItems.hiddenExtra;
+
   const proposalsById = useMemo(() => {
     const map: Record<string, ChangeProposalItem> = {};
     for (const p of proposals) {
@@ -246,7 +347,6 @@ export function HomeContinuityView({
     proposal: ChangeProposalItem,
     decision: 'approve' | 'request_revision' | 'dismiss'
   ) => {
-    if (!onReviewProposal) return;
     setBusyProposalId(proposal.id);
     try {
       const outcome = await onReviewProposal(
@@ -343,7 +443,7 @@ export function HomeContinuityView({
                 <Plus className="h-4 w-4" />
                 Create Project
               </button>
-              {onLoadSampleProjects && <button
+              <button
                 type="button"
                 data-testid="empty-load-samples-btn"
                 onClick={onLoadSampleProjects}
@@ -351,7 +451,7 @@ export function HomeContinuityView({
               >
                 <Sparkles className="h-3.5 w-3.5 text-[#2383E2]" />
                 Load Sample Projects (Explicit Demo Data)
-              </button>}
+              </button>
             </div>
           </div>
         </section>
@@ -429,7 +529,7 @@ export function HomeContinuityView({
             </section>
           )}
 
-          {/* 02. Needs Me */}
+          {/* 02. Waiting on You */}
           <section aria-labelledby="home-needs-me-heading" data-testid="home-needs-me-section">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -437,15 +537,15 @@ export function HomeContinuityView({
                   id="home-needs-me-heading"
                   className="text-sm font-semibold text-[#37352F] dark:text-[#ECEBE8]"
                 >
-                  02. Needs Me
+                  02. Waiting on You
                 </h2>
                 <span className="font-mono text-xs tabular-nums text-[#787774] dark:text-[#9B9A97]">
-                  ({model.needsMe.length})
+                  ({combinedNeedsMe.length})
                 </span>
               </div>
 
               <div className="flex items-center gap-3 text-xs">
-                {model.hiddenByDismissOrSnoozeCount > 0 && (
+                {totalHiddenCount > 0 && (
                   <button
                     type="button"
                     data-testid="home-restore-hidden-btn"
@@ -454,28 +554,29 @@ export function HomeContinuityView({
                   >
                     <RotateCcw className="h-3 w-3" />
                     <span className="tabular-nums">
-                      Restore {model.hiddenByDismissOrSnoozeCount} snoozed/dismissed
+                      Restore {totalHiddenCount} snoozed/dismissed
                     </span>
                   </button>
                 )}
-                {onRefreshProposals && <button
+                <button
                   type="button"
                   onClick={onRefreshProposals}
                   className="inline-flex items-center gap-1 text-[#787774] whitespace-nowrap shrink-0 hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white"
                 >
                   <RefreshCw className="h-3 w-3" />
                   Refresh queue
-                </button>}
+                </button>
               </div>
             </div>
 
-            {model.needsMe.length === 0 ? (
+            {combinedNeedsMe.length === 0 ? (
               <div className="rounded-lg border border-black/[0.08] bg-white px-5 py-6 text-xs text-[#787774] dark:border-white/[0.09] dark:bg-[#191919] dark:text-[#9B9A97]">
-                No open blockers, proposed decisions, or agent change proposals currently waiting on your action in this scope.
+                No open blockers, unresolved comment threads, @mentions, proposed decisions, or agent change proposals waiting on you in this scope.
               </div>
             ) : (
               <div className="divide-y divide-black/[0.07] rounded-lg border border-black/[0.08] bg-white dark:divide-white/[0.08] dark:border-white/[0.09] dark:bg-[#191919]">
-                {model.needsMe.map((item) => {
+                {combinedNeedsMe.map((item) => {
+                  const signalKind = (item as { signalKind?: 'comment_thread' | 'mention' }).signalKind;
                   const linkedProposal = item.proposalId
                     ? proposalsById[item.proposalId]
                     : undefined;
@@ -490,20 +591,26 @@ export function HomeContinuityView({
                     : undefined;
 
                   const kindLabel =
-                    item.kind === 'blocker'
-                      ? 'Blocker'
-                      : item.kind === 'decision'
-                        ? 'Decision awaiting sign-off'
-                        : linkedProposal?.status === 'conflict'
-                          ? 'Proposal conflict'
-                          : 'Agent change proposal';
+                    signalKind === 'comment_thread'
+                      ? 'Unresolved thread (@mention)'
+                      : signalKind === 'mention'
+                        ? 'Unread @mention'
+                        : item.kind === 'blocker'
+                          ? 'Blocker'
+                          : item.kind === 'decision'
+                            ? 'Decision awaiting sign-off'
+                            : linkedProposal?.status === 'conflict'
+                              ? 'Proposal conflict'
+                              : 'Agent change proposal';
 
                   const kindTone =
                     item.kind === 'blocker' || linkedProposal?.status === 'conflict'
                       ? 'text-[#DC2626] dark:text-red-400 font-medium'
-                      : item.kind === 'decision'
-                        ? 'text-[#D97706] dark:text-amber-400 font-medium'
-                        : 'text-[#2383E2] font-medium';
+                      : signalKind === 'comment_thread' || signalKind === 'mention'
+                        ? 'text-[#2383E2] font-medium'
+                        : item.kind === 'decision'
+                          ? 'text-[#D97706] dark:text-amber-400 font-medium'
+                          : 'text-[#2383E2] font-medium';
 
                   return (
                     <div
@@ -558,11 +665,17 @@ export function HomeContinuityView({
                           <button
                             type="button"
                             data-testid={`open-needs-me-${item.id}`}
-                            onClick={() => onOpenPage(item.targetPageId, item.projectId)}
+                            onClick={() => {
+                              if (signalKind === 'comment_thread' && onOpenCommentsOnPage) {
+                                onOpenCommentsOnPage(item.targetPageId, item.projectId);
+                              } else {
+                                onOpenPage(item.targetPageId, item.projectId);
+                              }
+                            }}
                             className="inline-flex h-7 items-center gap-1 rounded border border-black/[0.1] px-2.5 text-xs font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.04] dark:border-white/[0.12] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
                           >
                             <FileText className="h-3.5 w-3.5 opacity-70" />
-                            Open
+                            {signalKind === 'comment_thread' ? 'Open Thread' : 'Open'}
                           </button>
 
                           <button
@@ -648,7 +761,7 @@ export function HomeContinuityView({
                             </div>
                           </div>
 
-                          {onReviewProposal && <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                          <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                             <input
                               type="text"
                               aria-label={`Review note for ${linkedProposal.title}`}
@@ -696,7 +809,7 @@ export function HomeContinuityView({
                                 Dismiss Proposal
                               </button>
                             </div>
-                          </div>}
+                          </div>
 
                           {feedback && (
                             <div
@@ -882,23 +995,23 @@ export function HomeContinuityView({
               Routine block saves and cursor sync are excluded from Home so you only review material project events.
             </span>
             <div className="flex flex-wrap items-center gap-3">
-              {onStartEmptyWorkspace && <button
+              <button
                 type="button"
                 data-testid="home-switch-empty-workspace-btn"
                 onClick={onStartEmptyWorkspace}
                 className="underline decoration-black/20 underline-offset-2 whitespace-nowrap shrink-0 hover:text-[#37352F] dark:decoration-white/20 dark:hover:text-white"
               >
                 Switch to Empty Workspace
-              </button>}
-              {onStartEmptyWorkspace && onLoadSampleProjects && <span aria-hidden="true">·</span>}
-              {onLoadSampleProjects && <button
+              </button>
+              <span aria-hidden="true">·</span>
+              <button
                 type="button"
                 data-testid="home-reload-samples-btn"
                 onClick={onLoadSampleProjects}
                 className="underline decoration-black/20 underline-offset-2 whitespace-nowrap shrink-0 hover:text-[#37352F] dark:decoration-white/20 dark:hover:text-white"
               >
                 Restore Sample Projects
-              </button>}
+              </button>
             </div>
           </footer>
         </div>

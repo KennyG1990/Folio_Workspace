@@ -200,11 +200,22 @@ export type DatabasePropertyType =
   | 'rollup'
   | 'button';
 
+export type CategoryColorKey =
+  | 'purple'
+  | 'amber'
+  | 'orange'
+  | 'rose'
+  | 'blue'
+  | 'brown'
+  | 'green'
+  | 'gray';
+
 export interface DatabaseProperty {
   id: string;
   name: string;
   type: DatabasePropertyType;
   options?: string[];
+  optionColors?: Record<string, CategoryColorKey>;
   formula?: string;
   format?: 'number' | 'currency' | 'percent';
   relationDatabasePageId?: string;
@@ -350,8 +361,29 @@ export interface NotionPage {
   order: string;
   createdAt: number;
   updatedAt: number;
+  lastVisitedAt?: number;
   hlc: string;
 }
+
+export type AppViewId =
+  | 'home'
+  | 'library'
+  | 'meetings'
+  | 'projects'
+  | 'page'
+  | 'active-project-readiness'
+  | 'daily-notes'
+  | 'typed-objects'
+  | 'knowledge-graph'
+  | 'llm-wiki'
+  | 'notebooklm'
+  | 'agent-board'
+  | 'github-hub'
+  | 'enterprise-hub'
+  | 'external-databases'
+  | 'guide'
+  | 'discord-bots'
+  | 'api-registry';
 
 export interface WorkspaceState {
   workspaceId: string;

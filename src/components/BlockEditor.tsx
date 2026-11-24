@@ -106,6 +106,10 @@ import {
   findSyncedBlockLocations,
   getObjectTypeDefinition,
 } from '../lib/beyondNotion';
+import { parseClipboardToStructuredBlocks } from '../lib/workspaceSwitchContinuity';
+import type { ChangeProposalItem } from '../types/notion';
+import type { ProposalReviewOutcome } from './HomeContinuityView';
+import { ProjectContinuityPanel } from './ProjectContinuityPanel';
 
 interface BlockEditorProps {
   page: NotionPage;
@@ -124,6 +128,12 @@ interface BlockEditorProps {
     value: PropertyValue
   ) => void;
   onAddSourceDbRow?: (sourcePageId: string, initialProps?: Record<string, PropertyValue>) => void;
+  onUpdateSourceDbProperty?: (
+    sourcePageId: string,
+    propId: string,
+    patch: Partial<Omit<import('../types/notion').DatabaseProperty, 'id'>>
+  ) => void;
+  compactSidePeek?: boolean;
   onUpdatePageMeta: (
     patch: Partial<
       Pick<
@@ -160,6 +170,16 @@ interface BlockEditorProps {
   onExecuteBlockButton?: (
     spec: ButtonAutomationSpec
   ) => { matched: boolean; executedCount: number; summary: string };
+  proposals?: ChangeProposalItem[];
+  currentUserName?: string;
+  honestSyncHeadline?: string;
+  onReviewProposal?: (
+    proposal: ChangeProposalItem,
+    decision: 'approve' | 'request_revision' | 'dismiss',
+    reviewerNote?: string
+  ) => Promise<ProposalReviewOutcome>;
+  onCreateDecisionForProject?: (projectId: string) => void;
+  onHandBriefToAgentBoard?: (projectTitle: string, briefMarkdown: string) => void;
   children?: React.ReactNode;
 }
 
@@ -207,6 +227,8 @@ export function BlockEditor({
   onOpenCommentsForBlock,
   onUpdateSourceDbRow,
   onAddSourceDbRow,
+  onUpdateSourceDbProperty,
+  compactSidePeek = false,
   onUpdatePageMeta,
   onAddBlock,
   onUpdateBlock,
@@ -222,6 +244,12 @@ export function BlockEditor({
   onSelectTag,
   onCreateSyncedMirror,
   onExecuteBlockButton,
+  proposals = [],
+  currentUserName = 'Ken',
+  honestSyncHeadline,
+  onReviewProposal,
+  onCreateDecisionForProject,
+  onHandBriefToAgentBoard,
   children,
 }: BlockEditorProps) {
   const isReadOnly = Boolean(page.isReadOnly);
@@ -241,11 +269,26 @@ export function BlockEditor({
   const [selectionAnchorId, setSelectionAnchorId] = useState<string | null>(null);
   const [marqueeRect, setMarqueeRect] = useState<RectBox | null>(null);
   const [batchNotice, setBatchNotice] = useState<string | null>(null);
+  const [showSchemaDetails, setShowSchemaDetails] = useState<boolean>(false);
   const [slashState, setSlashState] = useState<{
     blockId: string;
     query: string;
     activeIndex: number;
   } | null>(null);
+  const [wikiState, setWikiState] = useState<{
+    blockId: string;
+    query: string;
+    startIndex: number;
+    activeIndex: number;
+  } | null>(null);
+
+  const filteredWikiPages = useMemo(() => {
+    if (!wikiState) return [];
+    const q = wikiState.query.trim().toLowerCase();
+    return otherPages
+      .filter((p) => !q || p.title.toLowerCase().includes(q))
+      .slice(0, 8);
+  }, [otherPages, wikiState]);
   const [blockMenuId, setBlockMenuId] = useState<string | null>(null);
   const [activeDragId, setActiveDragId] = useState<string | null>(null);
   const [showIconPicker, setShowIconPicker] = useState(false);
@@ -674,7 +717,94 @@ export function BlockEditor({
     }
   };
 
-  const handleBlockChange = (block: NotionBlock, value: string) => {
+  const applyWikiLinkSelection = (block: NotionBlock, targetPage: NotionPage) => {
+    if (!wikiState || wikiState.blockId !== block.id) return;
+    const prefix = block.content.slice(0, wikiState.startIndex);
+    const suffix = block.content.slice(wikiState.startIndex + 2 + wikiState.query.length);
+    const cleanSuffix = suffix.startsWith(']]') ? suffix.slice(2) : suffix;
+    const nextContent = `${prefix}[[${targetPage.title}]]${cleanSuffix}`;
+    onUpdateBlock(block.id, { content: nextContent });
+    setWikiState(null);
+    requestAnimationFrame(() => {
+      const el = inputRefs.current[block.id];
+      if (el) {
+        el.focus();
+        const caret = prefix.length + targetPage.title.length + 4;
+        el.setSelectionRange(caret, caret);
+      }
+    });
+  };
+
+  const handleBlockPaste = (
+    e: React.ClipboardEvent<HTMLTextAreaElement>,
+    block: NotionBlock
+  ) => {
+    if (isReadOnly || block.type === 'code') return;
+    const html = e.clipboardData.getData('text/html') || '';
+    const plain = e.clipboardData.getData('text/plain') || '';
+    const hasRichStructure =
+      Boolean(html && /<(h[1-6]|ul|ol|li|blockquote|pre|code|p|br)\b/i.test(html)) ||
+      plain.includes('\n');
+    if (!hasRichStructure) return;
+
+    const structured = parseClipboardToStructuredBlocks(plain, html);
+    if (structured.length === 0) return;
+    if (
+      structured.length === 1 &&
+      structured[0].type === 'paragraph' &&
+      !html
+    ) {
+      return;
+    }
+
+    e.preventDefault();
+    let cursorBlockId = block.id;
+    let startIdx = 0;
+    if (block.content.trim() === '') {
+      const first = structured[0];
+      onUpdateBlock(block.id, {
+        type: first.type,
+        content: first.content,
+        checked: first.checked,
+        language: first.language,
+      });
+      startIdx = 1;
+    }
+    for (let i = startIdx; i < structured.length; i += 1) {
+      const item = structured[i];
+      cursorBlockId = onAddBlock(cursorBlockId, {
+        type: item.type,
+        content: item.content,
+        checked: item.checked,
+        language: item.language,
+      });
+    }
+    setBatchNotice(`Pasted ${structured.length} structured block${structured.length === 1 ? '' : 's'}`);
+    window.setTimeout(() => setBatchNotice(null), 2200);
+    focusBlock(cursorBlockId);
+  };
+
+  const handleBlockChange = (block: NotionBlock, value: string, selectionPos?: number | null) => {
+    // Check live [[ internal page link trigger near caret
+    const caret = typeof selectionPos === 'number' ? selectionPos : value.length;
+    const textBeforeCaret = value.slice(0, caret);
+    const openWikiIdx = textBeforeCaret.lastIndexOf('[[');
+    if (openWikiIdx >= 0) {
+      const fragment = textBeforeCaret.slice(openWikiIdx + 2);
+      if (!fragment.includes(']') && !fragment.includes('\n') && fragment.length <= 64) {
+        setWikiState({
+          blockId: block.id,
+          query: fragment,
+          startIndex: openWikiIdx,
+          activeIndex: 0,
+        });
+      } else if (wikiState?.blockId === block.id) {
+        setWikiState(null);
+      }
+    } else if (wikiState?.blockId === block.id) {
+      setWikiState(null);
+    }
+
     // Check live slash command trigger
     if (value.startsWith('/')) {
       setSlashState({
@@ -711,6 +841,47 @@ export function BlockEditor({
     block: NotionBlock,
     index: number
   ) => {
+    // [[ Internal page link autocomplete navigation
+    if (wikiState && wikiState.blockId === block.id) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setWikiState((prev) =>
+          prev
+            ? {
+                ...prev,
+                activeIndex: (prev.activeIndex + 1) % Math.max(1, filteredWikiPages.length),
+              }
+            : null
+        );
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setWikiState((prev) =>
+          prev
+            ? {
+                ...prev,
+                activeIndex:
+                  (prev.activeIndex - 1 + Math.max(1, filteredWikiPages.length)) %
+                  Math.max(1, filteredWikiPages.length),
+              }
+            : null
+        );
+        return;
+      }
+      if (e.key === 'Enter' && filteredWikiPages.length > 0) {
+        e.preventDefault();
+        const chosen = filteredWikiPages[wikiState.activeIndex] ?? filteredWikiPages[0];
+        applyWikiLinkSelection(block, chosen);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setWikiState(null);
+        return;
+      }
+    }
+
     // Slash menu navigation
     if (slashState && slashState.blockId === block.id) {
       if (e.key === 'ArrowDown') {
@@ -928,8 +1099,14 @@ export function BlockEditor({
         ? 'font-notion-mono'
         : 'font-notion-sans';
 
-  const containerWidthClass = page.style.fullWidth ? 'max-w-[1200px]' : 'max-w-[780px]';
-  const baseTextClass = page.style.smallText ? 'text-[14px]' : 'text-[15.5px]';
+  const isDatabaseCanvas = Boolean(page.database);
+  const containerWidthClass =
+    isDatabaseCanvas || compactSidePeek
+      ? 'max-w-none'
+      : page.style.fullWidth
+        ? 'max-w-[1200px]'
+        : 'max-w-[820px]';
+  const baseTextClass = page.style.smallText || compactSidePeek ? 'text-[13.5px]' : 'text-[14.5px]';
 
   // Compute numbered list ordinal for each block
   let numberedCounter = 0;
@@ -996,35 +1173,40 @@ export function BlockEditor({
       )}
 
       {/* Main Content Canvas */}
-      <div className={`mx-auto w-full px-6 sm:px-14 ${containerWidthClass}`}>
+      <div
+        className={`mx-auto w-full ${
+          isDatabaseCanvas || compactSidePeek ? 'px-5 sm:px-8' : 'px-6 sm:px-14'
+        } ${containerWidthClass}`}
+      >
         {/* Cover & Icon Controls */}
-        <div className={`relative ${page.cover ? '-mt-9' : 'pt-10'}`}>
+        <div className={`relative ${page.cover ? '-mt-8' : isDatabaseCanvas || compactSidePeek ? 'pt-5' : 'pt-8'}`}>
           <div className="group/header">
             <div className="flex items-center gap-2">
-              {isReadOnly ? (
-                <div className="flex h-16 w-16 items-center justify-center rounded-xl bg-white/80 text-[46px] leading-none dark:bg-[#191919]/80">
-                  {page.icon}
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setShowIconPicker((v) => !v)}
-                  aria-label="Change page icon"
-                  className="flex h-16 w-16 items-center justify-center rounded-xl bg-white/80 text-[46px] leading-none transition-colors hover:bg-black/[0.05] dark:bg-[#191919]/80 dark:hover:bg-white/[0.07]"
-                >
-                  {page.icon}
-                </button>
-              )}
+              {!isDatabaseCanvas &&
+                (isReadOnly ? (
+                  <div className="flex h-11 w-11 items-center justify-center rounded-lg bg-white/80 text-[32px] leading-none dark:bg-[#191919]/80">
+                    {page.icon}
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setShowIconPicker((v) => !v)}
+                    aria-label="Change page icon"
+                    className="flex h-11 w-11 items-center justify-center rounded-lg bg-white/80 text-[32px] leading-none transition-colors hover:bg-black/[0.05] dark:bg-[#191919]/80 dark:hover:bg-white/[0.07]"
+                  >
+                    {page.icon}
+                  </button>
+                ))}
 
               {!isReadOnly && (
                 <div className="flex items-center gap-1.5 opacity-0 transition-opacity group-hover/header:opacity-100 focus-within:opacity-100">
                   <button
                     type="button"
                     onClick={() => setShowIconPicker((v) => !v)}
-                    className="flex items-center gap-1 rounded px-2 py-1 text-xs text-[#787774] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white"
+                    className="flex items-center gap-1 rounded px-2 py-0.5 text-[11.5px] text-[#787774] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white"
                   >
                     <Smile className="h-3.5 w-3.5" />
-                    Icon
+                    {isDatabaseCanvas ? `${page.icon} Icon` : 'Icon'}
                   </button>
                   {!page.cover && (
                     <button
@@ -1033,7 +1215,7 @@ export function BlockEditor({
                         onUpdatePageMeta({ cover: COVER_GALLERY[0].url });
                         setShowCoverPicker(true);
                       }}
-                      className="flex items-center gap-1 rounded px-2 py-1 text-xs text-[#787774] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white"
+                      className="flex items-center gap-1 rounded px-2 py-0.5 text-[11.5px] text-[#787774] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white"
                     >
                       <ImageIcon className="h-3.5 w-3.5" />
                       Add cover
@@ -1103,7 +1285,11 @@ export function BlockEditor({
             {isReadOnly ? (
               <h1
                 data-testid="readonly-page-title"
-                className="mt-3 text-[34px] leading-[1.2] font-bold tracking-[-0.02em] text-[#37352F] dark:text-[#ECEBE8] sm:text-[40px]"
+                className={`mt-1.5 leading-[1.2] font-bold tracking-[-0.02em] text-[#37352F] dark:text-[#ECEBE8] ${
+                  isDatabaseCanvas || compactSidePeek
+                    ? 'text-[23px] sm:text-[26px]'
+                    : 'text-[28px] sm:text-[34px]'
+                }`}
               >
                 {page.title || 'Untitled'}
               </h1>
@@ -1114,12 +1300,16 @@ export function BlockEditor({
                 value={page.title}
                 onChange={(e) => onUpdatePageMeta({ title: e.target.value })}
                 placeholder="Untitled"
-                className="mt-3 w-full bg-transparent text-[34px] leading-[1.2] font-bold tracking-[-0.02em] text-[#37352F] outline-none placeholder:text-[#37352F]/25 dark:text-[#ECEBE8] dark:placeholder:text-white/20 sm:text-[40px]"
+                className={`mt-1.5 w-full bg-transparent leading-[1.2] font-bold tracking-[-0.02em] text-[#37352F] outline-none placeholder:text-[#37352F]/25 dark:text-[#ECEBE8] dark:placeholder:text-white/20 ${
+                  isDatabaseCanvas || compactSidePeek
+                    ? 'text-[23px] sm:text-[26px]'
+                    : 'text-[28px] sm:text-[34px]'
+                }`}
               />
             )}
 
             {/* Quiet Unboxed Page Metadata Line */}
-            <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-[#787774] dark:text-[#9B9A97]">
+            <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11.5px] text-[#787774] dark:text-[#9B9A97]">
               <span>
                 Updated {new Date(page.updatedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}
               </span>
@@ -1136,11 +1326,31 @@ export function BlockEditor({
                   ? 'Agent Indexed (plaintext on server)'
                   : 'Zero-Knowledge Private (client-encrypted only)'}
               </span>
-              {backlinks.length > 0 && (
+              {honestSyncHeadline && !compactSidePeek && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span className="flex items-center gap-1.5">
-                    <span>Backlinks:</span>
+                  <span data-testid="editor-honest-save-state" className="font-mono tabular-nums">
+                    {honestSyncHeadline}
+                  </span>
+                </>
+              )}
+              {(!page.objectType || page.objectType === 'page') && !isReadOnly && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    data-testid="toggle-page-schema-btn"
+                    onClick={() => setShowSchemaDetails((v) => !v)}
+                    className="rounded px-1.5 py-0.5 text-[11.5px] text-[#787774] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]"
+                  >
+                    {showSchemaDetails ? 'Hide properties' : '+ Properties & files'}
+                  </button>
+                </>
+              )}
+              {backlinks.length > 0 && (
+                <span className="inline-flex flex-wrap items-center gap-1.5">
+                  <span aria-hidden="true">·</span>
+                  <span>Backlinks:</span>
                     {backlinks.map((bl, idx) => (
                       <React.Fragment key={bl.id}>
                         {idx > 0 && <span aria-hidden="true">,</span>}
@@ -1163,8 +1373,7 @@ export function BlockEditor({
                         )}
                       </React.Fragment>
                     ))}
-                  </span>
-                </>
+                </span>
               )}
             </div>
 
@@ -1261,8 +1470,9 @@ export function BlockEditor({
               </div>
             )}
 
-            {/* Typed Object Schema Header (Capacities-style structured page metadata) */}
-            {(!isReadOnly || (page.objectType && page.objectType !== 'page')) && (() => {
+            {/* Typed Object Schema Header (shown automatically for typed objects, or when toggled open) */}
+            {((page.objectType && page.objectType !== 'page') || showSchemaDetails) &&
+              (!isReadOnly || (page.objectType && page.objectType !== 'page')) && (() => {
               const activeObjectDef = getObjectTypeDefinition(page.objectType);
               return (
                 <div
@@ -1381,15 +1591,35 @@ export function BlockEditor({
             })()}
 
             {/* Online + Offline File Attachments for this Post / Page */}
-            <div className="mt-3">
-              <AttachmentStrip
-                targetType="page"
-                targetId={page.id}
-                compact
-                heading="Post Attachments"
-                readOnly={isReadOnly}
-              />
-            </div>
+            {((page.objectType && page.objectType !== 'page') || showSchemaDetails) && (
+              <div className="mt-3">
+                <AttachmentStrip
+                  targetType="page"
+                  targetId={page.id}
+                  compact
+                  heading="Post Attachments"
+                  readOnly={isReadOnly}
+                />
+              </div>
+            )}
+
+            {/* Project Continuity & Decision Lineage Panel */}
+            {(page.objectType === 'project' || page.objectType === 'decision') &&
+              onReviewProposal && (
+                <ProjectContinuityPanel
+                  page={page}
+                  allPages={allPages}
+                  proposals={proposals}
+                  currentUserName={currentUserName}
+                  onNavigatePage={onNavigatePage}
+                  onUpdatePageMeta={onUpdatePageMeta}
+                  onCreateDecisionForProject={
+                    onCreateDecisionForProject ?? (() => undefined)
+                  }
+                  onReviewProposal={onReviewProposal}
+                  onHandBriefToAgentBoard={onHandBriefToAgentBoard}
+                />
+              )}
           </div>
         </div>
 
@@ -2353,6 +2583,9 @@ export function BlockEditor({
                         onAddSourceDbRow={(srcPageId, initProps) =>
                           onAddSourceDbRow?.(srcPageId, initProps)
                         }
+                        onUpdateSourceDbProperty={(srcPageId, propId, patch) =>
+                          onUpdateSourceDbProperty?.(srcPageId, propId, patch)
+                        }
                       />
                     ) : (
                       <div
@@ -2393,13 +2626,17 @@ export function BlockEditor({
                               }}
                               aria-label={`Block ${index + 1}`}
                               value={block.content}
-                              onChange={(e) => handleBlockChange(block, e.target.value)}
+                              onChange={(e) =>
+                                handleBlockChange(block, e.target.value, e.target.selectionStart)
+                              }
+                              onPaste={(e) => handleBlockPaste(e, block)}
                               onFocus={() => setFocusedBlockId(block.id)}
                               onBlur={() => {
-                                // Small delay so slash command clicks register
+                                // Small delay so slash / wiki link clicks register
                                 setTimeout(() => {
                                   setFocusedBlockId((cur) => (cur === block.id ? null : cur));
-                                }, 120);
+                                  setWikiState((cur) => (cur?.blockId === block.id ? null : cur));
+                                }, 140);
                               }}
                               onKeyDown={(e) => handleBlockKeyDown(e, block, index)}
                               rows={Math.max(1, block.content.split('\n').length)}
@@ -2505,6 +2742,56 @@ export function BlockEditor({
                                   </div>
                                 </div>
                                 <span className="font-mono text-[11px] text-[#9B9A97]">{opt.shortcut}</span>
+                              </button>
+                            ))
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* [[ Internal Page Link Autocomplete Popover */}
+                    {!isReadOnly && wikiState && wikiState.blockId === block.id && (
+                      <div
+                        role="listbox"
+                        aria-label="Internal page link autocomplete"
+                        data-testid="wiki-link-autocomplete"
+                        className="absolute left-0 top-9 z-50 w-80 overflow-hidden rounded-lg border border-black/[0.1] bg-white py-1.5 shadow-xl dark:border-white/[0.12] dark:bg-[#252525]"
+                      >
+                        <div className="px-3 py-1 text-[11px] font-medium text-[#787774]">
+                          Link to workspace page ([[)
+                        </div>
+                        <div className="max-h-56 overflow-y-auto">
+                          {filteredWikiPages.length === 0 ? (
+                            <div className="px-3 py-2 text-xs text-[#787774]">
+                              No matching pages for &ldquo;{wikiState.query}&rdquo;
+                            </div>
+                          ) : (
+                            filteredWikiPages.map((cand, cIdx) => (
+                              <button
+                                key={cand.id}
+                                type="button"
+                                role="option"
+                                aria-selected={cIdx === wikiState.activeIndex}
+                                data-testid={`wiki-option-${cand.id}`}
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  applyWikiLinkSelection(block, cand);
+                                }}
+                                className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs transition-colors ${
+                                  cIdx === wikiState.activeIndex
+                                    ? 'bg-black/[0.06] dark:bg-white/[0.09]'
+                                    : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
+                                }`}
+                              >
+                                <span className="shrink-0 text-sm">{cand.icon}</span>
+                                <span className="min-w-0 flex-1 truncate font-medium text-[#37352F] dark:text-[#E6E5E1]">
+                                  {cand.title || 'Untitled'}
+                                </span>
+                                {cand.objectType && (
+                                  <span className="shrink-0 font-mono text-[10.5px] text-[#787774]">
+                                    {cand.objectType}
+                                  </span>
+                                )}
                               </button>
                             ))
                           )}

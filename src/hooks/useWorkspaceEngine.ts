@@ -1361,17 +1361,20 @@ export function useWorkspaceEngine() {
           | 'objectType'
           | 'objectProperties'
           | 'dailyDate'
+          | 'lastVisitedAt'
         >
       >
     ) => {
       mutatePage(pageId, (page, hlc) => {
         const consentChanged =
           patch.mcpExposed !== undefined && patch.mcpExposed !== page.mcpExposed;
+        const patchKeys = Object.keys(patch);
+        const visitOnly = patchKeys.length === 1 && patchKeys[0] === 'lastVisitedAt';
         return {
           ...page,
           ...patch,
           mcpConsentHlc: consentChanged ? hlc : page.mcpConsentHlc,
-          updatedAt: Date.now(),
+          updatedAt: visitOnly ? page.updatedAt : Date.now(),
           hlc,
         };
       });
@@ -1996,6 +1999,28 @@ export function useWorkspaceEngine() {
           database: {
             ...page.database,
             properties: [...page.database.properties, { ...prop, id }],
+            hlc,
+          },
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const updateDatabaseProperty = useCallback(
+    (pageId: string, propId: string, patch: Partial<Omit<DatabaseProperty, 'id'>>) => {
+      mutatePage(pageId, (page, hlc) => {
+        if (!page.database) return page;
+        const nextProps = page.database.properties.map((p) =>
+          p.id === propId ? { ...p, ...patch } : p
+        );
+        return {
+          ...page,
+          database: {
+            ...page.database,
+            properties: nextProps,
             hlc,
           },
           updatedAt: Date.now(),
@@ -3587,6 +3612,7 @@ export function useWorkspaceEngine() {
     updateDatabaseRow,
     deleteDatabaseRow,
     addDatabaseProperty,
+    updateDatabaseProperty,
     updateDatabaseMeta,
     importCsvIntoDatabase,
     setPageCanvasMode,

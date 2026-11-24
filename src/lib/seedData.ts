@@ -51,7 +51,7 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
     return res.hlc;
   };
 
-  const pageOrder = generateSequentialOrderKeys(13);
+  const pageOrder = generateSequentialOrderKeys(14);
   const dbRowOrders = generateSequentialOrderKeys(6);
 
   const roadmapDb: NotionDatabase = {
@@ -621,7 +621,7 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
       objectType: 'project',
       isPinnedProject: true,
       objectProperties: {
-        owner: 'Priya K.',
+        owner: '',
         status: 'Active Build',
         outcome: 'Deliver Sprint 43 offline sync while keeping Deckwright shared proxy within 640MB heap.',
         currentWorkItemId: 'page_roadmap:row_2',
@@ -1110,6 +1110,187 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
         'dec_kotor',
         nextHlc
       ),
+    },
+
+    page_decision_ledger: {
+      id: 'page_decision_ledger',
+      title: 'Decision ledger: questions waiting on Ken',
+      icon: '🗂️',
+      cover: null,
+      parentId: 'page_proj_folio_rollout',
+      pageType: 'database',
+      isFavorite: true,
+      isTrashed: false,
+      mcpExposed: true,
+      mcpConsentHlc: nextHlc(),
+      tags: ['Decisions', 'Continuity'],
+      style: { font: 'sans', smallText: true, fullWidth: true },
+      order: pageOrder[13],
+      createdAt: SEED_TS + 8600,
+      updatedAt: SEED_TS + 9800,
+      hlc: nextHlc(),
+      blocks: makeBlocks(
+        [
+          {
+            type: 'paragraph',
+            content:
+              'Every open architecture and workflow question waiting on a ruling. Rows stay open until answered; rulings are recorded and never deleted.',
+          },
+        ],
+        'dec_ledger',
+        nextHlc
+      ),
+      database: (() => {
+        const ledgerRowKeys = generateSequentialOrderKeys(8);
+        return {
+          id: 'db_decision_ledger',
+          title: 'Decision ledger: questions waiting on Ken',
+          icon: '🗂️',
+          description: 'Open rulings categorized by Area with blocking status and default policy in force.',
+          defaultView: 'table',
+          groupByPropertyId: 'dl_area',
+          hlc: nextHlc(),
+          properties: [
+            { id: 'dl_decision', name: 'Decision', type: 'title', width: 320 },
+            { id: 'dl_answered', name: 'Answered', type: 'person', width: 130 },
+            {
+              id: 'dl_area',
+              name: 'Area',
+              type: 'select',
+              options: [
+                'Government and politics',
+                'Economy',
+                'Military and personnel',
+                'News and social',
+                'Systems and LLM',
+                'UI and design',
+                'Release',
+                'Testing',
+              ],
+              optionColors: {
+                'Government and politics': 'purple',
+                Economy: 'amber',
+                'Military and personnel': 'orange',
+                'News and social': 'rose',
+                'Systems and LLM': 'blue',
+                'UI and design': 'brown',
+                Release: 'green',
+                Testing: 'gray',
+              },
+              width: 175,
+            },
+            { id: 'dl_asked', name: 'Asked', type: 'date', width: 130 },
+            { id: 'dl_blocks_work', name: 'Blocks work', type: 'checkbox', width: 105 },
+            { id: 'dl_default', name: 'Default in force', type: 'person', width: 290 },
+          ],
+          rows: {
+            dl_1: {
+              id: 'dl_1',
+              order: ledgerRowKeys[0],
+              hlc: nextHlc(),
+              properties: {
+                dl_decision: 'DEFECT-OWN-1 - Can your own officer defect during active siege?',
+                dl_answered: '',
+                dl_area: 'Military and personnel',
+                dl_asked: '2026-11-23',
+                dl_blocks_work: false,
+                dl_default: 'Not built. Own officers never defect; turned moles stay in place until cleared.',
+              },
+            },
+            dl_2: {
+              id: 'dl_2',
+              order: ledgerRowKeys[1],
+              hlc: nextHlc(),
+              properties: {
+                dl_decision: 'DISPATCH-1 Stage B: should AUTO reader run on every connection?',
+                dl_answered: 'Nov 23, 2026',
+                dl_area: 'Systems and LLM',
+                dl_asked: '2026-11-23',
+                dl_blocks_work: false,
+                dl_default: 'Ruled: AUTO = order reader on every connection once SAYDO-ROOT lands.',
+              },
+            },
+            dl_3: {
+              id: 'dl_3',
+              order: ledgerRowKeys[2],
+              hlc: nextHlc(),
+              properties: {
+                dl_decision: 'COUNCIL-BUILD-1 funding: give faction treasury hard cap?',
+                dl_answered: '',
+                dl_area: 'Economy',
+                dl_asked: '2026-11-22',
+                dl_blocks_work: true,
+                dl_default: 'No council orders ships or expansions until answered.',
+              },
+            },
+            dl_4: {
+              id: 'dl_4',
+              order: ledgerRowKeys[3],
+              hlc: nextHlc(),
+              properties: {
+                dl_decision: 'COUNCIL-BUILD-2 - How can an NPC governor commission shipyard orders?',
+                dl_answered: '',
+                dl_area: 'Government and politics',
+                dl_asked: '2026-11-22',
+                dl_blocks_work: true,
+                dl_default: 'Approved specification requires payment from a real faction account.',
+              },
+            },
+            dl_5: {
+              id: 'dl_5',
+              order: ledgerRowKeys[4],
+              hlc: nextHlc(),
+              properties: {
+                dl_decision: 'INBOX-1 - Where should reports go when side-peek board is open?',
+                dl_answered: '',
+                dl_area: 'UI and design',
+                dl_asked: '2026-11-21',
+                dl_blocks_work: false,
+                dl_default: 'Current saves use the existing destination; docked board stays in view.',
+              },
+            },
+            dl_6: {
+              id: 'dl_6',
+              order: ledgerRowKeys[5],
+              hlc: nextHlc(),
+              properties: {
+                dl_decision: 'SPEC-ITEMS-01 S1 - Show a verified source citation on News feed?',
+                dl_answered: '',
+                dl_area: 'News and social',
+                dl_asked: '2026-11-20',
+                dl_blocks_work: true,
+                dl_default: 'S1 presentation awaits the ruling. S2 stays parked.',
+              },
+            },
+            dl_7: {
+              id: 'dl_7',
+              order: ledgerRowKeys[6],
+              hlc: nextHlc(),
+              properties: {
+                dl_decision: 'WORKFLOW-1: cut handoff and test gate overhead on daily builds',
+                dl_answered: 'Nov 19, 2026',
+                dl_area: 'Testing',
+                dl_asked: '2026-11-19',
+                dl_blocks_work: false,
+                dl_default: 'Current workflow continues with automated pre-cutover probe.',
+              },
+            },
+            dl_8: {
+              id: 'dl_8',
+              order: ledgerRowKeys[7],
+              hlc: nextHlc(),
+              properties: {
+                dl_decision: 'NEXUS-AUTO-1: upload each verified release bundle automatically',
+                dl_answered: 'Nov 18, 2026',
+                dl_area: 'Release',
+                dl_asked: '2026-11-18',
+                dl_blocks_work: false,
+                dl_default: 'APPROVED A AND SET UP 2026-11-18: pack.py + rollout.py.',
+              },
+            },
+          },
+        };
+      })(),
     },
   };
 

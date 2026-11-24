@@ -3724,6 +3724,17 @@ async function bootstrapServer() {
         required: ['proposalId'],
       },
     },
+    {
+      name: 'get_project_resume_brief',
+      description: 'Read the live, auto-assembled Project Resume Brief (outcome, next action, open comment threads, and pending proposals) strictly filtered to this MCP client allowlist.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string', description: 'Project page ID (e.g. page_proj_folio_rollout)' },
+        },
+        required: ['projectId'],
+      },
+    },
   ];
 
   app.get('/api/mcp/manifest', (_req, res) => {
@@ -3801,26 +3812,123 @@ async function bootstrapServer() {
         return;
       }
 
+      const assembleScopedMcpProjectBrief = async (projectId: string) => {
+        const doc = await prisma.agentDocumentIndex.findUnique({ where: { id: projectId } });
+        if (!doc) return null;
+        const [proposals, openThreads] = await Promise.all([
+          prisma.changeProposalRecord.findMany({
+            where: {
+              workspaceId: 'default',
+              projectId,
+              status: { in: ['pending', 'conflict'] },
+            },
+            orderBy: { createdAt: 'desc' },
+          }),
+          prisma.pageCommentThread.findMany({
+            where: { pageId: projectId, status: 'open' },
+            include: { messages: { orderBy: { createdAt: 'asc' } } },
+            orderBy: { updatedAt: 'desc' },
+          }),
+        ]);
+        const scopedProposals = proposals.filter((p) =>
+          isPageAllowed(auth.allowedPageIds, p.targetPageId)
+        );
+        const lines: string[] = [
+          `# Project Resume Brief: ${doc.title}`,
+          `Canonical Resource: folio://project-brief/${doc.id}`,
+          `Indexed Updated At: ${doc.updatedAt.toISOString()}`,
+          `Access Scope: ${auth.allowedPageIds === null ? 'Full workspace consent' : `Scoped allowlist (${auth.allowedPageIds.length} page(s))`}`,
+          '',
+          '## Canonical Project State (Agent-Exposed Markdown)',
+          doc.markdown || '_No agent-indexed body._',
+          '',
+          `## Open Review Proposals in Scope (${scopedProposals.length})`,
+          ...(scopedProposals.length === 0
+            ? ['- None pending in this client scope.']
+            : scopedProposals.map(
+                (p) =>
+                  `- [${p.status.toUpperCase()}] ${p.title} (id: ${p.id}, target: ${p.targetPageId}, baseRev: ${p.baseRevision})\n  Before: ${p.beforeSummary}\n  Proposed: ${p.afterSummary}`
+              )),
+          '',
+          `## Unresolved Comment & Decision Threads (${openThreads.length})`,
+          ...(openThreads.length === 0
+            ? ['- No open comment threads on this project page.']
+            : openThreads.map((t) => {
+                const latest = t.messages[t.messages.length - 1];
+                return `- Thread by ${t.createdBy}${t.anchorQuote ? ` on "${t.anchorQuote}"` : ''}: ${latest ? `${latest.authorName}: ${latest.bodyMarkdown}` : 'Open'}`;
+              })),
+        ];
+        return { doc, markdown: lines.join('\n') };
+      };
+
       if (method === 'resources/list') {
         const docs = await prisma.agentDocumentIndex.findMany({ orderBy: { updatedAt: 'desc' } });
         const visible = docs.filter((d) => isPageAllowed(auth.allowedPageIds, d.id));
-        await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP resources/list (${visible.length})`);
+        const proposalProjects = new Set(
+          (
+            await prisma.changeProposalRecord.findMany({
+              where: { workspaceId: 'default' },
+              select: { projectId: true },
+            })
+          ).map((r) => r.projectId)
+        );
+        const resources: Array<{ uri: string; name: string; description?: string; mimeType: string }> = [];
+        for (const d of visible) {
+          if (d.id.startsWith('page_proj_') || proposalProjects.has(d.id)) {
+            resources.push({
+              uri: `folio://project-brief/${d.id}`,
+              name: `Project Resume Brief · ${d.title}`,
+              description: 'Live, zero-maintenance shared human + agent project brief',
+              mimeType: 'text/markdown',
+            });
+          }
+          resources.push({
+            uri: `folio://page/${d.id}`,
+            name: d.title,
+            mimeType: 'text/markdown',
+          });
+        }
+        await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP resources/list (${resources.length})`);
         res.json({
           jsonrpc: '2.0',
           id: rpcId,
-          result: {
-            resources: visible.map((d) => ({
-              uri: `folio://page/${d.id}`,
-              name: d.title,
-              mimeType: 'text/markdown',
-            })),
-          },
+          result: { resources },
         });
         return;
       }
 
       if (method === 'resources/read') {
         const uri = String(params.uri || '');
+        if (uri.startsWith('folio://project-brief/')) {
+          const projectId = uri.replace(/^folio:\/\/project-brief\//, '').trim();
+          if (!isPageAllowed(auth.allowedPageIds, projectId)) {
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: 'Project brief not within client OAuth scope.' },
+            });
+            return;
+          }
+          const assembled = await assembleScopedMcpProjectBrief(projectId);
+          if (!assembled) {
+            res.json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32004, message: 'Project brief not found or agent access disabled on project.' },
+            });
+            return;
+          }
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP resources/read project-brief ${projectId}`);
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: {
+              contents: [{ uri, mimeType: 'text/markdown', text: assembled.markdown }],
+            },
+          });
+          return;
+        }
+
         const pageId = uri.replace(/^folio:\/\/page\//, '');
         if (!isPageAllowed(auth.allowedPageIds, pageId)) {
           res.status(403).json({
@@ -4871,29 +4979,38 @@ async function bootstrapServer() {
               content: [
                 {
                   type: 'text',
-                  text: JSON.stringify(
-                    {
-                      ok: true,
-                      proposalId: found.id,
-                      status: found.status,
-                      conflictSummary: found.conflictSummary,
-                      receipt: receipt
-                        ? {
-                            id: receipt.id,
-                            outcome: receipt.outcome,
-                            actorName: receipt.actorName,
-                            resultingRevision: receipt.resultingRevision,
-                            updatedItemLink: receipt.updatedItemLink,
-                            reasonSummary: receipt.reasonSummary,
-                            createdAt: receipt.createdAt.toISOString(),
-                          }
-                        : null,
-                    },
-                    null,
-                    2
-                  ),
+                  text: JSON.stringify(formatProposalRow(found, receipt), null, 2),
                 },
               ],
+            },
+          });
+          return;
+        }
+
+        if (toolName === 'get_project_resume_brief') {
+          const projectId = String(args.projectId || '').trim();
+          if (!projectId || !isPageAllowed(auth.allowedPageIds, projectId)) {
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: 'Project brief outside allowed OAuth scope.' },
+            });
+            return;
+          }
+          const assembled = await assembleScopedMcpProjectBrief(projectId);
+          if (!assembled) {
+            res.status(404).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32004, message: 'Project brief not found or agent access is disabled.' },
+            });
+            return;
+          }
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: {
+              content: [{ type: 'text', text: assembled.markdown }],
             },
           });
           return;
@@ -9508,6 +9625,111 @@ async function bootstrapServer() {
       })
     );
     res.json({ ok: true, proposal: formatProposalRow(updated, receipt) });
+  });
+
+  app.get('/api/continuity/signals', async (_req, res) => {
+    // Ensure realistic open decision comment thread + @Ken mention exist for Continuity pages
+    const existingSeedThread = await prisma.pageCommentThread.findUnique({
+      where: { id: 'thread_seed_rollout_gate' },
+    });
+    if (!existingSeedThread || existingSeedThread.pageId !== 'page_dec_live_gate') {
+      await runWithSqliteBusyRetry(async () => {
+        if (existingSeedThread) {
+          await prisma.pageCommentThread.update({
+            where: { id: 'thread_seed_rollout_gate' },
+            data: { pageId: 'page_dec_live_gate' },
+          });
+        } else {
+          await prisma.pageCommentThread.create({
+            data: {
+              id: 'thread_seed_rollout_gate',
+              pageId: 'page_dec_live_gate',
+              blockId: null,
+              anchorQuote: 'Require an observed live browser + WebSocket handshake check on 98bd68a',
+              status: 'open',
+              createdBy: 'Devon (Infra)',
+              messages: {
+                create: [
+                  {
+                    id: 'msg_seed_rollout_gate_1',
+                    authorName: 'Devon (Infra)',
+                    authorEmail: 'devon@folio.local',
+                    bodyMarkdown:
+                      '@Ken Pre-cutover WAL backup script is ready on staging. Confirm if we hold 98bd68a promotion until Deckwright finishes its nightly batch.',
+                    mentionsJson: JSON.stringify(['Ken']),
+                  },
+                ],
+              },
+            },
+          });
+        }
+
+        const notifExists = await prisma.workspaceNotification.findUnique({
+          where: { id: 'notif_seed_ken_mention_1' },
+        });
+        if (!notifExists) {
+          await prisma.workspaceNotification.create({
+            data: {
+              id: 'notif_seed_ken_mention_1',
+              workspaceId: 'default',
+              recipient: 'Ken',
+              kind: 'mention',
+              title: '@Ken mentioned in Build 98bd68a Runtime Check Spec',
+              body: 'Priya K.: Added retained hashed bundle check to step 3 — ready for your sign-off.',
+              pageId: 'page_runtime_check_spec',
+              threadId: null,
+              actorName: 'Priya K.',
+            },
+          });
+        } else if (notifExists.pageId !== 'page_runtime_check_spec' || notifExists.threadId !== null) {
+          await prisma.workspaceNotification.update({
+            where: { id: 'notif_seed_ken_mention_1' },
+            data: {
+              title: '@Ken mentioned in Build 98bd68a Runtime Check Spec',
+              body: 'Priya K.: Added retained hashed bundle check to step 3 — ready for your sign-off.',
+              pageId: 'page_runtime_check_spec',
+              threadId: null,
+              actorName: 'Priya K.',
+            },
+          });
+        }
+      });
+    }
+
+    const [openThreads, unreadMentions] = await Promise.all([
+      prisma.pageCommentThread.findMany({
+        where: { status: 'open' },
+        include: { messages: { orderBy: { createdAt: 'asc' } } },
+        orderBy: { updatedAt: 'desc' },
+        take: 25,
+      }),
+      prisma.workspaceNotification.findMany({
+        where: {
+          workspaceId: 'default',
+          readAt: null,
+          kind: { in: ['mention', 'comment_reply'] },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 25,
+      }),
+    ]);
+
+    res.json({
+      openThreads: openThreads.map(mapCommentThread),
+      unreadMentions: unreadMentions.map((n) => ({
+        id: n.id,
+        workspaceId: n.workspaceId,
+        recipient: n.recipient,
+        kind: n.kind,
+        title: n.title,
+        body: n.body,
+        pageId: n.pageId,
+        threadId: n.threadId,
+        actorName: n.actorName,
+        readAt: n.readAt ? n.readAt.toISOString() : null,
+        createdAt: n.createdAt.toISOString(),
+      })),
+    });
   });
 
   app.get('/api/system/coexistence-preflight', async (_req, res) => {
