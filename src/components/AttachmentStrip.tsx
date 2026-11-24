@@ -36,6 +36,7 @@ interface AttachmentStripProps {
   compact?: boolean;
   allowReportPaste?: boolean;
   heading?: string;
+  readOnly?: boolean;
 }
 
 const CATEGORY_META: Record<
@@ -83,6 +84,7 @@ export function AttachmentStrip({
   compact = false,
   allowReportPaste = true,
   heading = 'Attachments & Reports',
+  readOnly = false,
 }: AttachmentStripProps) {
   const {
     attachments,
@@ -127,6 +129,7 @@ export function AttachmentStrip({
   const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
+    if (readOnly) return;
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       await handleFilePick(e.dataTransfer.files);
     }
@@ -163,17 +166,22 @@ export function AttachmentStrip({
     }
   };
 
+  if (readOnly && attachments.length === 0) {
+    return null;
+  }
+
   return (
     <div
       data-testid={`attachment-strip-${targetType}`}
       onDragOver={(e) => {
+        if (readOnly) return;
         e.preventDefault();
         setIsDragging(true);
       }}
       onDragLeave={() => setIsDragging(false)}
       onDrop={(e) => void handleDrop(e)}
       className={`rounded-lg border transition-colors ${
-        isDragging
+        isDragging && !readOnly
           ? 'border-[#2383E2] bg-[#2383E2]/[0.05]'
           : 'border-black/[0.08] bg-[#FBFBFA] dark:border-white/[0.09] dark:bg-[#202020]'
       } ${compact ? 'px-3 py-2' : 'px-3.5 py-2.5'}`}
@@ -221,34 +229,36 @@ export function AttachmentStrip({
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            data-testid={`attach-file-btn-${targetType}`}
-            disabled={uploading}
-            onClick={() => fileInputRef.current?.click()}
-            className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-md border border-black/[0.1] bg-white px-2.5 text-[11.5px] font-medium text-[#37352F] hover:bg-black/[0.04] disabled:opacity-50 dark:border-white/[0.12] dark:bg-[#191919] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
-          >
-            {uploading ? (
-              <Loader2 className="h-3 w-3 animate-spin" />
-            ) : (
-              <Upload className="h-3 w-3" />
-            )}
-            Attach File
-          </button>
-
-          {allowReportPaste && (
+        {!readOnly && (
+          <div className="flex items-center gap-1.5">
             <button
               type="button"
-              data-testid={`attach-report-btn-${targetType}`}
-              onClick={() => setShowReportModal(true)}
-              className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-md border border-black/[0.1] bg-white px-2.5 text-[11.5px] font-medium text-[#37352F] hover:bg-black/[0.04] dark:border-white/[0.12] dark:bg-[#191919] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+              data-testid={`attach-file-btn-${targetType}`}
+              disabled={uploading}
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-md border border-black/[0.1] bg-white px-2.5 text-[11.5px] font-medium text-[#37352F] hover:bg-black/[0.04] disabled:opacity-50 dark:border-white/[0.12] dark:bg-[#191919] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
             >
-              <AlertOctagon className="h-3 w-3 text-red-500" />
-              Attach Report
+              {uploading ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Upload className="h-3 w-3" />
+              )}
+              Attach File
             </button>
-          )}
-        </div>
+
+            {allowReportPaste && (
+              <button
+                type="button"
+                data-testid={`attach-report-btn-${targetType}`}
+                onClick={() => setShowReportModal(true)}
+                className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-md border border-black/[0.1] bg-white px-2.5 text-[11.5px] font-medium text-[#37352F] hover:bg-black/[0.04] dark:border-white/[0.12] dark:bg-[#191919] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+              >
+                <AlertOctagon className="h-3 w-3 text-red-500" />
+                Attach Report
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {error && (
@@ -367,15 +377,17 @@ export function AttachmentStrip({
                   >
                     <Download className="h-3.5 w-3.5" />
                   </button>
-                  <button
-                    type="button"
-                    data-testid={`attachment-delete-btn-${att.fileName}`}
-                    aria-label={`Remove ${att.fileName}`}
-                    onClick={() => void removeAttachment(att)}
-                    className="flex h-6.5 w-6.5 items-center justify-center rounded text-[#787774] hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/35 dark:hover:text-red-400"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      data-testid={`attachment-delete-btn-${att.fileName}`}
+                      aria-label={`Remove ${att.fileName}`}
+                      onClick={() => void removeAttachment(att)}
+                      className="flex h-6.5 w-6.5 items-center justify-center rounded text-[#787774] hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/35 dark:hover:text-red-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                 </div>
               </div>
             );

@@ -4,7 +4,9 @@ import {
   GripHorizontal,
   LayoutGrid,
   Link2,
+  Lock,
   Minus,
+  PenTool,
   Plus,
   RotateCcw,
   Table2,
@@ -15,6 +17,8 @@ import {
 import type {
   BlockColor,
   CanvasEdge,
+  CanvasInkPoint,
+  CanvasInkStroke,
   CanvasViewport,
   DatabaseRow,
   NotionBlock,
@@ -24,6 +28,7 @@ import type {
 } from '../types/notion';
 import { getOrderedBlocks, getOrderedRows } from '../lib/crdt';
 import { evaluateDatabaseFormula } from '../lib/notionFeatures';
+import { computeSmartConnectorPath, inkStrokeToSvgPath } from '../lib/beyondNotion';
 import {
   autoArrangeSpatialBoxes,
   CANVAS_GRID_SIZE,
@@ -37,6 +42,7 @@ import {
 
 interface CanvasViewProps {
   page: NotionPage;
+  readOnly?: boolean;
   onExitCanvas: () => void;
   onAddBlock: (afterId: string | null, initial?: Partial<NotionBlock>) => string;
   onUpdateBlock: (blockId: string, patch: Partial<NotionBlock>) => void;
@@ -49,6 +55,7 @@ interface CanvasViewProps {
   onUpdateDatabaseRowSpatial?: (rowId: string, box: SpatialBox) => void;
   onBatchUpdateRowsSpatial?: (updates: Record<string, SpatialBox>) => void;
   onUpdateViewport: (viewport: CanvasViewport) => void;
+  onUpdateCanvasStrokes?: (strokes: CanvasInkStroke[]) => void;
   onAddEdge: (fromId: string, toId: string, label?: string) => void;
   onRemoveEdge: (edgeId: string) => void;
 }
@@ -113,6 +120,7 @@ function formatFormulaOutput(value: string | number, format?: 'number' | 'curren
 
 export function CanvasView({
   page,
+  readOnly = false,
   onExitCanvas,
   onAddBlock,
   onUpdateBlock,
@@ -125,6 +133,7 @@ export function CanvasView({
   onUpdateDatabaseRowSpatial,
   onBatchUpdateRowsSpatial,
   onUpdateViewport,
+  onUpdateCanvasStrokes,
   onAddEdge,
   onRemoveEdge,
 }: CanvasViewProps) {
@@ -135,6 +144,10 @@ export function CanvasView({
   const [snapToGrid, setSnapToGrid] = useState<boolean>(true);
   const [connectMode, setConnectMode] = useState<boolean>(false);
   const [pendingConnectFrom, setPendingConnectFrom] = useState<string | null>(null);
+  const [inkMode, setInkMode] = useState<boolean>(false);
+  const [inkColor, setInkColor] = useState<string>('#2383E2');
+  const [draftPoints, setDraftPoints] = useState<CanvasInkPoint[] | null>(null);
+  const [connectorRouting, setConnectorRouting] = useState<'curved' | 'orthogonal'>('curved');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [viewport, setViewport] = useState<CanvasViewport>(() =>
     clampViewport(page.canvasViewport ?? { panX: 0, panY: 0, zoom: 1 })
@@ -151,6 +164,7 @@ export function CanvasView({
     liveOverridesRef.current = {};
     setSelectedId(null);
     setPendingConnectFrom(null);
+    setDraftPoints(null);
   }, [page.id, Boolean(page.database)]);
 
   const orderedBlocks = useMemo(() => getOrderedBlocks(page), [page]);
@@ -174,6 +188,7 @@ export function CanvasView({
 
   // Persist initial default positions once when a page enters Canvas mode and has unpositioned items
   useEffect(() => {
+    if (readOnly) return;
     if (isDatabaseCanvas && page.database && onBatchUpdateRowsSpatial) {
       const missing: Record<string, SpatialBox> = {};
       for (const row of orderedRows) {
@@ -196,6 +211,7 @@ export function CanvasView({
       }
     }
   }, [
+    readOnly,
     isDatabaseCanvas,
     page.id,
     orderedBlocks,
@@ -323,7 +339,7 @@ export function CanvasView({
   ]);
 
   const startDragCard = (e: React.PointerEvent, itemId: string) => {
-    if (e.button !== 0) return;
+    if (readOnly || e.button !== 0) return;
     e.stopPropagation();
     const box = activeBoxes[itemId];
     if (!box) return;
@@ -339,7 +355,7 @@ export function CanvasView({
   };
 
   const startResizeCard = (e: React.PointerEvent, itemId: string) => {
-    if (e.button !== 0) return;
+    if (readOnly || e.button !== 0) return;
     e.stopPropagation();
     const box = activeBoxes[itemId];
     if (!box) return;
@@ -367,7 +383,7 @@ export function CanvasView({
   };
 
   const handleCardConnectClick = (itemId: string) => {
-    if (!connectMode) return;
+    if (readOnly || !connectMode) return;
     if (!pendingConnectFrom) {
       setPendingConnectFrom(itemId);
       setSelectedId(itemId);
@@ -380,6 +396,7 @@ export function CanvasView({
   };
 
   const handleTidyGrid = () => {
+    if (readOnly) return;
     if (isDatabaseCanvas && onBatchUpdateRowsSpatial) {
       const ids = orderedRows.map((r) => r.id);
       const arranged = autoArrangeSpatialBoxes(ids, activeBoxes, 3);
@@ -392,6 +409,7 @@ export function CanvasView({
   };
 
   const handleAddSpatialCard = () => {
+    if (readOnly) return;
     const offset = Object.keys(activeBoxes).length % 6;
     const targetBox = clampSpatialBox(
       {
@@ -492,57 +510,142 @@ export function CanvasView({
             </div>
           )}
 
-          <button
-            type="button"
-            data-testid="canvas-add-card-btn"
-            onClick={handleAddSpatialCard}
-            className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[#2383E2] px-2.5 text-xs font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#1B6EC2]"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            {isDatabaseCanvas ? 'Add Record' : 'Add Note'}
-          </button>
+          {readOnly ? (
+            <span
+              data-testid="canvas-readonly-badge"
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-amber-600/30 bg-amber-500/10 px-2.5 text-xs font-medium text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
+            >
+              <Lock className="h-3 w-3" />
+              Read-only · Pan &amp; zoom active
+            </span>
+          ) : (
+            <>
+              <button
+                type="button"
+                data-testid="canvas-add-card-btn"
+                onClick={handleAddSpatialCard}
+                className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[#2383E2] px-2.5 text-xs font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#1B6EC2]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {isDatabaseCanvas ? 'Add Record' : 'Add Note'}
+              </button>
 
-          <button
-            type="button"
-            data-testid="canvas-connect-toggle"
-            onClick={() => {
-              setConnectMode((v) => !v);
-              setPendingConnectFrom(null);
-            }}
-            aria-pressed={connectMode}
-            className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-              connectMode
-                ? 'border-[#2383E2] bg-[#2383E2]/10 text-[#1A5FA8] dark:text-[#7EB9F0]'
-                : 'border-black/[0.1] text-[#45433D] hover:bg-black/[0.04] dark:border-white/[0.12] dark:text-[#D1D0CB] dark:hover:bg-white/[0.06]'
-            }`}
-          >
-            <Link2 className="h-3.5 w-3.5" />
-            {connectMode ? (pendingConnectFrom ? 'Click target...' : 'Connect On') : 'Connect'}
-          </button>
+              <button
+                type="button"
+                data-testid="canvas-connect-toggle"
+                onClick={() => {
+                  setConnectMode((v) => !v);
+                  setInkMode(false);
+                  setPendingConnectFrom(null);
+                }}
+                aria-pressed={connectMode}
+                className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  connectMode
+                    ? 'border-[#2383E2] bg-[#2383E2]/10 text-[#1A5FA8] dark:text-[#7EB9F0]'
+                    : 'border-black/[0.1] text-[#45433D] hover:bg-black/[0.04] dark:border-white/[0.12] dark:text-[#D1D0CB] dark:hover:bg-white/[0.06]'
+                }`}
+              >
+                <Link2 className="h-3.5 w-3.5" />
+                {connectMode ? (pendingConnectFrom ? 'Click target...' : 'Connect On') : 'Connect'}
+              </button>
 
-          <button
-            type="button"
-            data-testid="canvas-tidy-grid-btn"
-            onClick={handleTidyGrid}
-            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-black/[0.1] px-2.5 text-xs font-medium text-[#45433D] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.04] dark:border-white/[0.12] dark:text-[#D1D0CB] dark:hover:bg-white/[0.06]"
-          >
-            <LayoutGrid className="h-3.5 w-3.5" />
-            Tidy Grid
-          </button>
+              <button
+                type="button"
+                data-testid="canvas-routing-toggle"
+                onClick={() =>
+                  setConnectorRouting((r) => (r === 'curved' ? 'orthogonal' : 'curved'))
+                }
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-black/[0.1] px-2 text-xs font-medium text-[#45433D] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.04] dark:border-white/[0.12] dark:text-[#D1D0CB] dark:hover:bg-white/[0.06]"
+              >
+                {connectorRouting === 'curved' ? 'Curved' : 'Orthogonal'}
+              </button>
 
-          <button
-            type="button"
-            onClick={() => setSnapToGrid((s) => !s)}
-            aria-pressed={snapToGrid}
-            className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-              snapToGrid
-                ? 'border-[#0F7B6C]/40 bg-[#0F7B6C]/10 text-[#0F7B6C] dark:text-[#4DAB9A]'
-                : 'border-black/[0.1] text-[#787774] hover:bg-black/[0.04] dark:border-white/[0.12]'
-            }`}
-          >
-            <Grid3X3 className="h-3.5 w-3.5" />
-            Snap
-          </button>
+              <button
+                type="button"
+                data-testid="canvas-ink-toggle"
+                onClick={() => {
+                  setInkMode((v) => !v);
+                  setConnectMode(false);
+                  setPendingConnectFrom(null);
+                }}
+                aria-pressed={inkMode}
+                className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  inkMode
+                    ? 'border-[#2383E2] bg-[#2383E2]/10 text-[#1A5FA8] dark:text-[#7EB9F0]'
+                    : 'border-black/[0.1] text-[#45433D] hover:bg-black/[0.04] dark:border-white/[0.12] dark:text-[#D1D0CB] dark:hover:bg-white/[0.06]'
+                }`}
+              >
+                <PenTool className="h-3.5 w-3.5" />
+                {inkMode ? 'Ink On' : 'Draw Ink'}
+              </button>
+
+              {inkMode && (
+                <div className="flex items-center gap-1 rounded-md border border-black/[0.1] bg-[#FBFBFA] px-1.5 py-0.5 dark:border-white/[0.12] dark:bg-[#232323]">
+                  {(
+                    [
+                      { color: '#2383E2', name: 'Blue' },
+                      { color: '#0F7B6C', name: 'Teal' },
+                      { color: '#D9730D', name: 'Amber' },
+                      { color: '#37352F', name: 'Charcoal' },
+                    ] as const
+                  ).map((sw) => (
+                    <button
+                      key={sw.color}
+                      type="button"
+                      aria-label={`Ink color ${sw.name}`}
+                      onClick={() => setInkColor(sw.color)}
+                      className={`h-4 w-4 rounded-full border ${
+                        inkColor === sw.color ? 'scale-110 border-black dark:border-white' : 'border-black/20'
+                      }`}
+                      style={{ backgroundColor: sw.color }}
+                    />
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const live = (page.canvasStrokes ?? []).filter((s) => !s.deleted);
+                      if (live.length === 0) return;
+                      onUpdateCanvasStrokes?.(live.slice(0, -1));
+                    }}
+                    className="px-1.5 text-[11px] text-[#5A5852] hover:text-[#37352F] dark:text-[#B4B3AE]"
+                  >
+                    Undo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateCanvasStrokes?.([])}
+                    className="px-1 text-[11px] text-red-600 hover:underline dark:text-red-400"
+                  >
+                    Clear
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="button"
+                data-testid="canvas-tidy-grid-btn"
+                onClick={handleTidyGrid}
+                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-black/[0.1] px-2.5 text-xs font-medium text-[#45433D] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.04] dark:border-white/[0.12] dark:text-[#D1D0CB] dark:hover:bg-white/[0.06]"
+              >
+                <LayoutGrid className="h-3.5 w-3.5" />
+                Tidy Grid
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSnapToGrid((s) => !s)}
+                aria-pressed={snapToGrid}
+                className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  snapToGrid
+                    ? 'border-[#0F7B6C]/40 bg-[#0F7B6C]/10 text-[#0F7B6C] dark:text-[#4DAB9A]'
+                    : 'border-black/[0.1] text-[#787774] hover:bg-black/[0.04] dark:border-white/[0.12]'
+                }`}
+              >
+                <Grid3X3 className="h-3.5 w-3.5" />
+                Snap
+              </button>
+            </>
+          )}
 
           <div className="flex items-center rounded-md border border-black/[0.1] bg-[#FBFBFA] dark:border-white/[0.12] dark:bg-[#232323]">
             <button
@@ -639,14 +742,11 @@ export function CanvasView({
               const from = activeBoxes[edge.fromId];
               const to = activeBoxes[edge.toId];
               if (!from || !to) return null;
-              const x1 = from.x + from.width / 2;
-              const y1 = from.y + from.height / 2;
-              const x2 = to.x + to.width / 2;
-              const y2 = to.y + to.height / 2;
-              const dx = Math.abs(x2 - x1) * 0.4;
-              const pathD = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
-              const midX = (x1 + x2) / 2;
-              const midY = (y1 + y2) / 2;
+              const { pathD, midX, midY } = computeSmartConnectorPath(
+                from,
+                to,
+                edge.routing ?? connectorRouting
+              );
               return (
                 <g key={edge.id}>
                   <path
@@ -657,22 +757,24 @@ export function CanvasView({
                     strokeOpacity="0.65"
                     markerEnd="url(#folio-canvas-arrow)"
                   />
-                  <g
-                    className="pointer-events-auto cursor-pointer"
-                    onClick={() => onRemoveEdge(edge.id)}
-                  >
-                    <circle cx={midX} cy={midY} r="9" fill="#FFFFFF" stroke="#2383E2" strokeWidth="1.5" />
-                    <text
-                      x={midX}
-                      y={midY + 3.5}
-                      textAnchor="middle"
-                      fontSize="10"
-                      fill="#2383E2"
-                      fontFamily="monospace"
+                  {!readOnly && (
+                    <g
+                      className="pointer-events-auto cursor-pointer"
+                      onClick={() => onRemoveEdge(edge.id)}
                     >
-                      ×
-                    </text>
-                  </g>
+                      <circle cx={midX} cy={midY} r="9" fill="#FFFFFF" stroke="#2383E2" strokeWidth="1.5" />
+                      <text
+                        x={midX}
+                        y={midY + 3.5}
+                        textAnchor="middle"
+                        fontSize="10"
+                        fill="#2383E2"
+                        fontFamily="monospace"
+                      >
+                        ×
+                      </text>
+                    </g>
+                  )}
                 </g>
               );
             })}
@@ -725,11 +827,13 @@ export function CanvasView({
                   <div
                     data-testid={`canvas-drag-${row.id}`}
                     onPointerDown={(e) => startDragCard(e, row.id)}
-                    className="flex h-8 shrink-0 cursor-move select-none items-center justify-between gap-2 border-b border-black/[0.06] bg-[#FBFBFA] px-2.5 dark:border-white/[0.08] dark:bg-[#262626]"
+                    className={`flex h-8 shrink-0 select-none items-center justify-between gap-2 border-b border-black/[0.06] bg-[#FBFBFA] px-2.5 dark:border-white/[0.08] dark:bg-[#262626] ${
+                      readOnly ? 'cursor-default' : 'cursor-move'
+                    }`}
                   >
                     <div className="flex min-w-0 items-center gap-1.5">
-                      <GripHorizontal className="h-3.5 w-3.5 shrink-0 text-[#9B9A97]" />
-                      {statusProp && onUpdateDatabaseRow ? (
+                      {!readOnly && <GripHorizontal className="h-3.5 w-3.5 shrink-0 text-[#9B9A97]" />}
+                      {statusProp && onUpdateDatabaseRow && !readOnly ? (
                         <select
                           aria-label={`Change ${statusProp.name}`}
                           value={String(row.properties[statusProp.id] ?? '')}
@@ -744,14 +848,16 @@ export function CanvasView({
                           ))}
                         </select>
                       ) : (
-                        <span className="text-[11px] font-medium text-[#787774]">Record</span>
+                        <span className="truncate text-[11px] font-medium text-[#787774]">
+                          {statusProp ? String(row.properties[statusProp.id] ?? 'Record') : 'Record'}
+                        </span>
                       )}
                     </div>
                     <div className="flex items-center gap-1.5">
                       <span className="font-mono text-[10px] tabular-nums text-[#9B9A97]">
                         {box.x},{box.y} · {box.width}×{box.height}
                       </span>
-                      {onDeleteDatabaseRow && (
+                      {!readOnly && onDeleteDatabaseRow && (
                         <button
                           type="button"
                           onPointerDown={(e) => e.stopPropagation()}
@@ -770,16 +876,21 @@ export function CanvasView({
 
                   {/* Card Body: Inline Editable Database Properties */}
                   <div className="flex-1 space-y-2 overflow-y-auto p-3">
-                    {titleProp && onUpdateDatabaseRow && (
-                      <input
-                        type="text"
-                        aria-label="Record title"
-                        value={String(row.properties[titleProp.id] ?? '')}
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onChange={(e) => onUpdateDatabaseRow(row.id, titleProp.id, e.target.value)}
-                        className="w-full bg-transparent text-sm font-semibold text-[#37352F] outline-none focus:underline dark:text-[#F1F1EF]"
-                      />
-                    )}
+                    {titleProp &&
+                      (readOnly || !onUpdateDatabaseRow ? (
+                        <div className="text-sm font-semibold text-[#37352F] dark:text-[#F1F1EF]">
+                          {String(row.properties[titleProp.id] ?? 'Untitled')}
+                        </div>
+                      ) : (
+                        <input
+                          type="text"
+                          aria-label="Record title"
+                          value={String(row.properties[titleProp.id] ?? '')}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onChange={(e) => onUpdateDatabaseRow(row.id, titleProp.id, e.target.value)}
+                          className="w-full bg-transparent text-sm font-semibold text-[#37352F] outline-none focus:underline dark:text-[#F1F1EF]"
+                        />
+                      ))}
 
                     <div className="space-y-1.5 text-xs">
                       {extraProps.slice(0, 5).map((prop) => {
@@ -809,16 +920,17 @@ export function CanvasView({
                               <span className="truncate text-[#787774]">{prop.name}</span>
                               <input
                                 type="checkbox"
+                                disabled={readOnly}
                                 checked={Boolean(rawVal)}
-                                onChange={(e) =>
-                                  onUpdateDatabaseRow(row.id, prop.id, e.target.checked)
-                                }
+                                onChange={(e) => {
+                                  if (!readOnly) onUpdateDatabaseRow(row.id, prop.id, e.target.checked);
+                                }}
                                 className="h-3.5 w-3.5 accent-[#2383E2]"
                               />
                             </label>
                           );
                         }
-                        if (prop.type === 'number' && onUpdateDatabaseRow) {
+                        if (prop.type === 'number' && onUpdateDatabaseRow && !readOnly) {
                           return (
                             <div key={prop.id} className="flex items-center justify-between gap-2">
                               <span className="truncate text-[#787774]">{prop.name}</span>
@@ -852,15 +964,17 @@ export function CanvasView({
                   </div>
 
                   {/* Resize Corner Handle */}
-                  <button
-                    type="button"
-                    data-testid={`canvas-resize-${row.id}`}
-                    aria-label={`Resize card ${row.id}`}
-                    onPointerDown={(e) => startResizeCard(e, row.id)}
-                    className="absolute right-0 bottom-0 flex h-5 w-5 cursor-nwse-resize items-end justify-end p-1 text-[#9B9A97] hover:text-[#2383E2]"
-                  >
-                    <span className="block h-2 w-2 border-r-2 border-b-2 border-current" />
-                  </button>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      data-testid={`canvas-resize-${row.id}`}
+                      aria-label={`Resize card ${row.id}`}
+                      onPointerDown={(e) => startResizeCard(e, row.id)}
+                      className="absolute right-0 bottom-0 flex h-5 w-5 cursor-nwse-resize items-end justify-end p-1 text-[#9B9A97] hover:text-[#2383E2]"
+                    >
+                      <span className="block h-2 w-2 border-r-2 border-b-2 border-current" />
+                    </button>
+                  )}
                 </article>
               );
             })}
@@ -907,10 +1021,12 @@ export function CanvasView({
                   <div
                     data-testid={`canvas-drag-${block.id}`}
                     onPointerDown={(e) => startDragCard(e, block.id)}
-                    className="flex h-8 shrink-0 cursor-move select-none items-center justify-between gap-2 border-b border-black/[0.06] bg-black/[0.02] px-2.5 dark:border-white/[0.07] dark:bg-white/[0.03]"
+                    className={`flex h-8 shrink-0 select-none items-center justify-between gap-2 border-b border-black/[0.06] bg-black/[0.02] px-2.5 dark:border-white/[0.07] dark:bg-white/[0.03] ${
+                      readOnly ? 'cursor-default' : 'cursor-move'
+                    }`}
                   >
                     <div className="flex items-center gap-1.5">
-                      <GripHorizontal className="h-3.5 w-3.5 text-[#9B9A97]" />
+                      {!readOnly && <GripHorizontal className="h-3.5 w-3.5 text-[#9B9A97]" />}
                       <span className="text-[11px] font-medium capitalize text-[#787774]">
                         {block.type.replace('_', ' ')}
                       </span>
@@ -919,7 +1035,7 @@ export function CanvasView({
                       <span className="font-mono text-[10px] tabular-nums text-[#9B9A97]">
                         {box.x},{box.y} · {box.width}×{box.height}
                       </span>
-                      {isSelected && (
+                      {!readOnly && isSelected && (
                         <div className="flex items-center gap-0.5" onPointerDown={(e) => e.stopPropagation()}>
                           {TINT_OPTIONS.map((t) => (
                             <button
@@ -935,18 +1051,20 @@ export function CanvasView({
                           ))}
                         </div>
                       )}
-                      <button
-                        type="button"
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onDeleteBlock(block.id);
-                        }}
-                        aria-label={`Delete block ${block.id}`}
-                        className="rounded p-0.5 text-[#9B9A97] hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
+                      {!readOnly && (
+                        <button
+                          type="button"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteBlock(block.id);
+                          }}
+                          aria-label={`Delete block ${block.id}`}
+                          className="rounded p-0.5 text-[#9B9A97] hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -956,16 +1074,22 @@ export function CanvasView({
                       <div className="flex items-start gap-2">
                         <input
                           type="checkbox"
+                          disabled={readOnly}
                           checked={Boolean(block.checked)}
                           onPointerDown={(e) => e.stopPropagation()}
-                          onChange={(e) => onUpdateBlock(block.id, { checked: e.target.checked })}
+                          onChange={(e) => {
+                            if (!readOnly) onUpdateBlock(block.id, { checked: e.target.checked });
+                          }}
                           className="mt-1 h-4 w-4 accent-[#2383E2]"
                         />
                         <textarea
                           aria-label="Checklist block text"
+                          readOnly={readOnly}
                           value={block.content}
                           onPointerDown={(e) => e.stopPropagation()}
-                          onChange={(e) => onUpdateBlock(block.id, { content: e.target.value })}
+                          onChange={(e) => {
+                            if (!readOnly) onUpdateBlock(block.id, { content: e.target.value });
+                          }}
                           className={`h-full w-full flex-1 resize-none bg-transparent text-xs leading-relaxed outline-none ${
                             block.checked
                               ? 'line-through text-[#9B9A97]'
@@ -980,10 +1104,13 @@ export function CanvasView({
                     ) : (
                       <textarea
                         aria-label="Spatial block content"
+                        readOnly={readOnly}
                         value={block.content}
                         onPointerDown={(e) => e.stopPropagation()}
-                        onChange={(e) => onUpdateBlock(block.id, { content: e.target.value })}
-                        placeholder="Write note..."
+                        onChange={(e) => {
+                          if (!readOnly) onUpdateBlock(block.id, { content: e.target.value });
+                        }}
+                        placeholder={readOnly ? '' : 'Write note...'}
                         className={`h-full w-full flex-1 resize-none bg-transparent outline-none ${
                           block.type === 'heading1'
                             ? 'text-base font-bold text-[#37352F] dark:text-white'
@@ -998,18 +1125,102 @@ export function CanvasView({
                   </div>
 
                   {/* Resize Handle */}
-                  <button
-                    type="button"
-                    data-testid={`canvas-resize-${block.id}`}
-                    aria-label={`Resize block ${block.id}`}
-                    onPointerDown={(e) => startResizeCard(e, block.id)}
-                    className="absolute right-0 bottom-0 flex h-5 w-5 cursor-nwse-resize items-end justify-end p-1 text-[#9B9A97] hover:text-[#2383E2]"
-                  >
-                    <span className="block h-2 w-2 border-r-2 border-b-2 border-current" />
-                  </button>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      data-testid={`canvas-resize-${block.id}`}
+                      aria-label={`Resize block ${block.id}`}
+                      onPointerDown={(e) => startResizeCard(e, block.id)}
+                      className="absolute right-0 bottom-0 flex h-5 w-5 cursor-nwse-resize items-end justify-end p-1 text-[#9B9A97] hover:text-[#2383E2]"
+                    >
+                      <span className="block h-2 w-2 border-r-2 border-b-2 border-current" />
+                    </button>
+                  )}
                 </article>
               );
             })}
+
+          {/* Freehand Ink & Annotation SVG Layer */}
+          <svg
+            data-testid="canvas-ink-layer"
+            data-stroke-count={(page.canvasStrokes ?? []).filter((s) => !s.deleted).length}
+            width={contentBounds.width}
+            height={contentBounds.height}
+            onPointerDown={(e) => {
+              if (!inkMode || readOnly || e.button !== 0 || !surfaceRef.current) return;
+              e.stopPropagation();
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                // Synthetic mouse events in headless tests may lack pointerId capture
+              }
+              const rect = surfaceRef.current.getBoundingClientRect();
+              const stageX =
+                (e.clientX - rect.left + surfaceRef.current.scrollLeft - viewport.panX) /
+                (viewport.zoom || 1);
+              const stageY =
+                (e.clientY - rect.top + surfaceRef.current.scrollTop - viewport.panY) /
+                (viewport.zoom || 1);
+              setDraftPoints([{ x: stageX, y: stageY }]);
+            }}
+            onPointerMove={(e) => {
+              if (!draftPoints || !inkMode || readOnly || !surfaceRef.current) return;
+              e.stopPropagation();
+              const rect = surfaceRef.current.getBoundingClientRect();
+              const stageX =
+                (e.clientX - rect.left + surfaceRef.current.scrollLeft - viewport.panX) /
+                (viewport.zoom || 1);
+              const stageY =
+                (e.clientY - rect.top + surfaceRef.current.scrollTop - viewport.panY) /
+                (viewport.zoom || 1);
+              setDraftPoints((prev) => (prev ? [...prev, { x: stageX, y: stageY }] : null));
+            }}
+            onPointerUp={(e) => {
+              if (!draftPoints || !inkMode || readOnly) return;
+              e.stopPropagation();
+              if (draftPoints.length > 0) {
+                const live = (page.canvasStrokes ?? []).filter((s) => !s.deleted);
+                const nextStroke: CanvasInkStroke = {
+                  id: `ink_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+                  points: draftPoints,
+                  color: inkColor,
+                  width: 2.5,
+                  hlc: '',
+                };
+                onUpdateCanvasStrokes?.([...live, nextStroke]);
+              }
+              setDraftPoints(null);
+            }}
+            className={`absolute inset-0 overflow-visible ${
+              inkMode && !readOnly
+                ? 'pointer-events-auto z-30 cursor-crosshair'
+                : 'pointer-events-none z-20'
+            }`}
+          >
+            {(page.canvasStrokes ?? [])
+              .filter((s) => !s.deleted)
+              .map((stroke) => (
+                <path
+                  key={stroke.id}
+                  d={inkStrokeToSvgPath(stroke.points)}
+                  fill="none"
+                  stroke={stroke.color || '#2383E2'}
+                  strokeWidth={stroke.width || 2.5}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              ))}
+            {draftPoints && draftPoints.length > 0 && (
+              <path
+                d={inkStrokeToSvgPath(draftPoints)}
+                fill="none"
+                stroke={inkColor}
+                strokeWidth={2.5}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            )}
+          </svg>
 
           {itemCount === 0 && (
             <div className="absolute top-24 left-24 max-w-sm rounded-lg border border-black/[0.1] bg-white p-6 text-center dark:border-white/[0.1] dark:bg-[#1E1E1E]">
@@ -1017,16 +1228,20 @@ export function CanvasView({
                 This spatial canvas is empty
               </p>
               <p className="mt-1 text-xs text-[#787774]">
-                Add a card to start arranging ideas spatially. Positions and sizes persist automatically.
+                {readOnly
+                  ? 'Unlock this page to add spatial cards.'
+                  : 'Add a card to start arranging ideas spatially. Positions and sizes persist automatically.'}
               </p>
-              <button
-                type="button"
-                onClick={handleAddSpatialCard}
-                className="mt-3 inline-flex items-center gap-1.5 rounded-md bg-[#2383E2] px-3 py-1.5 text-xs font-medium text-white"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                Add First Card
-              </button>
+              {!readOnly && (
+                <button
+                  type="button"
+                  onClick={handleAddSpatialCard}
+                  className="mt-3 inline-flex items-center gap-1.5 rounded-md bg-[#2383E2] px-3 py-1.5 text-xs font-medium text-white"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Add First Card
+                </button>
+              )}
             </div>
           )}
         </div>

@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Copy,
+  EyeOff,
   ExternalLink,
   GlobeLock,
   Lock,
@@ -9,14 +10,16 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { NotionPage } from '../types/notion';
+import type { NotionPage, ScopedShareConfig } from '../types/notion';
 import { bytesToBase64, encryptJson, generateVaultKey } from '../lib/crypto';
-import { getOrderedBlocks } from '../lib/crdt';
+import { getOrderedRows } from '../lib/crdt';
+import { buildScopedSnapshotPayload } from '../lib/beyondNotion';
 import { encodePublicSnapshotFragment } from '../lib/notionFeatures';
 
 interface PublicPublishModalProps {
   isOpen: boolean;
   page: NotionPage | null;
+  allPages?: Record<string, NotionPage>;
   onClose: () => void;
   onOpenPreviewHash: (hashFragment: string) => void;
 }
@@ -24,10 +27,14 @@ interface PublicPublishModalProps {
 export function PublicPublishModal({
   isOpen,
   page,
+  allPages,
   onClose,
   onOpenPreviewHash,
 }: PublicPublishModalProps) {
   const [expiresInHours, setExpiresInHours] = useState<number>(168);
+  const [scopeMode, setScopeMode] = useState<ScopedShareConfig['scopeMode']>('full_page');
+  const [allowedPropertyIds, setAllowedPropertyIds] = useState<string[]>([]);
+  const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [publishing, setPublishing] = useState(false);
   const [revoking, setRevoking] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -37,9 +44,53 @@ export function PublicPublishModal({
     fragment: string;
     fullUrl: string;
     expiresAt: string | null;
+    maskedColCount: number;
   } | null>(null);
 
+  const db = page?.database;
+  const statusProp = useMemo(
+    () =>
+      db?.properties.find((p) => p.id === db.groupByPropertyId) ??
+      db?.properties.find((p) => p.type === 'status' || p.type === 'select') ??
+      null,
+    [db]
+  );
+
+  useEffect(() => {
+    if (!isOpen || !page) return;
+    setPublished(null);
+    setError(null);
+    setScopeMode('full_page');
+    setStatusFilter('ALL');
+    if (page.database) {
+      // Mask sensitive columns BEFORE encryption by default
+      setAllowedPropertyIds(
+        page.database.properties
+          .filter((p) => !p.sensitive && p.type !== 'button')
+          .map((p) => p.id)
+      );
+    } else {
+      setAllowedPropertyIds([]);
+    }
+  }, [isOpen, page?.id]);
+
+  const matchingRowsCount = useMemo(() => {
+    if (!db) return 0;
+    const rows = getOrderedRows(db);
+    if (statusFilter === 'ALL' || !statusProp) return rows.length;
+    return rows.filter((r) => String(r.properties[statusProp.id] ?? '') === statusFilter).length;
+  }, [db, statusFilter, statusProp]);
+
   if (!isOpen || !page) return null;
+
+  const togglePropertyAllowed = (propId: string) => {
+    setAllowedPropertyIds((prev) =>
+      prev.includes(propId) ? prev.filter((id) => id !== propId) : [...prev, propId]
+    );
+  };
+
+  const shareableProps = db ? db.properties.filter((p) => p.type !== 'button') : [];
+  const maskedCount = db ? Math.max(0, shareableProps.length - allowedPropertyIds.length) : 0;
 
   const handlePublish = async () => {
     setPublishing(true);
@@ -49,24 +100,18 @@ export function PublicPublishModal({
       const ephemeral = await generateVaultKey();
       const keyBase64 = bytesToBase64(ephemeral.rawBytes);
 
-      const snapshotPayload = {
-        version: 1,
-        publishedAt: new Date().toISOString(),
-        title: page.title || 'Untitled',
-        icon: page.icon || '📄',
-        pageType: page.pageType,
-        tags: page.tags,
-        blocks: getOrderedBlocks(page).map((b) => ({
-          id: b.id,
-          type: b.type,
-          content: b.content,
-          checked: b.checked,
-          language: b.language,
-          icon: b.icon,
-          toggleBody: b.toggleBody,
-        })),
-        database: page.database ?? null,
+      const shareCfg: ScopedShareConfig = {
+        scopeMode,
+        allowedPropertyIds: db ? allowedPropertyIds : undefined,
+        statusFilter: statusFilter !== 'ALL' ? statusFilter : undefined,
       };
+
+      // Strip disallowed/sensitive columns & excluded rows BEFORE encryption
+      const snapshotPayload = buildScopedSnapshotPayload(
+        page,
+        shareCfg,
+        allPages ?? { [page.id]: page }
+      );
 
       const { iv, ciphertext } = await encryptJson(ephemeral.key, snapshotPayload);
 
@@ -96,6 +141,7 @@ export function PublicPublishModal({
         fragment,
         fullUrl,
         expiresAt: data.snapshot.expiresAt,
+        maskedColCount: maskedCount,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Encryption or upload failed.');
@@ -136,7 +182,7 @@ export function PublicPublishModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4 py-6"
       onClick={onClose}
     >
       <div
@@ -144,13 +190,13 @@ export function PublicPublishModal({
         aria-label="Zero-Knowledge Encrypted Public Publish"
         data-testid="public-publish-modal"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg overflow-hidden rounded-xl border border-black/[0.1] bg-white shadow-2xl dark:border-white/[0.12] dark:bg-[#222222]"
+        className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-xl border border-black/[0.1] bg-white shadow-2xl dark:border-white/[0.12] dark:bg-[#222222]"
       >
         <div className="flex items-center justify-between border-b border-black/[0.08] px-5 py-3.5 dark:border-white/[0.08]">
           <div className="flex items-center gap-2">
             <GlobeLock className="h-4 w-4 text-[#0F7B6C]" />
             <h2 className="text-sm font-semibold text-[#37352F] dark:text-white">
-              Zero-Knowledge Public Share Link
+              View-Scoped &amp; Property-Masked E2EE Share
             </h2>
           </div>
           <button
@@ -167,15 +213,141 @@ export function PublicPublishModal({
           <div className="rounded-lg border border-[#0F7B6C]/25 bg-[#0F7B6C]/[0.05] p-3 text-xs text-[#37352F] dark:text-[#E6E5E1]">
             <div className="flex items-center gap-1.5 font-semibold text-[#0F7B6C] dark:text-[#4DAA95]">
               <ShieldCheck className="h-4 w-4" />
-              Server never sees your key or page text
+              Pre-encryption column &amp; row stripping
             </div>
             <p className="mt-1 text-[11.5px] leading-relaxed text-[#5C5A54] dark:text-[#A3A29E]">
-              Publishing encrypts <strong>{page.icon} {page.title}</strong> with a one-time AES-256-GCM key placed strictly inside the URL <code className="font-mono">#hash</code> fragment (never transmitted in HTTP requests or server logs).
+              Excluded database columns and filtered-out rows are stripped in browser memory <strong>before</strong> AES-256-GCM encryption. Even link recipients with the <code className="font-mono">#hash</code> key cannot inspect masked fields.
             </p>
           </div>
 
           {!published ? (
-            <div className="space-y-3">
+            <div className="space-y-4">
+              {db && (
+                <>
+                  <div>
+                    <label className="mb-1.5 block text-xs font-medium text-[#5C5A54] dark:text-[#A3A29E]">
+                      Share Scope
+                    </label>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          { id: 'full_page', label: 'Full Page' },
+                          { id: 'database_view_only', label: 'Database Only' },
+                          { id: 'blocks_only', label: 'Notes Only' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          data-testid={`share-scope-${opt.id}`}
+                          onClick={() => setScopeMode(opt.id)}
+                          className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                            scopeMode === opt.id
+                              ? 'border-[#0F7B6C] bg-[#0F7B6C]/12 text-[#0F7B6C] dark:text-[#4DAA95]'
+                              : 'border-black/[0.09] text-[#5C5A54] hover:bg-black/[0.04] dark:border-white/[0.1] dark:text-[#A3A29E]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {scopeMode !== 'blocks_only' && (
+                    <div
+                      data-testid="share-column-allowlist"
+                      className="rounded-lg border border-black/[0.09] bg-[#FBFBFA] p-3 dark:border-white/[0.1] dark:bg-[#1B1B1B]"
+                    >
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-[#37352F] dark:text-[#E6E5E1]">
+                          Visible Columns ({allowedPropertyIds.length}/{shareableProps.length})
+                          {maskedCount > 0 && (
+                            <span className="ml-1.5 font-mono text-[11px] text-amber-700 tabular-nums dark:text-amber-400">
+                              · {maskedCount} masked
+                            </span>
+                          )}
+                        </span>
+                        <div className="flex items-center gap-2 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setAllowedPropertyIds(
+                                shareableProps.filter((p) => !p.sensitive).map((p) => p.id)
+                              )
+                            }
+                            className="text-[#0F7B6C] hover:underline dark:text-[#4DAA95]"
+                          >
+                            Mask Sensitive
+                          </button>
+                          <span aria-hidden="true" className="text-[#9B9A97]">·</span>
+                          <button
+                            type="button"
+                            onClick={() => setAllowedPropertyIds(shareableProps.map((p) => p.id))}
+                            className="text-[#787774] hover:underline"
+                          >
+                            Select All
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {shareableProps.map((p) => {
+                          const checked = allowedPropertyIds.includes(p.id);
+                          return (
+                            <label
+                              key={p.id}
+                              data-testid={`share-col-toggle-${p.id}`}
+                              className="flex cursor-pointer items-center justify-between gap-2 rounded border border-black/[0.07] bg-white px-2.5 py-1.5 text-xs dark:border-white/[0.08] dark:bg-[#232323]"
+                            >
+                              <span className="flex min-w-0 items-center gap-1.5 truncate text-[#37352F] dark:text-[#E6E5E1]">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => togglePropertyAllowed(p.id)}
+                                  className="h-3.5 w-3.5 shrink-0 accent-[#0F7B6C]"
+                                />
+                                <span className="truncate">{p.name}</span>
+                              </span>
+                              {p.sensitive && (
+                                <span
+                                  title="Marked sensitive — masked by default"
+                                  className="inline-flex shrink-0 items-center gap-0.5 text-[10px] text-amber-700 dark:text-amber-400"
+                                >
+                                  <EyeOff className="h-3 w-3" />
+                                  Sensitive
+                                </span>
+                              )}
+                            </label>
+                          );
+                        })}
+                      </div>
+
+                      {statusProp?.options && (
+                        <div className="mt-3 flex items-center justify-between gap-2 border-t border-black/[0.06] pt-2.5 text-xs dark:border-white/[0.08]">
+                          <span className="text-[#5C5A54] dark:text-[#A3A29E]">
+                            Row Filter ({matchingRowsCount} matching)
+                          </span>
+                          <select
+                            aria-label="Filter shared database rows by status"
+                            data-testid="share-status-filter"
+                            value={statusFilter}
+                            onChange={(e) => setStatusFilter(e.target.value)}
+                            className="h-7 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.14] dark:bg-[#252525] dark:text-[#E6E5E1]"
+                          >
+                            <option value="ALL">All rows</option>
+                            {statusProp.options.map((opt) => (
+                              <option key={opt} value={opt}>
+                                Only {opt}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+
               <div>
                 <label className="mb-1.5 block text-xs font-medium text-[#5C5A54] dark:text-[#A3A29E]">
                   Link Expiration
@@ -224,7 +396,12 @@ export function PublicPublishModal({
             <div data-testid="published-link-panel" className="space-y-3">
               <div className="rounded-lg border border-black/[0.1] bg-[#FBFBFA] p-3 dark:border-white/[0.12] dark:bg-[#1B1B1B]">
                 <div className="mb-1 flex items-center justify-between text-[11px] text-[#787774]">
-                  <span>Encrypted Share URL (key stays in #hash)</span>
+                  <span>
+                    Encrypted Share URL
+                    {published.maskedColCount > 0
+                      ? ` · ${published.maskedColCount} column(s) stripped pre-encryption`
+                      : ''}
+                  </span>
                   <span className="font-mono">{published.slug}</span>
                 </div>
                 <input

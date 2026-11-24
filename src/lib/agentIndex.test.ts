@@ -54,10 +54,16 @@ function wrapForbiddenContentProxy(page: NotionPage): NotionPage {
   });
 }
 
-describe('buildAgentIndexSyncPayload (Zero-Leak Client Serialization)', () => {
-  it('emits ID-only removal record for private pages without reading any content fields', () => {
+describe('buildAgentIndexSyncPayload (Zero-Leak Client Serialization & Dedicated Consent Clock)', () => {
+  it('emits ID-only removal record for private pages using mcpConsentHlc (never page.hlc) without reading content', () => {
     const privatePage = wrapForbiddenContentProxy(
-      makePage({ id: 'page_private', mcpExposed: false, isTrashed: false, hlc: '0001700000010-0000-devA' })
+      makePage({
+        id: 'page_private',
+        mcpExposed: false,
+        mcpConsentHlc: '0001700000010-0000-devA',
+        isTrashed: false,
+        hlc: '0001700000099-0000-devA',
+      })
     );
 
     const payload = buildAgentIndexSyncPayload({ page_private: privatePage });
@@ -73,9 +79,29 @@ describe('buildAgentIndexSyncPayload (Zero-Leak Client Serialization)', () => {
     assert.equal('tags' in payload[0], false);
   });
 
+  it('emits ID-only removal record without consentHlc when a private page never had mcpConsentHlc', () => {
+    const neverExposed = wrapForbiddenContentProxy(
+      makePage({
+        id: 'page_never_exposed',
+        mcpExposed: false,
+        isTrashed: false,
+        hlc: '0001700000099-0000-devA',
+      })
+    );
+
+    const payload = buildAgentIndexSyncPayload([neverExposed]);
+    assert.deepEqual(payload, [{ id: 'page_never_exposed', mcpExposed: false }]);
+  });
+
   it('emits ID-only removal record for trashed pages even if mcpExposed is true, without reading content', () => {
     const trashedPage = wrapForbiddenContentProxy(
-      makePage({ id: 'page_trashed', mcpExposed: true, isTrashed: true, hlc: '0001700000020-0000-devA' })
+      makePage({
+        id: 'page_trashed',
+        mcpExposed: true,
+        mcpConsentHlc: '0001700000020-0000-devA',
+        isTrashed: true,
+        hlc: '0001700000050-0000-devA',
+      })
     );
 
     const payload = buildAgentIndexSyncPayload([trashedPage]);
@@ -87,17 +113,24 @@ describe('buildAgentIndexSyncPayload (Zero-Leak Client Serialization)', () => {
     });
   });
 
-  it('serializes full content only for explicitly opted-in, non-trashed pages', () => {
+  it('serializes full content only for explicitly opted-in pages and separates consentHlc from contentHlc', () => {
     const exposed = makePage({
       id: 'page_public',
       title: 'Shared Engineering Runbook',
       mcpExposed: true,
+      mcpConsentHlc: '0001700000010-0000-devA',
       isTrashed: false,
       tags: ['ops', 'runbook'],
       hlc: '0001700000030-0000-devA',
     });
     const priv = wrapForbiddenContentProxy(
-      makePage({ id: 'page_vault', mcpExposed: false, isTrashed: false, hlc: '0001700000031-0000-devA' })
+      makePage({
+        id: 'page_vault',
+        mcpExposed: false,
+        mcpConsentHlc: '0001700000031-0000-devA',
+        isTrashed: false,
+        hlc: '0001700000099-0000-devA',
+      })
     );
 
     const payload = buildAgentIndexSyncPayload({ page_public: exposed, page_vault: priv });
@@ -108,7 +141,8 @@ describe('buildAgentIndexSyncPayload (Zero-Leak Client Serialization)', () => {
     assert.equal(pubRec.title, 'Shared Engineering Runbook');
     assert.match(pubRec.markdown, /TOP SECRET API KEY OR JOURNAL ENTRY/);
     assert.deepEqual(pubRec.tags, ['ops', 'runbook']);
-    assert.equal(pubRec.consentHlc, '0001700000030-0000-devA');
+    assert.equal(pubRec.consentHlc, '0001700000010-0000-devA');
+    assert.equal(pubRec.contentHlc, '0001700000030-0000-devA');
 
     const privRec = payload.find((r) => r.id === 'page_vault');
     assert.deepEqual(privRec, {
@@ -119,12 +153,85 @@ describe('buildAgentIndexSyncPayload (Zero-Leak Client Serialization)', () => {
   });
 });
 
-describe('shouldAcceptIndexTransition (Monotonic Server-Side Revocation Ordering)', () => {
-  const HLC_1 = '0001700000010-0000-devA';
-  const HLC_2 = '0001700000020-0000-devB';
-  const HLC_3 = '0001700000030-0000-devA';
+describe('shouldAcceptIndexTransition (Monotonic Server-Side Revocation & Offline-Edit Regression)', () => {
+  const HLC_1 = '0001700000010-0000-devA'; // initial opt-in
+  const HLC_2 = '0001700000020-0000-devB'; // revocation on device B
+  const HLC_3 = '0001700000030-0000-devA'; // ordinary offline edit on device A (hlc > HLC_2, consentHlc still HLC_1)
+  const HLC_4 = '0001700000040-0000-devA'; // explicit fresh re-opt-in
 
-  it('rejects a stale tab re-indexing a page with an older or equal HLC after revocation', () => {
+  it('P1 REGRESSION: rejects an offline ordinary edit (contentHlc = HLC_3 > revocation HLC_2) whose consentHlc is still HLC_1', () => {
+    // 1. Device A opted in at HLC_1
+    const step1 = shouldAcceptIndexTransition(null, {
+      mcpExposed: true,
+      consentHlc: HLC_1,
+      contentHlc: HLC_1,
+    });
+    assert.equal(step1.accept, true);
+
+    // 2. Device B revoked access at HLC_2
+    const step2 = shouldAcceptIndexTransition(
+      { mcpExposed: true, lastHlc: step1.nextHlc, lastContentHlc: step1.nextContentHlc },
+      { mcpExposed: false, consentHlc: HLC_2 }
+    );
+    assert.equal(step2.accept, true);
+    assert.equal(step2.reason, 'revocation_accepted');
+    assert.equal(step2.nextHlc, HLC_2);
+
+    // 3. Offline Device A makes an ordinary edit at HLC_3 (newer wall-clock!) without changing consent
+    const offlinePage = makePage({
+      id: 'page_offline',
+      mcpExposed: true,
+      mcpConsentHlc: HLC_1, // consent clock did NOT advance on ordinary edit
+      hlc: HLC_3, // page edit clock DID advance past HLC_2
+    });
+    const [syncItem] = buildAgentIndexSyncPayload([offlinePage]);
+    assert.equal(syncItem.mcpExposed, true);
+    assert.equal(syncItem.consentHlc, HLC_1);
+    assert.equal(syncItem.contentHlc, HLC_3);
+
+    const step3 = shouldAcceptIndexTransition(
+      { mcpExposed: false, lastHlc: step2.nextHlc, lastContentHlc: step2.nextContentHlc },
+      syncItem
+    );
+    assert.equal(step3.accept, false);
+    assert.equal(step3.reason, 'stale_write_older_than_revocation');
+    assert.equal(step3.nextHlc, HLC_2);
+  });
+
+  it('P1 REGRESSION: also rejects an offline edit from a legacy copy that lacked mcpConsentHlc (only contentHlc = HLC_3)', () => {
+    const legacyOfflinePage = makePage({
+      id: 'page_legacy_offline',
+      mcpExposed: true,
+      mcpConsentHlc: undefined,
+      hlc: HLC_3,
+    });
+    const [syncItem] = buildAgentIndexSyncPayload([legacyOfflinePage]);
+    assert.equal(syncItem.mcpExposed, true);
+    assert.equal(syncItem.consentHlc, undefined);
+    assert.equal(syncItem.contentHlc, HLC_3);
+
+    const decision = shouldAcceptIndexTransition(
+      { mcpExposed: false, lastHlc: HLC_2, lastContentHlc: null },
+      syncItem
+    );
+    assert.equal(decision.accept, false);
+    assert.equal(decision.reason, 'unversioned_write_after_revocation');
+  });
+
+  it('does NOT advance the server consent watermark (nextHlc) during ordinary content edits', () => {
+    const existing = { mcpExposed: true, lastHlc: HLC_1, lastContentHlc: HLC_1 };
+    const edit = shouldAcceptIndexTransition(existing, {
+      mcpExposed: true,
+      consentHlc: HLC_1,
+      contentHlc: HLC_3,
+    });
+    assert.equal(edit.accept, true);
+    assert.equal(edit.reason, 'content_update_accepted');
+    assert.equal(edit.nextHlc, HLC_1); // Consent clock stayed at HLC_1!
+    assert.equal(edit.nextContentHlc, HLC_3);
+  });
+
+  it('rejects a stale tab re-indexing a page with an older or equal consentHlc after revocation', () => {
     const existing = { mcpExposed: false, lastHlc: HLC_2 };
 
     const older = shouldAcceptIndexTransition(existing, { mcpExposed: true, consentHlc: HLC_1 });
@@ -136,23 +243,20 @@ describe('shouldAcceptIndexTransition (Monotonic Server-Side Revocation Ordering
     assert.equal(equal.reason, 'stale_write_older_than_revocation');
   });
 
-  it('rejects an unversioned legacy write after a versioned revocation (fail-closed)', () => {
+  it('accepts an intentional newer opt-in (consentHlc = HLC_4 > HLC_2) after revocation', () => {
     const existing = { mcpExposed: false, lastHlc: HLC_2 };
-    const legacy = shouldAcceptIndexTransition(existing, { mcpExposed: true });
-    assert.equal(legacy.accept, false);
-    assert.equal(legacy.reason, 'unversioned_write_after_revocation');
-  });
-
-  it('accepts an intentional newer opt-in after revocation', () => {
-    const existing = { mcpExposed: false, lastHlc: HLC_2 };
-    const newerOptIn = shouldAcceptIndexTransition(existing, { mcpExposed: true, consentHlc: HLC_3 });
+    const newerOptIn = shouldAcceptIndexTransition(existing, {
+      mcpExposed: true,
+      consentHlc: HLC_4,
+      contentHlc: HLC_4,
+    });
     assert.equal(newerOptIn.accept, true);
     assert.equal(newerOptIn.reason, 'opt_in_accepted');
-    assert.equal(newerOptIn.nextHlc, HLC_3);
+    assert.equal(newerOptIn.nextHlc, HLC_4);
   });
 
   it('rejects a stale older revocation arriving after a newer opt-in', () => {
-    const existing = { mcpExposed: true, lastHlc: HLC_3 };
+    const existing = { mcpExposed: true, lastHlc: HLC_4, lastContentHlc: HLC_4 };
     const staleRevoke = shouldAcceptIndexTransition(existing, { mcpExposed: false, consentHlc: HLC_1 });
     assert.equal(staleRevoke.accept, false);
     assert.equal(staleRevoke.reason, 'stale_revocation_older_than_opt_in');
@@ -167,8 +271,12 @@ describe('shouldAcceptIndexTransition (Monotonic Server-Side Revocation Ordering
   });
 
   it('rejects older content updates from overwriting fresher indexed content', () => {
-    const existing = { mcpExposed: true, lastHlc: HLC_3 };
-    const staleEdit = shouldAcceptIndexTransition(existing, { mcpExposed: true, consentHlc: HLC_2 });
+    const existing = { mcpExposed: true, lastHlc: HLC_1, lastContentHlc: HLC_3 };
+    const staleEdit = shouldAcceptIndexTransition(existing, {
+      mcpExposed: true,
+      consentHlc: HLC_1,
+      contentHlc: HLC_2,
+    });
     assert.equal(staleEdit.accept, false);
     assert.equal(staleEdit.reason, 'stale_content_update');
   });

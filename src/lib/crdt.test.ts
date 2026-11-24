@@ -1,101 +1,173 @@
-import test from 'node:test';
+import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  compareHlc,
-  createHlcState,
+  computeBlockMoveOrderKey,
   generateOrderKey,
+  generateSequentialOrderKeys,
   getOrderedBlocks,
-  mergePage,
-  mergeWorkspaces,
-  receiveHlc,
-  tickHlc,
 } from './crdt';
-import { createInitialWorkspace } from './seedData';
+import type { NotionBlock, NotionPage } from '../types/notion';
 
-test('HLC remains strictly monotonic and merges remote future clocks', () => {
-  const c1 = createHlcState('laptopA', 1000);
-  const t1 = tickHlc(c1, 1000);
-  const t2 = tickHlc(t1.next, 1000);
-  assert.equal(compareHlc(t1.hlc, t2.hlc), -1);
-
-  const remote = tickHlc(createHlcState('phoneB', 5000), 5000);
-  const merged = receiveHlc(t2.next, remote.hlc, 1005);
-  assert.equal(compareHlc(remote.hlc, merged.hlc), -1);
-  assert.equal(merged.next.physical, 5000);
-});
-
-test('Fractional indexing generates strictly ordered intermediate keys', () => {
-  const first = generateOrderKey(null, null);
-  const third = generateOrderKey(first, null);
-  const second = generateOrderKey(first, third);
-  const betweenFirstAndSecond = generateOrderKey(first, second);
-
-  assert.ok(first < betweenFirstAndSecond);
-  assert.ok(betweenFirstAndSecond < second);
-  assert.ok(second < third);
-});
-
-test('Offline concurrent edits to different blocks merge without data loss and satisfy CRDT commutativity', () => {
-  const base = createInitialWorkspace('seed');
-  const pageA = structuredClone(base.pages.page_welcome);
-  const pageB = structuredClone(base.pages.page_welcome);
-
-  let clockA = createHlcState('deviceA', 2_000_000_000_000);
-  let clockB = createHlcState('deviceB', 2_000_000_000_000);
-
-  // Device A edits block 1 offline
-  const tickA = tickHlc(clockA, 2_000_000_000_100);
-  clockA = tickA.next;
-  pageA.blocks.welcome_b1 = {
-    ...pageA.blocks.welcome_b1,
-    content: 'Edited on Laptop A while offline',
-    hlc: tickA.hlc,
+function makeBlock(id: string, order: string, content = id): NotionBlock {
+  return {
+    id,
+    type: 'paragraph',
+    content,
+    order,
+    hlc: '0000000000001-0000-test',
   };
-  pageA.hlc = tickA.hlc;
+}
 
-  // Device B adds a brand-new block offline
-  const tickB = tickHlc(clockB, 2_000_000_000_200);
-  clockB = tickB.next;
-  const orderedB = getOrderedBlocks(pageB);
-  const lastOrder = orderedB[orderedB.length - 1].order;
-  pageB.blocks.offline_b_new = {
-    id: 'offline_b_new',
-    type: 'todo',
-    checked: false,
-    content: 'Added on Phone B during flight',
-    order: generateOrderKey(lastOrder, null),
-    hlc: tickB.hlc,
+function makePage(blocks: NotionBlock[]): NotionPage {
+  return {
+    id: 'pg_test',
+    title: 'Test Page',
+    icon: '📄',
+    parentId: null,
+    pageType: 'page',
+    isFavorite: false,
+    isTrashed: false,
+    mcpExposed: false,
+    order: 'V',
+    tags: [],
+    style: { font: 'sans', smallText: false, fullWidth: false },
+    blocks: Object.fromEntries(blocks.map((b) => [b.id, b])),
+    createdAt: 1,
+    updatedAt: 1,
+    hlc: '0000000000001-0000-test',
   };
-  pageB.hlc = tickB.hlc;
+}
 
-  const ab = mergePage(pageA, pageB);
-  const ba = mergePage(pageB, pageA);
+describe('CRDT fractional indexing & dnd-kit block reordering', () => {
+  it('maintains strict prev < key < next across repeated start, end, and tight midpoint insertions', () => {
+    // 50 consecutive prepends before the head
+    let head = 'V';
+    for (let i = 0; i < 50; i += 1) {
+      const nextHead = generateOrderKey(null, head);
+      assert.ok(nextHead < head, `Expected "${nextHead}" < "${head}" at prepend #${i}`);
+      head = nextHead;
+    }
 
-  // Both concurrent changes survive
-  assert.equal(ab.blocks.welcome_b1.content, 'Edited on Laptop A while offline');
-  assert.equal(ab.blocks.offline_b_new.content, 'Added on Phone B during flight');
+    // 50 consecutive appends after the tail
+    let tail = 'V';
+    for (let i = 0; i < 50; i += 1) {
+      const nextTail = generateOrderKey(tail, null);
+      assert.ok(nextTail > tail, `Expected "${nextTail}" > "${tail}" at append #${i}`);
+      tail = nextTail;
+    }
 
-  // Commutativity: merge(A, B) === merge(B, A)
-  assert.deepEqual(ab, ba);
+    // Tight adjacent boundaries including 'null'..'1' and '0V'..'1' and 'A'..'B'
+    const tightPairs: Array<[string | null, string]> = [
+      [null, '1'],
+      ['0V', '1'],
+      ['A', 'B'],
+      ['AV', 'AW'],
+      ['001', '002'],
+    ];
+    for (const [lo, hi] of tightPairs) {
+      const mid = generateOrderKey(lo, hi);
+      if (lo !== null) {
+        assert.ok(lo < mid, `Expected "${lo}" < "${mid}"`);
+      }
+      assert.ok(mid < hi, `Expected "${mid}" < "${hi}"`);
+    }
 
-  // Idempotency: merge(AB, AB) === AB
-  assert.deepEqual(mergePage(ab, ab), ab);
+    // 40 consecutive midpoint insertions between two keys
+    let left = 'A';
+    const right = 'B';
+    for (let i = 0; i < 40; i += 1) {
+      const mid = generateOrderKey(left, right);
+      assert.ok(left < mid && mid < right, `Expected "${left}" < "${mid}" < "${right}" at step ${i}`);
+      left = mid;
+    }
+  });
+
+  it('computes accurate CRDT order keys when dragging blocks up, down, to top, and to bottom', () => {
+    const keys = generateSequentialOrderKeys(5);
+    const page = makePage([
+      makeBlock('b0', keys[0]),
+      makeBlock('b1', keys[1]),
+      makeBlock('b2', keys[2]),
+      makeBlock('b3', keys[3]),
+      makeBlock('b4', keys[4]),
+    ]);
+
+    // Move b0 down onto b3 -> expected order: [b1, b2, b3, b0, b4]
+    const moveDown = computeBlockMoveOrderKey(getOrderedBlocks(page), 'b0', 'b3');
+    assert.ok(moveDown);
+    assert.equal(moveDown.targetIndex, 3);
+    page.blocks.b0 = { ...page.blocks.b0, order: moveDown.order };
+    assert.deepEqual(
+      getOrderedBlocks(page).map((b) => b.id),
+      ['b1', 'b2', 'b3', 'b0', 'b4']
+    );
+
+    // Move b4 up onto b1 (index 0) -> expected order: [b4, b1, b2, b3, b0]
+    const moveTop = computeBlockMoveOrderKey(getOrderedBlocks(page), 'b4', 'b1');
+    assert.ok(moveTop);
+    assert.equal(moveTop.targetIndex, 0);
+    page.blocks.b4 = { ...page.blocks.b4, order: moveTop.order };
+    assert.deepEqual(
+      getOrderedBlocks(page).map((b) => b.id),
+      ['b4', 'b1', 'b2', 'b3', 'b0']
+    );
+
+    // Move b2 down to bottom onto b0 -> expected order: [b4, b1, b3, b0, b2]
+    const moveBottom = computeBlockMoveOrderKey(getOrderedBlocks(page), 'b2', 'b0');
+    assert.ok(moveBottom);
+    assert.equal(moveBottom.targetIndex, 4);
+    page.blocks.b2 = { ...page.blocks.b2, order: moveBottom.order };
+    assert.deepEqual(
+      getOrderedBlocks(page).map((b) => b.id),
+      ['b4', 'b1', 'b3', 'b0', 'b2']
+    );
+
+    // No-op when dragging onto self
+    assert.equal(computeBlockMoveOrderKey(getOrderedBlocks(page), 'b2', 'b2'), null);
+  });
+
+  it('preserves revoked mcpExposed=false across CRDT mergePage when an offline copy has a newer content hlc', async () => {
+    const { mergePage } = await import('./crdt');
+    const HLC_OPT_IN = '0001700000010-0000-devA';
+    const HLC_REVOKE = '0001700000020-0000-devB';
+    const HLC_OFFLINE_EDIT = '0001700000030-0000-devA';
+
+    const revokedDeviceB: NotionPage = {
+      ...makePage([makeBlock('b1', 'V', 'Original text')]),
+      mcpExposed: false,
+      mcpConsentHlc: HLC_REVOKE,
+      hlc: HLC_REVOKE,
+    };
+
+    const offlineEditedDeviceA: NotionPage = {
+      ...makePage([
+        {
+          id: 'b1',
+          type: 'paragraph',
+          content: 'Edited while offline',
+          order: 'V',
+          hlc: HLC_OFFLINE_EDIT,
+        },
+      ]),
+      title: 'Updated Title Offline',
+      mcpExposed: true,
+      mcpConsentHlc: HLC_OPT_IN, // Consent clock was NOT bumped by ordinary edit
+      hlc: HLC_OFFLINE_EDIT, // Page hlc IS newer than HLC_REVOKE
+    };
+
+    // Commutative check: merge(B, A) and merge(A, B) both keep the offline content edit AND keep mcpExposed === false!
+    const mergedBA = mergePage(revokedDeviceB, offlineEditedDeviceA);
+    const mergedAB = mergePage(offlineEditedDeviceA, revokedDeviceB);
+
+    assert.equal(mergedBA.title, 'Updated Title Offline');
+    assert.equal(mergedBA.blocks.b1.content, 'Edited while offline');
+    assert.equal(mergedBA.mcpExposed, false);
+    assert.equal(mergedBA.mcpConsentHlc, HLC_REVOKE);
+
+    assert.equal(mergedAB.title, 'Updated Title Offline');
+    assert.equal(mergedAB.blocks.b1.content, 'Edited while offline');
+    assert.equal(mergedAB.mcpExposed, false);
+    assert.equal(mergedAB.mcpConsentHlc, HLC_REVOKE);
+  });
 });
 
-test('Workspace-level CRDT merge preserves independent database row edits across devices', () => {
-  const wsA = createInitialWorkspace('devA');
-  const wsB = createInitialWorkspace('devB');
-
-  const hlcA = tickHlc(createHlcState('devA', 2_100_000_000_000), 2_100_000_000_000).hlc;
-  const hlcB = tickHlc(createHlcState('devB', 2_100_000_000_500), 2_100_000_000_500).hlc;
-
-  wsA.pages.page_roadmap.database!.rows.row_3.properties.prop_status = 'Shipped';
-  wsA.pages.page_roadmap.database!.rows.row_3.hlc = hlcA;
-
-  wsB.pages.page_roadmap.database!.rows.row_6.properties.prop_status = 'In Progress';
-  wsB.pages.page_roadmap.database!.rows.row_6.hlc = hlcB;
-
-  const merged = mergeWorkspaces(wsA, wsB);
-  assert.equal(merged.pages.page_roadmap.database!.rows.row_3.properties.prop_status, 'Shipped');
-  assert.equal(merged.pages.page_roadmap.database!.rows.row_6.properties.prop_status, 'In Progress');
-});

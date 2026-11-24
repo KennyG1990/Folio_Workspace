@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  ButtonAutomationSpec,
   CanvasEdge,
+  CanvasInkStroke,
   CanvasViewport,
   CollaboratorPresence,
   DatabaseProperty,
@@ -9,6 +11,8 @@ import type {
   NotionBlock,
   NotionDatabase,
   NotionPage,
+  ObjectTypeId,
+  PageVersionSnapshotRecord,
   PropertyValue,
   SpatialBox,
   SyncStatus,
@@ -43,6 +47,13 @@ import {
 } from '../lib/crypto';
 import { markdownToBlocks } from '../lib/markdown';
 import { buildAgentIndexSyncPayload } from '../lib/agentIndex';
+import {
+  formatDailyDateKey,
+  formatDailyNoteTitle,
+  getObjectTypeDefinition,
+  interpolateButtonTemplate,
+  planButtonExecution,
+} from '../lib/beyondNotion';
 import { autoLinkTermInText, parseCsvToDatabase } from '../lib/notionFeatures';
 import {
   planBatchMoveOrders,
@@ -52,6 +63,11 @@ import {
 } from '../lib/blockSelection';
 import { getValidMoveTargets } from '../lib/commandActions';
 import { clampSpatialBox, clampViewport } from '../lib/spatialCanvas';
+import {
+  canonicalPageSnapshotSource,
+  computePageSnapshotSummary,
+  shouldTriggerAutoSnapshot,
+} from '../lib/backupAndHistory';
 import type { ImportedPagePayload } from '../lib/notionFeatures';
 import { createInitialWorkspace, type PageTemplate } from '../lib/seedData';
 import {
@@ -105,6 +121,8 @@ export function useWorkspaceEngine() {
   const collabColorRef = useRef<string>(pickCollabColor(tabIdRef.current));
   const agentSyncInFlightRef = useRef<boolean>(false);
   const agentSyncPendingPagesRef = useRef<Record<string, NotionPage> | null>(null);
+  const autoSnapshotMetaRef = useRef<Record<string, { lastAt: number; lastHash: string }>>({});
+  const autoSnapshotTimersRef = useRef<Record<string, number>>({});
 
   const [workspace, setWorkspace] = useState<WorkspaceState>(() =>
     createInitialWorkspace(deviceIdRef.current)
@@ -203,6 +221,126 @@ export function useWorkspaceEngine() {
       agentSyncInFlightRef.current = false;
     }
   }, []);
+
+  const sha256HexClient = useCallback(async (text: string): Promise<string> => {
+    if (typeof crypto !== 'undefined' && crypto.subtle) {
+      const buf = new TextEncoder().encode(text);
+      const digest = await crypto.subtle.digest('SHA-256', buf);
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+    let h = 2166136261;
+    for (let i = 0; i < text.length; i += 1) {
+      h ^= text.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(16).padStart(16, '0');
+  }, []);
+
+  const saveEncryptedPageSnapshot = useCallback(
+    async (
+      page: NotionPage,
+      options?: {
+        reason?: string;
+        triggerKind?: 'auto' | 'manual' | 'pre_restore' | 'pre_trash';
+      }
+    ): Promise<{ ok: boolean; deduplicated?: boolean; versions?: PageVersionSnapshotRecord[]; snapshot?: PageVersionSnapshotRecord }> => {
+      const key = vaultKeyRef.current;
+      if (!key) return { ok: false };
+      if (offlineSimRef.current || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        return { ok: false };
+      }
+
+      const triggerKind = options?.triggerKind ?? 'manual';
+      const canonical = canonicalPageSnapshotSource(page);
+      const contentHash = await sha256HexClient(canonical);
+
+      if (triggerKind === 'auto') {
+        const meta = autoSnapshotMetaRef.current[page.id];
+        const gate = shouldTriggerAutoSnapshot({
+          lastSnapshotAt: meta?.lastAt ?? null,
+          lastContentHash: meta?.lastHash ?? null,
+          currentContentHash: contentHash,
+          now: Date.now(),
+          minIntervalMs: 60_000,
+        });
+        if (!gate.shouldSave) {
+          return { ok: true, deduplicated: true };
+        }
+      }
+
+      try {
+        const encrypted = await encryptJson(key, page);
+        const summary = computePageSnapshotSummary(page);
+        const res = await fetch(`/api/pages/${encodeURIComponent(page.id)}/versions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            snapshotMode: 'encrypted_full',
+            triggerKind,
+            icon: page.icon || '📄',
+            authorName: displayNameRef.current || 'Workspace Author',
+            reason: options?.reason,
+            encryptedPayload: encrypted.ciphertext,
+            payloadIv: encrypted.iv,
+            keyVersion: vaultState.keyVersion,
+            contentHash,
+            pageType: summary.pageType,
+            blockCount: summary.blockCount,
+            rowCount: summary.rowCount,
+          }),
+        });
+        if (!res.ok) return { ok: false };
+        const data = await res.json();
+        autoSnapshotMetaRef.current[page.id] = { lastAt: Date.now(), lastHash: contentHash };
+        return {
+          ok: true,
+          deduplicated: Boolean(data.deduplicated),
+          snapshot: data.snapshot as PageVersionSnapshotRecord | undefined,
+          versions: (data.versions || []) as PageVersionSnapshotRecord[],
+        };
+      } catch {
+        return { ok: false };
+      }
+    },
+    [sha256HexClient, vaultState.keyVersion]
+  );
+
+  const scheduleAutoSnapshot = useCallback(
+    (page: NotionPage) => {
+      if (typeof window === 'undefined' || page.isTrashed) return;
+      const existingTimer = autoSnapshotTimersRef.current[page.id];
+      if (existingTimer) {
+        window.clearTimeout(existingTimer);
+      }
+      autoSnapshotTimersRef.current[page.id] = window.setTimeout(() => {
+        delete autoSnapshotTimersRef.current[page.id];
+        const latestPage = workspacePagesRef.current[page.id];
+        if (!latestPage || latestPage.isTrashed) return;
+        void saveEncryptedPageSnapshot(latestPage, {
+          triggerKind: 'auto',
+          reason: 'Automatic E2EE checkpoint',
+        });
+      }, 15_000);
+    },
+    [saveEncryptedPageSnapshot]
+  );
+
+  const decryptPageSnapshot = useCallback(
+    async (snapshot: PageVersionSnapshotRecord): Promise<NotionPage | null> => {
+      if (snapshot.snapshotMode !== 'encrypted_full') return null;
+      const key = vaultKeyRef.current;
+      if (!key || !snapshot.encryptedPayload || !snapshot.payloadIv) return null;
+      try {
+        const page = await decryptJson<NotionPage>(key, snapshot.payloadIv, snapshot.encryptedPayload);
+        return page && page.id ? page : null;
+      } catch {
+        return null;
+      }
+    },
+    []
+  );
 
   const flushOutboxAndPull = useCallback(
     async (currentWs?: WorkspaceState) => {
@@ -709,10 +847,11 @@ export function useWorkspaceEngine() {
           state: nextWs,
         });
         void enqueueEncryptedPage(updatedPage, nextPages);
+        scheduleAutoSnapshot(updatedPage);
         return nextWs;
       });
     },
-    [enqueueEncryptedPage, nextHlc, pushUndoSnapshot]
+    [enqueueEncryptedPage, nextHlc, pushUndoSnapshot, scheduleAutoSnapshot]
   );
 
   const undo = useCallback(() => {
@@ -734,7 +873,15 @@ export function useWorkspaceEngine() {
       for (const [id, page] of Object.entries(entry.pages)) {
         const prevPage = prev.pages[id];
         if (!prevPage || prevPage.updatedAt !== page.updatedAt || prevPage.hlc !== page.hlc) {
-          const stamped: NotionPage = { ...page, updatedAt: Date.now(), hlc };
+          const consentChanged = prevPage
+            ? prevPage.mcpExposed !== page.mcpExposed
+            : Boolean(page.mcpExposed);
+          const stamped: NotionPage = {
+            ...page,
+            mcpConsentHlc: consentChanged ? hlc : (prevPage?.mcpConsentHlc ?? page.mcpConsentHlc),
+            updatedAt: Date.now(),
+            hlc,
+          };
           restoredPages[id] = stamped;
           changedPages.push(stamped);
         } else {
@@ -776,7 +923,15 @@ export function useWorkspaceEngine() {
       for (const [id, page] of Object.entries(entry.pages)) {
         const prevPage = prev.pages[id];
         if (!prevPage || prevPage.updatedAt !== page.updatedAt || prevPage.hlc !== page.hlc) {
-          const stamped: NotionPage = { ...page, updatedAt: Date.now(), hlc };
+          const consentChanged = prevPage
+            ? prevPage.mcpExposed !== page.mcpExposed
+            : Boolean(page.mcpExposed);
+          const stamped: NotionPage = {
+            ...page,
+            mcpConsentHlc: consentChanged ? hlc : (prevPage?.mcpConsentHlc ?? page.mcpConsentHlc),
+            updatedAt: Date.now(),
+            hlc,
+          };
           restoredPages[id] = stamped;
           changedPages.push(stamped);
         } else {
@@ -810,6 +965,10 @@ export function useWorkspaceEngine() {
       blocks?: Array<Omit<NotionBlock, 'id' | 'order' | 'hlc'>>;
       database?: NotionDatabase;
       mcpExposed?: boolean;
+      tags?: string[];
+      objectType?: ObjectTypeId;
+      objectProperties?: Record<string, PropertyValue>;
+      dailyDate?: string;
     }) => {
       const hlc = nextHlc();
       const id = `page_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -903,6 +1062,7 @@ export function useWorkspaceEngine() {
           };
         }
 
+        const isExposed = options?.mcpExposed ?? false;
         createdPage = {
           id,
           title: options?.title ?? (pageType === 'database' ? 'Untitled Database' : 'Untitled'),
@@ -910,10 +1070,14 @@ export function useWorkspaceEngine() {
           cover: options?.cover ?? null,
           parentId: options?.parentId ?? null,
           pageType,
+          objectType: options?.objectType,
+          objectProperties: options?.objectProperties,
+          dailyDate: options?.dailyDate,
           isFavorite: false,
           isTrashed: false,
-          mcpExposed: options?.mcpExposed ?? false,
-          tags: [],
+          mcpExposed: isExposed,
+          mcpConsentHlc: isExposed ? hlc : undefined,
+          tags: options?.tags ?? [],
           style: { font: 'sans', smallText: false, fullWidth: pageType === 'database' },
           blocks: blocksRecord,
           database,
@@ -985,27 +1149,86 @@ export function useWorkspaceEngine() {
       patch: Partial<
         Pick<
           NotionPage,
-          'title' | 'icon' | 'cover' | 'isFavorite' | 'mcpExposed' | 'tags' | 'style' | 'parentId'
+          | 'title'
+          | 'icon'
+          | 'cover'
+          | 'isFavorite'
+          | 'isReadOnly'
+          | 'mcpExposed'
+          | 'tags'
+          | 'style'
+          | 'parentId'
+          | 'objectType'
+          | 'objectProperties'
+          | 'dailyDate'
         >
       >
     ) => {
-      mutatePage(pageId, (page, hlc) => ({
-        ...page,
-        ...patch,
-        updatedAt: Date.now(),
-        hlc,
-      }));
+      mutatePage(pageId, (page, hlc) => {
+        const consentChanged =
+          patch.mcpExposed !== undefined && patch.mcpExposed !== page.mcpExposed;
+        return {
+          ...page,
+          ...patch,
+          mcpConsentHlc: consentChanged ? hlc : page.mcpConsentHlc,
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
     },
     [mutatePage]
   );
 
+  const restoreFullPageSnapshot = useCallback(
+    async (pageId: string, restoredPage: NotionPage) => {
+      const current = workspacePagesRef.current[pageId];
+      if (current) {
+        await saveEncryptedPageSnapshot(current, {
+          triggerKind: 'pre_restore',
+          reason: 'Safety snapshot before restore',
+        });
+      }
+      mutatePage(
+        pageId,
+        (page, hlc) => ({
+          ...page,
+          title: restoredPage.title,
+          icon: restoredPage.icon,
+          cover: restoredPage.cover ?? null,
+          pageType: restoredPage.pageType,
+          canvasMode: restoredPage.canvasMode,
+          canvasViewport: restoredPage.canvasViewport,
+          canvasEdges: restoredPage.canvasEdges,
+          isReadOnly: restoredPage.isReadOnly,
+          tags: Array.isArray(restoredPage.tags) ? [...restoredPage.tags] : [],
+          style: restoredPage.style ? { ...restoredPage.style } : page.style,
+          blocks: structuredClone(restoredPage.blocks || {}),
+          database: restoredPage.database ? structuredClone(restoredPage.database) : undefined,
+          updatedAt: Date.now(),
+          hlc,
+        }),
+        { label: 'Restore page snapshot' }
+      );
+    },
+    [mutatePage, saveEncryptedPageSnapshot]
+  );
+
   const trashPage = useCallback(
     (pageId: string) => {
+      const existing = workspacePagesRef.current[pageId];
+      if (existing && !existing.isTrashed) {
+        void saveEncryptedPageSnapshot(existing, {
+          triggerKind: 'pre_trash',
+          reason: 'Safety snapshot before moving to trash',
+        });
+      }
       mutatePage(pageId, (page, hlc) => ({
         ...page,
         isTrashed: true,
         trashedAt: Date.now(),
         isFavorite: false,
+        mcpExposed: false,
+        mcpConsentHlc: page.mcpExposed ? hlc : page.mcpConsentHlc,
         updatedAt: Date.now(),
         hlc,
       }));
@@ -1016,7 +1239,7 @@ export function useWorkspaceEngine() {
         if (remaining) setActivePageId(remaining.id);
       }
     },
-    [activePageId, mutatePage, workspace.pages]
+    [activePageId, mutatePage, saveEncryptedPageSnapshot, workspace.pages]
   );
 
   const restorePage = useCallback(
@@ -1067,6 +1290,14 @@ export function useWorkspaceEngine() {
           language: initial?.language,
           icon: initial?.icon,
           imageUrl: initial?.imageUrl,
+          bgColor: initial?.bgColor,
+          textAlign: initial?.textAlign,
+          columns: initial?.columns,
+          syncGroupId: initial?.syncGroupId,
+          buttonConfig: initial?.buttonConfig,
+          sketchStrokes: initial?.sketchStrokes,
+          sketchHeight: initial?.sketchHeight,
+          canvas: initial?.canvas,
           indent: initial?.indent ?? 0,
           order: generateOrderKey(prevOrder, nextOrder),
           hlc,
@@ -1086,6 +1317,83 @@ export function useWorkspaceEngine() {
 
   const updateBlock = useCallback(
     (pageId: string, blockId: string, patch: Partial<Omit<NotionBlock, 'id' | 'hlc'>>) => {
+      const targetPage = workspacePagesRef.current[pageId];
+      const targetBlk = targetPage?.blocks[blockId];
+      const syncGroup = patch.syncGroupId ?? targetBlk?.syncGroupId;
+      const touchesSyncedContent =
+        Boolean(syncGroup) &&
+        ('content' in patch ||
+          'checked' in patch ||
+          'toggleBody' in patch ||
+          'columns' in patch ||
+          'textAlign' in patch);
+
+      if (touchesSyncedContent && syncGroup) {
+        const hlc = nextHlc();
+        pushUndoSnapshot(
+          workspacePagesRef.current,
+          pageId,
+          'Edit synced block',
+          'content' in patch && Object.keys(patch).length === 1
+        );
+        setWorkspace((prev) => {
+          const nextPages: Record<string, NotionPage> = { ...prev.pages };
+          const modifiedPages: NotionPage[] = [];
+
+          for (const [pId, pg] of Object.entries(prev.pages)) {
+            if (pg.isTrashed) continue;
+            let pageChanged = false;
+            const nextBlocks: Record<string, NotionBlock> = { ...pg.blocks };
+
+            for (const [bId, blk] of Object.entries(pg.blocks)) {
+              if (blk.deleted) continue;
+              if (pId === pageId && bId === blockId) {
+                nextBlocks[bId] = { ...blk, ...patch, hlc };
+                pageChanged = true;
+              } else if (blk.syncGroupId === syncGroup) {
+                nextBlocks[bId] = {
+                  ...blk,
+                  ...('content' in patch ? { content: patch.content ?? '' } : {}),
+                  ...('checked' in patch ? { checked: patch.checked } : {}),
+                  ...('toggleBody' in patch ? { toggleBody: patch.toggleBody } : {}),
+                  ...('columns' in patch ? { columns: patch.columns } : {}),
+                  ...('textAlign' in patch ? { textAlign: patch.textAlign } : {}),
+                  hlc,
+                };
+                pageChanged = true;
+              }
+            }
+
+            if (pageChanged) {
+              const updatedPg: NotionPage = {
+                ...pg,
+                blocks: nextBlocks,
+                updatedAt: Date.now(),
+                hlc,
+              };
+              nextPages[pId] = updatedPg;
+              modifiedPages.push(updatedPg);
+            }
+          }
+
+          if (modifiedPages.length === 0) return prev;
+          workspacePagesRef.current = nextPages;
+          const nextWs: WorkspaceState = { ...prev, pages: nextPages, lastHlc: hlc };
+          void saveLocalWorkspace(nextWs);
+          syncChannelRef.current?.post({
+            type: 'CRDT_WORKSPACE_UPDATE',
+            deviceId: deviceIdRef.current,
+            senderTabId: tabIdRef.current,
+            state: nextWs,
+          });
+          for (const mp of modifiedPages) {
+            void enqueueEncryptedPage(mp, nextPages);
+          }
+          return nextWs;
+        });
+        return;
+      }
+
       mutatePage(
         pageId,
         (page, hlc) => {
@@ -1104,7 +1412,7 @@ export function useWorkspaceEngine() {
         { coalesceUndo: 'content' in patch && Object.keys(patch).length === 1, label: 'Edit block' }
       );
     },
-    [mutatePage]
+    [enqueueEncryptedPage, mutatePage, nextHlc, pushUndoSnapshot]
   );
 
   const deleteBlock = useCallback(
@@ -1920,10 +2228,105 @@ export function useWorkspaceEngine() {
     [mutatePage]
   );
 
-  const quickCaptureToInbox = useCallback(
-    (text: string, mode: 'note' | 'todo' | 'link' = 'note'): string => {
+  const openOrCreateDailyNote = useCallback(
+    (dateKey?: string): string => {
+      const targetDate = dateKey || formatDailyDateKey(new Date());
+      const existing = Object.values(workspacePagesRef.current).find(
+        (p) => !p.isTrashed && p.dailyDate === targetDate
+      );
+      if (existing) {
+        setActivePageId(existing.id);
+        return existing.id;
+      }
+
+      return createPage({
+        parentId: null,
+        title: formatDailyNoteTitle(targetDate),
+        icon: '📅',
+        pageType: 'page',
+        objectType: 'daily_note',
+        dailyDate: targetDate,
+        objectProperties: {
+          mood: 'Focused',
+          focus: 'Top priority milestone',
+        },
+        tags: ['daily'],
+        blocks: [
+          {
+            type: 'heading2',
+            content: 'Priorities & Outcomes',
+          },
+          {
+            type: 'todo',
+            content: 'Review open sprint relations & agent handoffs',
+            checked: false,
+          },
+          {
+            type: 'heading2',
+            content: 'Notes & Decisions',
+          },
+          {
+            type: 'bulleted_list',
+            content: '',
+          },
+        ],
+      });
+    },
+    [createPage]
+  );
+
+  const appendToDailyNote = useCallback(
+    (dateKey: string, text: string, asTodo = true): string => {
       const cleaned = text.trim();
       if (!cleaned) return '';
+      const stamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const existing = Object.values(workspacePagesRef.current).find(
+        (p) => !p.isTrashed && p.dailyDate === dateKey
+      );
+      const blockInit: Partial<Omit<NotionBlock, 'id' | 'order' | 'hlc'>> = asTodo
+        ? { type: 'todo', content: `${cleaned} (${stamp})`, checked: false }
+        : { type: 'bulleted_list', content: `${cleaned} (${stamp})` };
+
+      if (existing) {
+        addBlock(existing.id, null, blockInit);
+        return existing.id;
+      }
+
+      return createPage({
+        parentId: null,
+        title: formatDailyNoteTitle(dateKey),
+        icon: '📅',
+        pageType: 'page',
+        objectType: 'daily_note',
+        dailyDate: dateKey,
+        objectProperties: { mood: 'Focused', focus: cleaned.slice(0, 60) },
+        tags: ['daily'],
+        blocks: [
+          { type: 'heading2', content: 'Daily Log' },
+          {
+            type: blockInit.type ?? 'todo',
+            content: blockInit.content ?? cleaned,
+            checked: blockInit.checked,
+          },
+        ],
+      });
+    },
+    [addBlock, createPage]
+  );
+
+  const quickCaptureToInbox = useCallback(
+    (
+      text: string,
+      mode: 'note' | 'todo' | 'link' = 'note',
+      destination: 'inbox' | 'daily_today' = 'inbox'
+    ): string => {
+      const cleaned = text.trim();
+      if (!cleaned) return '';
+
+      if (destination === 'daily_today') {
+        const todayKey = formatDailyDateKey(new Date());
+        return appendToDailyNote(todayKey, cleaned, mode === 'todo');
+      }
 
       const existingInbox = Object.values(workspace.pages).find(
         (p) => !p.isTrashed && p.title.toLowerCase() === 'daily inbox'
@@ -1963,7 +2366,271 @@ export function useWorkspaceEngine() {
       });
       return inboxId;
     },
-    [addBlock, createPage, workspace.pages]
+    [addBlock, appendToDailyNote, createPage, workspace.pages]
+  );
+
+  const createTypedObjectPage = useCallback(
+    (objectType: ObjectTypeId, customTitle?: string): string => {
+      if (objectType === 'daily_note') {
+        return openOrCreateDailyNote(formatDailyDateKey(new Date()));
+      }
+      const def = getObjectTypeDefinition(objectType);
+      const initialProps: Record<string, PropertyValue> = {};
+      for (const field of def?.fields ?? []) {
+        if (field.inputType === 'select' && field.options?.[0]) {
+          initialProps[field.key] = field.options[0];
+        } else if (field.inputType === 'date') {
+          initialProps[field.key] = formatDailyDateKey(new Date());
+        } else {
+          initialProps[field.key] = '';
+        }
+      }
+      return createPage({
+        parentId: null,
+        title: customTitle?.trim() || `Untitled ${def?.label || 'Object'}`,
+        icon: def?.icon || '📄',
+        pageType: 'page',
+        objectType,
+        objectProperties: initialProps,
+        tags: [objectType],
+        blocks: [
+          {
+            type: 'heading2',
+            content: `${def?.label || 'Object'} Context`,
+          },
+          {
+            type: 'paragraph',
+            content: '',
+          },
+        ],
+      });
+    },
+    [createPage, openOrCreateDailyNote]
+  );
+
+  const createSyncedBlockMirror = useCallback(
+    (sourcePageId: string, sourceBlockId: string, targetPageId: string): string | null => {
+      const sourcePage = workspacePagesRef.current[sourcePageId];
+      const targetPage = workspacePagesRef.current[targetPageId];
+      const sourceBlk = sourcePage?.blocks[sourceBlockId];
+      if (!sourcePage || !targetPage || !sourceBlk || targetPage.isTrashed) return null;
+
+      const syncGroupId =
+        sourceBlk.syncGroupId ||
+        `sync_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+
+      if (!sourceBlk.syncGroupId || sourceBlk.type !== 'synced_block') {
+        updateBlock(sourcePageId, sourceBlockId, {
+          type: 'synced_block',
+          syncGroupId,
+        });
+      }
+
+      return addBlock(targetPageId, null, {
+        type: 'synced_block',
+        syncGroupId,
+        content: sourceBlk.content,
+        textAlign: sourceBlk.textAlign,
+      });
+    },
+    [addBlock, updateBlock]
+  );
+
+  const executeButtonAutomation = useCallback(
+    (
+      spec: ButtonAutomationSpec,
+      ctx: { pageId: string; rowId?: string }
+    ): { matched: boolean; executedCount: number; summary: string } => {
+      const pagesSnapshot = workspacePagesRef.current;
+      const currentPage = pagesSnapshot[ctx.pageId];
+      const currentDb = currentPage?.database;
+      const currentRow = ctx.rowId && currentDb ? currentDb.rows[ctx.rowId] : undefined;
+
+      const { matched, actionsToRun } = planButtonExecution(spec, {
+        row: currentRow,
+        page: currentPage,
+      });
+
+      const summaries: string[] = [];
+
+      for (const act of actionsToRun) {
+        if (act.kind === 'set_row_property' && ctx.rowId && currentDb) {
+          const targetProp =
+            currentDb.properties.find((p) => p.id === act.propId) ??
+            currentDb.properties.find(
+              (p) => p.name.toLowerCase() === act.propId.toLowerCase()
+            );
+          if (targetProp) {
+            let parsedVal: PropertyValue = act.value;
+            if (targetProp.type === 'checkbox') {
+              parsedVal =
+                typeof act.value === 'boolean'
+                  ? act.value
+                  : String(act.value).toLowerCase() === 'true';
+            } else if (targetProp.type === 'number') {
+              parsedVal = Number(act.value ?? 0);
+            }
+            updateDatabaseRow(ctx.pageId, ctx.rowId, targetProp.id, parsedVal);
+            summaries.push(`${targetProp.name} → ${String(parsedVal)}`);
+          }
+        } else if (act.kind === 'append_block_to_page') {
+          const rendered = interpolateButtonTemplate(act.template || spec.label, {
+            row: currentRow,
+            database: currentDb,
+            page: currentPage,
+          });
+          if (act.targetPageId === 'daily_today') {
+            appendToDailyNote(
+              formatDailyDateKey(new Date()),
+              rendered,
+              (act.blockType ?? 'todo') === 'todo'
+            );
+            summaries.push("Logged to Today's Note");
+          } else {
+            const destPageId =
+              !act.targetPageId || act.targetPageId === 'self'
+                ? ctx.pageId
+                : pagesSnapshot[act.targetPageId]
+                  ? act.targetPageId
+                  : ctx.pageId;
+            const bType = act.blockType || 'todo';
+            addBlock(destPageId, null, {
+              type: bType,
+              content: rendered,
+              checked: bType === 'todo' ? false : undefined,
+            });
+            summaries.push(`Appended ${bType} block`);
+          }
+        } else if (act.kind === 'add_database_row') {
+          const destPageId =
+            act.targetDatabasePageId && pagesSnapshot[act.targetDatabasePageId]?.database
+              ? act.targetDatabasePageId
+              : ctx.pageId;
+          const destDb = pagesSnapshot[destPageId]?.database;
+          if (destDb) {
+            const titleCol =
+              destDb.properties.find((p) => p.type === 'title') ?? destDb.properties[0];
+            const statusCol = destDb.properties.find(
+              (p) => p.type === 'status' || p.type === 'select'
+            );
+            const rendered = interpolateButtonTemplate(act.initialTitle || 'Automated item', {
+              row: currentRow,
+              database: currentDb,
+              page: currentPage,
+            });
+            addDatabaseRow(destPageId, {
+              ...(titleCol ? { [titleCol.id]: rendered } : {}),
+              ...(statusCol && act.statusValue ? { [statusCol.id]: act.statusValue } : {}),
+            });
+            summaries.push(`Added row to ${destDb.title}`);
+          }
+        } else if (act.kind === 'add_page_tag' && currentPage) {
+          const cleanedTag = act.tag.trim().toLowerCase();
+          if (cleanedTag) {
+            const merged = Array.from(new Set([...(currentPage.tags ?? []), cleanedTag]));
+            updatePageMeta(ctx.pageId, { tags: merged });
+            summaries.push(`Tagged #${cleanedTag}`);
+          }
+        }
+      }
+
+      return {
+        matched,
+        executedCount: actionsToRun.length,
+        summary:
+          summaries.length > 0
+            ? summaries.join(' · ')
+            : matched
+              ? 'Executed rule'
+              : 'Condition not met',
+      };
+    },
+    [addBlock, addDatabaseRow, appendToDailyNote, updateDatabaseRow, updatePageMeta]
+  );
+
+  const updatePageCanvasStrokes = useCallback(
+    (pageId: string, strokes: CanvasInkStroke[]) => {
+      const stamp = nextHlc();
+      mutatePage(
+        pageId,
+        (page, hlc) => ({
+          ...page,
+          canvasStrokes: strokes.map((s) => ({ ...s, hlc: s.hlc || stamp })),
+          updatedAt: Date.now(),
+          hlc,
+        }),
+        { coalesceUndo: true, label: 'Draw canvas ink' }
+      );
+    },
+    [mutatePage, nextHlc]
+  );
+
+  const bulkGenerateDatabaseRows = useCallback(
+    (pageId: string, count = 10000): number => {
+      const clampedCount = Math.max(1, Math.min(20000, count));
+      let added = 0;
+      mutatePage(
+        pageId,
+        (page, hlc) => {
+          if (!page.database) return page;
+          const db = page.database;
+          const existingOrdered = getOrderedRows(db);
+          const lastOrder =
+            existingOrdered.length > 0 ? existingOrdered[existingOrdered.length - 1].order : null;
+          const keys = generateSequentialOrderKeys(clampedCount, lastOrder);
+          const nextRows: Record<string, DatabaseRow> = { ...db.rows };
+          const titleProp = db.properties.find((p) => p.type === 'title') ?? db.properties[0];
+          const statusProp = db.properties.find((p) => p.type === 'status' || p.type === 'select');
+          const numProp = db.properties.find((p) => p.type === 'number');
+          const checkProp = db.properties.find((p) => p.type === 'checkbox');
+          const dateProp = db.properties.find((p) => p.type === 'date');
+          const statusChoices = statusProp?.options ?? ['Backlog', 'In Progress', 'Shipped'];
+          const prefix = Date.now().toString(36);
+
+          for (let i = 0; i < clampedCount; i += 1) {
+            const rowId = `row_bulk_${prefix}_${i}`;
+            const props: Record<string, PropertyValue> = {};
+            if (titleProp) {
+              props[titleProp.id] = `Benchmark Record #${existingOrdered.length + i + 1}`;
+            }
+            if (statusProp) {
+              props[statusProp.id] = statusChoices[i % statusChoices.length];
+            }
+            if (numProp) {
+              props[numProp.id] = ((i % 13) + 1) * 2;
+            }
+            if (checkProp) {
+              props[checkProp.id] = i % 3 === 0;
+            }
+            if (dateProp) {
+              const day = String((i % 28) + 1).padStart(2, '0');
+              props[dateProp.id] = `2026-12-${day}`;
+            }
+            nextRows[rowId] = {
+              id: rowId,
+              order: keys[i],
+              hlc,
+              properties: props,
+            };
+            added += 1;
+          }
+
+          return {
+            ...page,
+            database: {
+              ...db,
+              rows: nextRows,
+              hlc,
+            },
+            updatedAt: Date.now(),
+            hlc,
+          };
+        },
+        { label: `Generate ${clampedCount} benchmark rows` }
+      );
+      return added;
+    },
+    [mutatePage]
   );
 
   const linkUnlinkedMention = useCallback(
@@ -2454,6 +3121,9 @@ export function useWorkspaceEngine() {
     batchMoveBlocks,
     batchMoveBlocksToPage,
     replacePageBlocksFromMarkdown,
+    saveEncryptedPageSnapshot,
+    decryptPageSnapshot,
+    restoreFullPageSnapshot,
     addDatabaseRow,
     updateDatabaseRow,
     deleteDatabaseRow,
@@ -2471,7 +3141,14 @@ export function useWorkspaceEngine() {
     attachInlineDatabase,
     movePageToParent,
     convertPageToDatabase,
+    openOrCreateDailyNote,
+    appendToDailyNote,
     quickCaptureToInbox,
+    createTypedObjectPage,
+    createSyncedBlockMirror,
+    executeButtonAutomation,
+    updatePageCanvasStrokes,
+    bulkGenerateDatabaseRows,
     linkUnlinkedMention,
     linkAllUnlinkedMentions,
     importPagesBatch,

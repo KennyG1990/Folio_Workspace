@@ -12,9 +12,108 @@ export type BlockType =
   | 'code'
   | 'divider'
   | 'image'
-  | 'database';
+  | 'database'
+  | 'button'
+  | 'synced_block'
+  | 'columns'
+  | 'sketch';
 
 export type BlockColor = 'default' | 'gray' | 'amber' | 'blue' | 'green' | 'rose';
+
+export type TextAlignment = 'left' | 'center' | 'right';
+
+export interface BlockColumnItem {
+  id: string;
+  title?: string;
+  content: string;
+  widthPct?: number;
+}
+
+export interface CanvasInkPoint {
+  x: number;
+  y: number;
+}
+
+export interface CanvasInkStroke {
+  id: string;
+  points: CanvasInkPoint[];
+  color: string;
+  width: number;
+  hlc: string;
+  deleted?: boolean;
+}
+
+export type RollupAggregationType =
+  | 'count'
+  | 'sum'
+  | 'avg'
+  | 'min'
+  | 'max'
+  | 'percent_checked'
+  | 'list_titles';
+
+export type ButtonConditionOperator =
+  | 'always'
+  | 'equals'
+  | 'not_equals'
+  | 'greater_than'
+  | 'less_than'
+  | 'is_checked'
+  | 'is_unchecked';
+
+export interface ButtonAutomationCondition {
+  operator: ButtonConditionOperator;
+  propId?: string;
+  value?: string | number | boolean;
+}
+
+export type ButtonAutomationAction =
+  | {
+      kind: 'set_row_property';
+      propId: string;
+      value: string | number | boolean;
+    }
+  | {
+      kind: 'append_block_to_page';
+      targetPageId?: string | 'daily_today' | 'self';
+      blockType?: 'paragraph' | 'todo' | 'callout' | 'bulleted_list';
+      template: string;
+    }
+  | {
+      kind: 'add_database_row';
+      targetDatabasePageId?: string;
+      initialTitle: string;
+      statusValue?: string;
+    }
+  | {
+      kind: 'add_page_tag';
+      tag: string;
+    };
+
+export interface ButtonAutomationSpec {
+  label: string;
+  style?: 'primary' | 'neutral' | 'emerald' | 'amber';
+  condition?: ButtonAutomationCondition;
+  actions: ButtonAutomationAction[];
+  elseActions?: ButtonAutomationAction[];
+}
+
+export type ObjectTypeId =
+  | 'page'
+  | 'daily_note'
+  | 'person'
+  | 'meeting'
+  | 'project'
+  | 'decision'
+  | 'research';
+
+export interface ScopedShareConfig {
+  scopeMode: 'full_page' | 'database_view_only' | 'blocks_only';
+  allowedPropertyIds?: string[];
+  statusFilter?: string;
+  searchQuery?: string;
+  includeTags?: boolean;
+}
 
 export interface SpatialBox {
   x: number;
@@ -30,6 +129,7 @@ export interface CanvasEdge {
   fromId: string;
   toId: string;
   label?: string;
+  routing?: 'curved' | 'orthogonal';
 }
 
 export interface CanvasViewport {
@@ -60,6 +160,12 @@ export interface NotionBlock {
   imageUrl?: string;
   indent?: number;
   bgColor?: BlockColor;
+  textAlign?: TextAlignment;
+  columns?: BlockColumnItem[];
+  syncGroupId?: string;
+  buttonConfig?: ButtonAutomationSpec;
+  sketchStrokes?: CanvasInkStroke[];
+  sketchHeight?: number;
   databaseId?: string;
   canvas?: SpatialBox;
   order: string;
@@ -77,7 +183,10 @@ export type DatabasePropertyType =
   | 'number'
   | 'url'
   | 'person'
-  | 'formula';
+  | 'formula'
+  | 'relation'
+  | 'rollup'
+  | 'button';
 
 export interface DatabaseProperty {
   id: string;
@@ -86,6 +195,12 @@ export interface DatabaseProperty {
   options?: string[];
   formula?: string;
   format?: 'number' | 'currency' | 'percent';
+  relationDatabasePageId?: string;
+  rollupRelationPropId?: string;
+  rollupTargetPropId?: string;
+  rollupAggregation?: RollupAggregationType;
+  buttonConfig?: ButtonAutomationSpec;
+  sensitive?: boolean;
   width?: number;
 }
 
@@ -174,13 +289,19 @@ export interface NotionPage {
   cover?: string | null;
   parentId: string | null;
   pageType: 'page' | 'database';
+  objectType?: ObjectTypeId;
+  objectProperties?: Record<string, PropertyValue>;
+  dailyDate?: string;
   canvasMode?: 'document' | 'canvas';
   canvasViewport?: CanvasViewport;
   canvasEdges?: CanvasEdge[];
+  canvasStrokes?: CanvasInkStroke[];
   isFavorite: boolean;
   isTrashed: boolean;
+  isReadOnly?: boolean;
   trashedAt?: number | null;
   mcpExposed: boolean;
+  mcpConsentHlc?: string;
   tags: string[];
   style: PageStyle;
   blocks: Record<string, NotionBlock>;
@@ -1019,6 +1140,14 @@ export interface PageVersionSnapshotRecord {
   authorName: string;
   reason: string;
   contentHash: string;
+  snapshotMode: 'encrypted_full' | 'plaintext_markdown';
+  triggerKind: 'auto' | 'manual' | 'pre_restore' | 'pre_trash';
+  encryptedPayload?: string | null;
+  payloadIv?: string | null;
+  keyVersion?: number;
+  pageType?: 'page' | 'database';
+  blockCount?: number;
+  rowCount?: number;
   createdAt: string;
 }
 

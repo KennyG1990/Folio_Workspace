@@ -37,16 +37,22 @@ export function tokenizeQuery(raw: string): string[] {
     .filter((t) => t.length >= 2);
 }
 
+export interface EncryptedSearchIndex {
+  docs: IndexedPageDoc[];
+  allTags: string[];
+  postings: Map<string, number[]>;
+}
+
 /**
  * Builds a purely client-side in-memory inverted search index over decrypted NotionPage records.
  * Zero plaintext is ever sent to the server — ideal for E2EE workspaces.
+ * Uses a token -> posting-list map so multi-thousand-page / 10k-row searches narrow candidates
+ * in sub-millisecond time before snippet extraction.
  */
-export function buildEncryptedSearchIndex(pages: Record<string, NotionPage>): {
-  docs: IndexedPageDoc[];
-  allTags: string[];
-} {
+export function buildEncryptedSearchIndex(pages: Record<string, NotionPage>): EncryptedSearchIndex {
   const docs: IndexedPageDoc[] = [];
   const tagSet = new Set<string>();
+  const postings = new Map<string, number[]>();
 
   for (const page of Object.values(pages)) {
     if (page.isTrashed) continue;
@@ -58,9 +64,24 @@ export function buildEncryptedSearchIndex(pages: Record<string, NotionPage>): {
     }
 
     const blocksText: Array<{ text: string; lower: string }> = [];
+    if (page.objectType && page.objectType !== 'page') {
+      const objVals = Object.values(page.objectProperties || {})
+        .map((v) => String(v ?? ''))
+        .filter(Boolean)
+        .join(' · ');
+      const metaText = [page.objectType, page.dailyDate || '', objVals].filter(Boolean).join(' · ');
+      if (metaText) {
+        blocksText.push({ text: metaText, lower: metaText.toLowerCase() });
+      }
+    }
+
     for (const blk of Object.values(page.blocks || {})) {
       if (blk.deleted) continue;
-      const combined = [blk.content || '', blk.toggleBody || ''].filter(Boolean).join(' ').trim();
+      const colText = (blk.columns || [])
+        .map((c) => [c.title || '', c.content || ''].filter(Boolean).join(' '))
+        .filter(Boolean)
+        .join(' · ');
+      const combined = [blk.content || '', blk.toggleBody || '', colText].filter(Boolean).join(' ').trim();
       if (combined) {
         blocksText.push({ text: combined, lower: combined.toLowerCase() });
         // Also extract inline #tags from block text
@@ -101,12 +122,23 @@ export function buildEncryptedSearchIndex(pages: Record<string, NotionPage>): {
       for (const tok of tokenizeQuery(d.lower)) tokens.add(tok);
     }
 
+    const docIdx = docs.length;
     docs.push({ page, titleLower, tagsLower, blocksText, dbText, tokens });
+
+    for (const tok of tokens) {
+      let list = postings.get(tok);
+      if (!list) {
+        list = [];
+        postings.set(tok, list);
+      }
+      list.push(docIdx);
+    }
   }
 
   return {
     docs,
     allTags: Array.from(tagSet).sort((a, b) => a.localeCompare(b)),
+    postings,
   };
 }
 
@@ -124,7 +156,7 @@ function extractSnippet(text: string, needle: string, maxLen = 128): string {
 }
 
 export function searchEncryptedIndex(
-  index: { docs: IndexedPageDoc[]; allTags: string[] },
+  index: { docs: IndexedPageDoc[]; allTags: string[]; postings?: Map<string, number[]> },
   rawQuery: string,
   filters: SearchFilterOptions = {}
 ): EncryptedSearchHit[] {
@@ -134,7 +166,37 @@ export function searchEncryptedIndex(
 
   const hits: EncryptedSearchHit[] = [];
 
-  for (const doc of index.docs) {
+  // Fast posting-list candidate narrowing when exact/prefix token matches exist
+  let candidateDocIndices: Iterable<number>;
+  if (q && terms.length > 0 && index.postings) {
+    const candidateSet = new Set<number>();
+    let anyPrefixScanNeeded = false;
+    for (const term of terms) {
+      const exactList = index.postings.get(term);
+      if (exactList) {
+        for (const idx of exactList) candidateSet.add(idx);
+      }
+      // Support prefix/substring hits on inverted token keys without scanning every document body
+      for (const [tok, list] of index.postings.entries()) {
+        if (tok !== term && tok.includes(term)) {
+          for (const idx of list) candidateSet.add(idx);
+        }
+      }
+      if (candidateSet.size === 0) {
+        anyPrefixScanNeeded = true;
+      }
+    }
+    candidateDocIndices =
+      anyPrefixScanNeeded && candidateSet.size === 0
+        ? index.docs.map((_, i) => i)
+        : candidateSet;
+  } else {
+    candidateDocIndices = index.docs.map((_, i) => i);
+  }
+
+  for (const docIdx of candidateDocIndices) {
+    const doc = index.docs[docIdx];
+    if (!doc) continue;
     if (filters.type && filters.type !== 'all' && doc.page.pageType !== filters.type) {
       continue;
     }

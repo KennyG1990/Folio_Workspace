@@ -27,6 +27,9 @@ import { PublicPublishModal } from './components/PublicPublishModal';
 import { PublicSnapshotViewer } from './components/PublicSnapshotViewer';
 import { CanvasView } from './components/CanvasView';
 import { AuthScreen } from './components/AuthScreen';
+import { DailyNotesView } from './components/DailyNotesView';
+import { TypedObjectsView } from './components/TypedObjectsView';
+import { OfflineIndicator } from './components/PWAInstallBanner';
 import { Columns2, X } from 'lucide-react';
 import { getOrderedBlocks } from './lib/crdt';
 import { markdownToBlocks, pageToMarkdown } from './lib/markdown';
@@ -48,6 +51,8 @@ export default function App() {
   );
   const [activeView, setActiveView] = useState<
     | 'page'
+    | 'daily-notes'
+    | 'typed-objects'
     | 'knowledge-graph'
     | 'llm-wiki'
     | 'notebooklm'
@@ -63,6 +68,7 @@ export default function App() {
   const [editorMode, setEditorMode] = useState<'blocks' | 'markdown'>('blocks');
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchModalMode, setSearchModalMode] = useState<'search' | 'help'>('search');
+  const [searchInitialTag, setSearchInitialTag] = useState<string | null>(null);
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -204,10 +210,12 @@ export default function App() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setSearchModalMode('search');
+        setSearchInitialTag(null);
         setSearchOpen((v) => !v);
       } else if ((e.metaKey || e.ctrlKey) && e.key === '/') {
         e.preventDefault();
         setSearchModalMode('help');
+        setSearchInitialTag(null);
         setSearchOpen(true);
       } else if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
         e.preventDefault();
@@ -425,6 +433,17 @@ export default function App() {
         if (activePage) setPublishOpen(true);
         return;
       }
+      case 'readonly': {
+        if (!activePage) return;
+        const nextReadOnly = !activePage.isReadOnly;
+        engine.updatePageMeta(activePage.id, { isReadOnly: nextReadOnly });
+        showCommandToast(
+          nextReadOnly
+            ? `Locked "${activePage.title}" in read-only view`
+            : `Unlocked "${activePage.title}" for editing`
+        );
+        return;
+      }
       case 'undo': {
         if (engine.undo()) showCommandToast('Undid last workspace edit');
         else showCommandToast('Nothing to undo');
@@ -612,6 +631,8 @@ export default function App() {
           engine.setActivePageId(id);
           setActiveView('page');
         }}
+        onSelectDailyNotes={() => setActiveView('daily-notes')}
+        onSelectTypedObjects={() => setActiveView('typed-objects')}
         onSelectKnowledgeGraph={() => setActiveView('knowledge-graph')}
         onSelectLlmWiki={() => setActiveView('llm-wiki')}
         onSelectNotebookLm={() => setActiveView('notebooklm')}
@@ -638,6 +659,7 @@ export default function App() {
         }}
         onOpenSearch={() => {
           setSearchModalMode('search');
+          setSearchInitialTag(null);
           setSearchOpen(true);
         }}
         onOpenQuickCapture={() => setCaptureOpen(true)}
@@ -712,6 +734,17 @@ export default function App() {
           onToggleMcpExposed={() => {
             if (activePage) {
               engine.updatePageMeta(activePage.id, { mcpExposed: !activePage.mcpExposed });
+            }
+          }}
+          onToggleReadOnly={() => {
+            if (activePage) {
+              const nextReadOnly = !activePage.isReadOnly;
+              engine.updatePageMeta(activePage.id, { isReadOnly: nextReadOnly });
+              showCommandToast(
+                nextReadOnly
+                  ? `Locked "${activePage.title}" in read-only view`
+                  : `Unlocked "${activePage.title}" for editing`
+              );
             }
           }}
           onToggleDarkMode={() => setDarkMode((d) => !d)}
@@ -857,6 +890,36 @@ export default function App() {
                 setActiveView('enterprise-hub');
               }}
             />
+          ) : activeView === 'daily-notes' ? (
+            <DailyNotesView
+              pages={engine.workspace.pages}
+              onOpenOrCreateDailyNote={(dateKey) => {
+                const id = engine.openOrCreateDailyNote(dateKey);
+                engine.setActivePageId(id);
+                setActiveView('page');
+                return id;
+              }}
+              onAppendToDailyNote={(dateKey, text, asTodo) => {
+                const id = engine.appendToDailyNote(dateKey, text, asTodo);
+                showCommandToast(`Logged entry to Daily Note (${dateKey})`);
+                return id;
+              }}
+              onSelectPage={(pageId) => {
+                engine.setActivePageId(pageId);
+                setActiveView('page');
+              }}
+            />
+          ) : activeView === 'typed-objects' ? (
+            <TypedObjectsView
+              pages={engine.workspace.pages}
+              onSelectPage={(pageId) => {
+                engine.setActivePageId(pageId);
+                setActiveView('page');
+              }}
+              onCreateTypedObject={(objectType, title) =>
+                engine.createTypedObjectPage(objectType, title)
+              }
+            />
           ) : activePage ? (
             <div
               className={
@@ -869,6 +932,7 @@ export default function App() {
                 {activePage.canvasMode === 'canvas' ? (
                   <CanvasView
                     page={activePage}
+                    readOnly={Boolean(activePage.isReadOnly)}
                     onExitCanvas={() => engine.setPageCanvasMode(activePage.id, 'document')}
                     onAddBlock={(afterId, initial) => engine.addBlock(activePage.id, afterId, initial)}
                     onUpdateBlock={(blockId, patch) => engine.updateBlock(activePage.id, blockId, patch)}
@@ -906,6 +970,9 @@ export default function App() {
                         : undefined
                     }
                     onUpdateViewport={(vp) => engine.updatePageCanvasViewport(activePage.id, vp)}
+                    onUpdateCanvasStrokes={(strokes) =>
+                      engine.updatePageCanvasStrokes(activePage.id, strokes)
+                    }
                     onAddEdge={(fromId, toId, label) =>
                       engine.addCanvasEdge(activePage.id, fromId, toId, label)
                     }
@@ -953,10 +1020,23 @@ export default function App() {
                       setActiveView('page');
                     }}
                     onOpenInSplit={(pageId) => setSplitPageId(pageId)}
+                    onSelectTag={(tag) => {
+                      setSearchModalMode('search');
+                      setSearchInitialTag(tag);
+                      setSearchOpen(true);
+                    }}
+                    onCreateSyncedMirror={(sourceBlockId, targetPageId) =>
+                      engine.createSyncedBlockMirror(activePage.id, sourceBlockId, targetPageId)
+                    }
+                    onExecuteBlockButton={(spec) =>
+                      engine.executeButtonAutomation(spec, { pageId: activePage.id })
+                    }
                   >
                     {activePage.database && (
                       <DatabaseView
                         database={activePage.database}
+                        allPages={engine.workspace.pages}
+                        readOnly={Boolean(activePage.isReadOnly)}
                         onAddRow={(initialProps) => engine.addDatabaseRow(activePage.id, initialProps)}
                         onUpdateRow={(rowId, propId, value) =>
                           engine.updateDatabaseRow(activePage.id, rowId, propId, value)
@@ -965,6 +1045,16 @@ export default function App() {
                         onAddProperty={(prop) => engine.addDatabaseProperty(activePage.id, prop)}
                         onUpdateDatabaseMeta={(patch) => engine.updateDatabaseMeta(activePage.id, patch)}
                         onImportCsv={(csvText) => engine.importCsvIntoDatabase(activePage.id, csvText)}
+                        onExecuteButton={(spec, rowId) =>
+                          engine.executeButtonAutomation(spec, { pageId: activePage.id, rowId })
+                        }
+                        onBulkGenerateRows={(count) =>
+                          engine.bulkGenerateDatabaseRows(activePage.id, count)
+                        }
+                        onNavigatePage={(pageId) => {
+                          engine.setActivePageId(pageId);
+                          setActiveView('page');
+                        }}
                       />
                     )}
                   </BlockEditor>
@@ -1038,10 +1128,23 @@ export default function App() {
                         engine.replacePageBlocksFromMarkdown(splitPage.id, md)
                       }
                       onNavigatePage={(pageId) => setSplitPageId(pageId)}
+                      onSelectTag={(tag) => {
+                        setSearchModalMode('search');
+                        setSearchInitialTag(tag);
+                        setSearchOpen(true);
+                      }}
+                      onCreateSyncedMirror={(sourceBlockId, targetPageId) =>
+                        engine.createSyncedBlockMirror(splitPage.id, sourceBlockId, targetPageId)
+                      }
+                      onExecuteBlockButton={(spec) =>
+                        engine.executeButtonAutomation(spec, { pageId: splitPage.id })
+                      }
                     >
                       {splitPage.database && (
                         <DatabaseView
                           database={splitPage.database}
+                          allPages={engine.workspace.pages}
+                          readOnly={Boolean(splitPage.isReadOnly)}
                           onAddRow={(initialProps) => engine.addDatabaseRow(splitPage.id, initialProps)}
                           onUpdateRow={(rowId, propId, value) =>
                             engine.updateDatabaseRow(splitPage.id, rowId, propId, value)
@@ -1050,6 +1153,13 @@ export default function App() {
                           onAddProperty={(prop) => engine.addDatabaseProperty(splitPage.id, prop)}
                           onUpdateDatabaseMeta={(patch) => engine.updateDatabaseMeta(splitPage.id, patch)}
                           onImportCsv={(csvText) => engine.importCsvIntoDatabase(splitPage.id, csvText)}
+                          onExecuteButton={(spec, rowId) =>
+                            engine.executeButtonAutomation(spec, { pageId: splitPage.id, rowId })
+                          }
+                          onBulkGenerateRows={(count) =>
+                            engine.bulkGenerateDatabaseRows(splitPage.id, count)
+                          }
+                          onNavigatePage={(pageId) => setSplitPageId(pageId)}
                         />
                       )}
                     </BlockEditor>
@@ -1087,9 +1197,13 @@ export default function App() {
       <QuickSearchModal
         isOpen={searchOpen}
         initialMode={searchModalMode}
+        initialTag={searchInitialTag}
         pages={engine.workspace.pages}
         activePage={activePage}
-        onClose={() => setSearchOpen(false)}
+        onClose={() => {
+          setSearchOpen(false);
+          setSearchInitialTag(null);
+        }}
         onSelectPage={(id) => {
           engine.setActivePageId(id);
           setActiveView('page');
@@ -1117,7 +1231,9 @@ export default function App() {
       <QuickCaptureModal
         isOpen={captureOpen}
         onClose={() => setCaptureOpen(false)}
-        onCapture={(text, mode) => engine.quickCaptureToInbox(text, mode)}
+        onCapture={(text, mode, destination) =>
+          engine.quickCaptureToInbox(text, mode, destination)
+        }
         onOpenInbox={(inboxId) => {
           engine.setActivePageId(inboxId);
           setActiveView('page');
@@ -1127,6 +1243,7 @@ export default function App() {
       <PublicPublishModal
         isOpen={publishOpen}
         page={activePage}
+        allPages={engine.workspace.pages}
         onClose={() => setPublishOpen(false)}
         onOpenPreviewHash={(fragment) => {
           window.location.hash = fragment;
@@ -1172,6 +1289,12 @@ export default function App() {
         page={activePage}
         authorName={engine.displayName}
         onClose={() => setHistoryOpen(false)}
+        onSaveEncryptedSnapshot={engine.saveEncryptedPageSnapshot}
+        onDecryptSnapshot={engine.decryptPageSnapshot}
+        onRestoreFullPage={async (pageId, restoredPage) => {
+          await engine.restoreFullPageSnapshot(pageId, restoredPage);
+          showCommandToast(`Restored full page snapshot for "${restoredPage.title || activePage?.title || 'Untitled'}"`);
+        }}
         onRestoreMarkdown={(md) => {
           if (activePage) engine.replacePageBlocksFromMarkdown(activePage.id, md);
         }}
@@ -1182,6 +1305,8 @@ export default function App() {
         onClose={() => setOnboardingOpen(false)}
         onNavigate={handleGuideNavigate}
       />
+
+      <OfflineIndicator simulatedOffline={engine.isOfflineSimulated} />
 
       {commandToast && (
         <div

@@ -479,18 +479,28 @@ export async function processDueScheduledJobs(
 }
 
 // ---------------------------------------------------------------------------
-// 3. PAGE VERSION HISTORY & POINT-IN-TIME SNAPSHOTS
+// 3. PAGE VERSION HISTORY & POINT-IN-TIME SNAPSHOTS (Encrypted Full-Page + Legacy)
 // ---------------------------------------------------------------------------
-export async function listPageVersions(
-  prisma: PrismaClient,
-  pageId: string
-): Promise<PageVersionSnapshotRecord[]> {
-  const rows = await prisma.pageVersionSnapshot.findMany({
-    where: { pageId },
-    orderBy: { createdAt: 'desc' },
-    take: 40,
-  });
-  return rows.map((r) => ({
+function mapVersionSnapshotRow(r: {
+  id: string;
+  pageId: string;
+  title: string;
+  icon: string;
+  markdown: string;
+  authorName: string;
+  reason: string;
+  contentHash: string;
+  snapshotMode: string;
+  triggerKind: string;
+  encryptedPayload: string | null;
+  payloadIv: string | null;
+  keyVersion: number;
+  pageType: string;
+  blockCount: number;
+  rowCount: number;
+  createdAt: Date;
+}): PageVersionSnapshotRecord {
+  return {
     id: r.id,
     pageId: r.pageId,
     title: r.title,
@@ -499,69 +509,127 @@ export async function listPageVersions(
     authorName: r.authorName,
     reason: r.reason,
     contentHash: r.contentHash,
+    snapshotMode:
+      r.snapshotMode === 'encrypted_full' ? 'encrypted_full' : 'plaintext_markdown',
+    triggerKind: (['auto', 'manual', 'pre_restore', 'pre_trash'].includes(r.triggerKind)
+      ? r.triggerKind
+      : 'manual') as PageVersionSnapshotRecord['triggerKind'],
+    encryptedPayload: r.encryptedPayload,
+    payloadIv: r.payloadIv,
+    keyVersion: r.keyVersion,
+    pageType: r.pageType === 'database' ? 'database' : 'page',
+    blockCount: r.blockCount,
+    rowCount: r.rowCount,
     createdAt: r.createdAt.toISOString(),
-  }));
+  };
+}
+
+export async function listPageVersions(
+  prisma: PrismaClient,
+  pageId: string
+): Promise<PageVersionSnapshotRecord[]> {
+  const rows = await prisma.pageVersionSnapshot.findMany({
+    where: { pageId },
+    orderBy: { createdAt: 'desc' },
+    take: 60,
+  });
+  return rows.map(mapVersionSnapshotRow);
 }
 
 export async function savePageVersionSnapshot(
   prisma: PrismaClient,
   input: {
     pageId: string;
-    title: string;
+    title?: string;
     icon?: string;
-    markdown: string;
+    markdown?: string;
     authorName?: string;
     reason?: string;
+    snapshotMode?: 'encrypted_full' | 'plaintext_markdown';
+    triggerKind?: 'auto' | 'manual' | 'pre_restore' | 'pre_trash';
+    encryptedPayload?: string | null;
+    payloadIv?: string | null;
+    keyVersion?: number;
+    contentHash?: string;
+    pageType?: 'page' | 'database';
+    blockCount?: number;
+    rowCount?: number;
   }
 ): Promise<{ snapshot: PageVersionSnapshotRecord; deduplicated: boolean }> {
-  const contentHash = sha256Hex(`${input.title}\n---\n${input.markdown}`);
+  const snapshotMode = input.snapshotMode === 'encrypted_full' ? 'encrypted_full' : 'plaintext_markdown';
+  const triggerKind = input.triggerKind ?? 'manual';
+
+  // For encrypted_full snapshots, never store private plaintext title or markdown on the server.
+  const safeTitle = snapshotMode === 'encrypted_full' ? 'Encrypted Page Snapshot' : input.title || 'Untitled';
+  const safeMarkdown = snapshotMode === 'encrypted_full' ? '' : input.markdown || '';
+  const contentHash =
+    input.contentHash && /^[a-f0-9]{16,64}$/i.test(input.contentHash)
+      ? input.contentHash.toLowerCase()
+      : sha256Hex(
+          snapshotMode === 'encrypted_full'
+            ? `${input.payloadIv || ''}:${input.encryptedPayload || ''}`
+            : `${safeTitle}\n---\n${safeMarkdown}`
+        );
+
   const latest = await prisma.pageVersionSnapshot.findFirst({
     where: { pageId: input.pageId },
     orderBy: { createdAt: 'desc' },
   });
 
-  if (latest && latest.contentHash === contentHash) {
+  if (latest && latest.contentHash === contentHash && latest.snapshotMode === snapshotMode) {
     return {
       deduplicated: true,
-      snapshot: {
-        id: latest.id,
-        pageId: latest.pageId,
-        title: latest.title,
-        icon: latest.icon,
-        markdown: latest.markdown,
-        authorName: latest.authorName,
-        reason: latest.reason,
-        contentHash: latest.contentHash,
-        createdAt: latest.createdAt.toISOString(),
-      },
+      snapshot: mapVersionSnapshotRow(latest),
     };
   }
 
   const created = await prisma.pageVersionSnapshot.create({
     data: {
       pageId: input.pageId,
-      title: input.title || 'Untitled',
+      title: safeTitle,
       icon: input.icon || '📄',
-      markdown: input.markdown,
+      markdown: safeMarkdown,
       authorName: (input.authorName || 'Workspace Author').slice(0, 60),
-      reason: (input.reason || 'Manual checkpoint').slice(0, 120),
+      reason: (
+        input.reason ||
+        (triggerKind === 'auto'
+          ? 'Automatic checkpoint'
+          : triggerKind === 'pre_restore'
+            ? 'Safety snapshot before restore'
+            : triggerKind === 'pre_trash'
+              ? 'Safety snapshot before trash'
+              : 'Manual checkpoint')
+      ).slice(0, 120),
       contentHash,
+      snapshotMode,
+      triggerKind,
+      encryptedPayload: snapshotMode === 'encrypted_full' ? input.encryptedPayload || null : null,
+      payloadIv: snapshotMode === 'encrypted_full' ? input.payloadIv || null : null,
+      keyVersion: input.keyVersion ?? 1,
+      pageType: input.pageType === 'database' ? 'database' : 'page',
+      blockCount: Math.max(0, Math.floor(input.blockCount ?? 0)),
+      rowCount: Math.max(0, Math.floor(input.rowCount ?? 0)),
     },
   });
 
+  // Cap automatic checkpoints at 50 per page while preserving manual/pre_restore/pre_trash checkpoints
+  if (triggerKind === 'auto') {
+    const excessAutos = await prisma.pageVersionSnapshot.findMany({
+      where: { pageId: input.pageId, triggerKind: 'auto' },
+      orderBy: { createdAt: 'desc' },
+      skip: 50,
+      select: { id: true },
+    });
+    if (excessAutos.length > 0) {
+      await prisma.pageVersionSnapshot.deleteMany({
+        where: { id: { in: excessAutos.map((r) => r.id) } },
+      });
+    }
+  }
+
   return {
     deduplicated: false,
-    snapshot: {
-      id: created.id,
-      pageId: created.pageId,
-      title: created.title,
-      icon: created.icon,
-      markdown: created.markdown,
-      authorName: created.authorName,
-      reason: created.reason,
-      contentHash: created.contentHash,
-      createdAt: created.createdAt.toISOString(),
-    },
+    snapshot: mapVersionSnapshotRow(created),
   };
 }
 

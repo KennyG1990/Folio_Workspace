@@ -3,6 +3,7 @@ import {
   BookMarked,
   BookOpen,
   Bot,
+  CalendarDays,
   Columns2,
   Copy,
   Download,
@@ -12,6 +13,7 @@ import {
   History,
   KeyRound,
   LayoutGrid,
+  Lock,
   LogIn,
   LogOut,
   Moon,
@@ -19,6 +21,7 @@ import {
   Network,
   PanelLeft,
   Redo2,
+  Shapes,
   Shield,
   Sliders,
   Sparkles,
@@ -28,6 +31,7 @@ import {
   Terminal,
   Trash2,
   Undo2,
+  Unlock,
   Upload,
   Users,
 } from 'lucide-react';
@@ -39,6 +43,8 @@ interface TopBarProps {
   pages: Record<string, NotionPage>;
   activeView:
     | 'page'
+    | 'daily-notes'
+    | 'typed-objects'
     | 'knowledge-graph'
     | 'llm-wiki'
     | 'notebooklm'
@@ -79,6 +85,7 @@ interface TopBarProps {
   onToggleFavorite: () => void;
   onUpdateStyle: (style: PageStyle) => void;
   onToggleMcpExposed: () => void;
+  onToggleReadOnly?: () => void;
   onToggleDarkMode: () => void;
   onDuplicatePage: () => void;
   onTrashPage: () => void;
@@ -119,6 +126,7 @@ export function TopBar({
   onToggleFavorite,
   onUpdateStyle,
   onToggleMcpExposed,
+  onToggleReadOnly,
   onToggleDarkMode,
   onDuplicatePage,
   onTrashPage,
@@ -231,6 +239,16 @@ export function TopBar({
           <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
             <Terminal className="h-4 w-4 text-[#D9730D]" />
             <span>API &amp; MCP Registry</span>
+          </div>
+        ) : activeView === 'daily-notes' ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <CalendarDays className="h-4 w-4 text-[#2383E2]" />
+            <span>Daily Notes &amp; Timeline</span>
+          </div>
+        ) : activeView === 'typed-objects' ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <Shapes className="h-4 w-4 text-[#0F7B6C] dark:text-[#4DAB9A]" />
+            <span>Typed Objects &amp; Schemas</span>
           </div>
         ) : (
           <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1 text-[13.5px]">
@@ -430,6 +448,34 @@ export function TopBar({
               <History className="h-3.5 w-3.5" />
               <span className="hidden xl:inline">History</span>
             </button>
+
+            {onToggleReadOnly && (
+              <button
+                type="button"
+                data-testid="topbar-readonly-toggle"
+                onClick={onToggleReadOnly}
+                aria-pressed={Boolean(page.isReadOnly)}
+                aria-label={page.isReadOnly ? 'Unlock page for editing' : 'Switch to read-only view'}
+                title={page.isReadOnly ? 'Unlock page for editing (/lock)' : 'Read-only view mode (/lock)'}
+                className={`flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  page.isReadOnly
+                    ? 'border-amber-600/35 bg-amber-500/12 text-amber-800 hover:bg-amber-500/18 dark:border-amber-400/35 dark:bg-amber-500/15 dark:text-amber-300'
+                    : 'border-black/[0.09] text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:border-white/[0.12] dark:text-[#B4B3AE] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]'
+                }`}
+              >
+                {page.isReadOnly ? (
+                  <>
+                    <Lock className="h-3.5 w-3.5" />
+                    <span className="hidden md:inline">Read-Only</span>
+                  </>
+                ) : (
+                  <>
+                    <Unlock className="h-3.5 w-3.5" />
+                    <span className="hidden xl:inline">Lock</span>
+                  </>
+                )}
+              </button>
+            )}
 
             <div
               role="tablist"
@@ -740,6 +786,30 @@ export function TopBar({
                   />
                 </label>
 
+                {onToggleReadOnly && (
+                  <label className="flex cursor-pointer items-start justify-between gap-2 rounded px-2 py-1.5 text-xs text-[#37352F] hover:bg-black/[0.04] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]">
+                    <span className="flex items-start gap-1.5">
+                      <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                      <span className="flex flex-col">
+                        <span>Read-only mode</span>
+                        <span className="text-[10.5px] leading-snug text-[#787774] dark:text-[#9B9A97]">
+                          Disables block, table &amp; canvas editing controls
+                        </span>
+                      </span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      data-testid="menu-readonly-toggle"
+                      checked={Boolean(page.isReadOnly)}
+                      onChange={() => {
+                        onToggleReadOnly();
+                        setMenuOpen(false);
+                      }}
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[#2383E2]"
+                    />
+                  </label>
+                )}
+
                 <label className="flex cursor-pointer items-start justify-between gap-2 rounded px-2 py-1.5 text-xs text-[#37352F] hover:bg-black/[0.04] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]">
                   <span className="flex items-start gap-1.5">
                     <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#787774]" />
@@ -771,14 +841,16 @@ export function TopBar({
                   <Download className="h-3.5 w-3.5" />
                   Export as Markdown (.md)
                 </button>
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
-                >
-                  <Upload className="h-3.5 w-3.5" />
-                  Import Markdown file
-                </button>
+                {!page.isReadOnly && (
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    Import Markdown file
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {

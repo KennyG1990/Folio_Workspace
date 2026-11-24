@@ -1,12 +1,16 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
   Clock,
+  Download,
+  FileCheck2,
   HardDrive,
   Play,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
+  Upload,
   Webhook,
   X,
 } from 'lucide-react';
@@ -33,6 +37,18 @@ export const EnterpriseQueuePanel: React.FC<EnterpriseQueuePanelProps> = ({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [retainDaily, setRetainDaily] = useState(7);
   const [retainWeekly, setRetainWeekly] = useState(4);
+  const [pendingBundle, setPendingBundle] = useState<Record<string, unknown> | null>(null);
+  const [verifiedReport, setVerifiedReport] = useState<{
+    format: string;
+    schemaVersion: number;
+    exportedAt: string;
+    verifiedSha256: string;
+    includesVaultMetadata: boolean;
+    excludesSecrets: boolean;
+    tableCounts: Record<string, number>;
+    totalRows: number;
+  } | null>(null);
+  const bundleFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadAll = async () => {
     setLoading(true);
@@ -168,6 +184,86 @@ export const EnterpriseQueuePanel: React.FC<EnterpriseQueuePanelProps> = ({
         setBackups(data.backups || []);
         setNotice(`Backup retention applied: kept ${data.kept}, pruned ${data.pruned} old snapshot(s).`);
       }
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleDownloadPortableBundle = async () => {
+    setBusyKey('bak:export');
+    try {
+      const res = await fetch('/api/storage/export');
+      const data = await res.json();
+      if (!res.ok || !data.bundle) {
+        setNotice(data.error || 'Failed to export encrypted portable backup.');
+        return;
+      }
+      const bundle = data.bundle;
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `folio-portable-v2-${new Date().toISOString().slice(0, 10)}-${String(bundle.sha256 || '').slice(0, 8)}.folio.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setNotice(
+        `Exported portable v2 encrypted backup (SHA-256 ${String(bundle.sha256 || '').slice(0, 12)}…) with manifest and vault metadata.`
+      );
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleVerifyUploadedBundle = async (file: File) => {
+    setBusyKey('bak:verify');
+    setVerifiedReport(null);
+    setPendingBundle(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      const res = await fetch('/api/storage/verify-bundle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bundle: parsed }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.report) {
+        setNotice(`Backup verification failed: ${data.error || 'Invalid or tampered bundle.'}`);
+        return;
+      }
+      setPendingBundle(parsed);
+      setVerifiedReport(data.report);
+      setNotice(
+        `Dry-run verified ${data.report.format}: ${data.report.totalRows} rows across tables · SHA-256 ${String(data.report.verifiedSha256).slice(0, 12)}…`
+      );
+    } catch {
+      setNotice('Could not parse backup file as JSON.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleRestoreVerifiedBundle = async () => {
+    if (!pendingBundle) return;
+    setBusyKey('bak:restore');
+    try {
+      const res = await fetch('/api/storage/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bundle: pendingBundle }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.result) {
+        setNotice(`Restore failed: ${data.error || 'Unable to apply backup bundle.'}`);
+        return;
+      }
+      setNotice(
+        `Atomically restored ${data.result.totalRestored} rows (${data.result.restoredRecords} E2EE records, ${data.result.restoredCounts?.pageVersionSnapshots ?? 0} page snapshots) · SHA-256 ${String(data.result.verifiedSha256).slice(0, 12)}…`
+      );
+      setPendingBundle(null);
+      setVerifiedReport(null);
+      onBoardChanged?.();
+      await loadAll();
     } finally {
       setBusyKey(null);
     }
@@ -381,6 +477,37 @@ export const EnterpriseQueuePanel: React.FC<EnterpriseQueuePanelProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              data-testid="backup-export-v2-btn"
+              disabled={busyKey === 'bak:export'}
+              onClick={() => void handleDownloadPortableBundle()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#E9E9E7] px-2.5 py-1.5 text-xs font-medium text-[#37352F] hover:bg-[#F7F6F3] dark:border-[#333] dark:text-[#E6E5E1] dark:hover:bg-[#252525]"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export Portable v2 (.json)
+            </button>
+            <input
+              ref={bundleFileInputRef}
+              type="file"
+              accept=".json,.enc"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void handleVerifyUploadedBundle(f);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              data-testid="backup-verify-upload-btn"
+              disabled={busyKey === 'bak:verify'}
+              onClick={() => bundleFileInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#E9E9E7] px-2.5 py-1.5 text-xs font-medium text-[#37352F] hover:bg-[#F7F6F3] dark:border-[#333] dark:text-[#E6E5E1] dark:hover:bg-[#252525]"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              Verify &amp; Restore File
+            </button>
+            <button
+              type="button"
               disabled={busyKey === 'bak:daily'}
               onClick={() => void handleCreateVerifiedBackup('daily')}
               className="rounded-md bg-[#37352F] px-2.5 py-1.5 text-xs font-medium text-white dark:bg-[#E6E5E1] dark:text-[#191919]"
@@ -417,6 +544,56 @@ export const EnterpriseQueuePanel: React.FC<EnterpriseQueuePanelProps> = ({
             </div>
           </div>
         </div>
+
+        {verifiedReport && (
+          <div
+            data-testid="backup-verified-manifest"
+            className="mt-3 rounded-md border border-[#0F7B6C]/30 bg-[#0F7B6C]/5 p-3 text-xs dark:border-[#4DAA95]/30 dark:bg-[#0F7B6C]/10"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-medium text-[#0F7B6C] dark:text-[#4DAA95]">
+                <FileCheck2 className="h-4 w-4" />
+                <span>
+                  Verified {verifiedReport.format} · {verifiedReport.totalRows} portable rows · SHA-256{' '}
+                  <code className="font-mono">{verifiedReport.verifiedSha256.slice(0, 14)}…</code>
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="backup-apply-restore-btn"
+                  disabled={busyKey === 'bak:restore'}
+                  onClick={() => void handleRestoreVerifiedBundle()}
+                  className="inline-flex items-center gap-1 rounded-md bg-[#0F7B6C] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#0c6659] disabled:opacity-50"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  {busyKey === 'bak:restore' ? 'Restoring...' : 'Apply Atomic Restore'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVerifiedReport(null);
+                    setPendingBundle(null);
+                  }}
+                  className="rounded px-2 py-1 text-xs text-[#787774] hover:bg-black/5"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+            <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[10.5px] text-[#5C5A54] dark:text-[#A3A29E]">
+              <span>Vault metadata: {verifiedReport.includesVaultMetadata ? 'included' : 'none'}</span>
+              <span>Server secrets: excluded</span>
+              {Object.entries(verifiedReport.tableCounts)
+                .filter(([, count]) => count > 0)
+                .map(([tbl, count]) => (
+                  <span key={tbl}>
+                    {tbl}: {count}
+                  </span>
+                ))}
+            </div>
+          </div>
+        )}
 
         <div className="mt-3 divide-y divide-[#E9E9E7] dark:divide-[#2F2F2F]">
           {backups.length === 0 ? (
