@@ -42,14 +42,14 @@ interface HomeContinuityViewProps {
   onOpenPage: (pageId: string, projectId?: string | null) => void;
   onOpenProjectsDirectory: () => void;
   onCreateProject: () => void;
-  onStartEmptyWorkspace: () => void;
-  onLoadSampleProjects: () => void;
-  onReviewProposal: (
+  onStartEmptyWorkspace?: () => void;
+  onLoadSampleProjects?: () => void;
+  onReviewProposal?: (
     proposal: ChangeProposalItem,
     decision: 'approve' | 'request_revision' | 'dismiss',
     reviewerNote?: string
   ) => Promise<ProposalReviewOutcome>;
-  onRefreshProposals: () => void;
+  onRefreshProposals?: () => void;
 }
 
 interface PersistedHomeTriageState {
@@ -246,6 +246,7 @@ export function HomeContinuityView({
     proposal: ChangeProposalItem,
     decision: 'approve' | 'request_revision' | 'dismiss'
   ) => {
+    if (!onReviewProposal) return;
     setBusyProposalId(proposal.id);
     try {
       const outcome = await onReviewProposal(
@@ -342,7 +343,7 @@ export function HomeContinuityView({
                 <Plus className="h-4 w-4" />
                 Create Project
               </button>
-              <button
+              {onLoadSampleProjects && <button
                 type="button"
                 data-testid="empty-load-samples-btn"
                 onClick={onLoadSampleProjects}
@@ -350,7 +351,7 @@ export function HomeContinuityView({
               >
                 <Sparkles className="h-3.5 w-3.5 text-[#2383E2]" />
                 Load Sample Projects (Explicit Demo Data)
-              </button>
+              </button>}
             </div>
           </div>
         </section>
@@ -457,14 +458,14 @@ export function HomeContinuityView({
                     </span>
                   </button>
                 )}
-                <button
+                {onRefreshProposals && <button
                   type="button"
                   onClick={onRefreshProposals}
                   className="inline-flex items-center gap-1 text-[#787774] whitespace-nowrap shrink-0 hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white"
                 >
                   <RefreshCw className="h-3 w-3" />
                   Refresh queue
-                </button>
+                </button>}
               </div>
             </div>
 
@@ -647,7 +648,7 @@ export function HomeContinuityView({
                             </div>
                           </div>
 
-                          <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                          {onReviewProposal && <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                             <input
                               type="text"
                               aria-label={`Review note for ${linkedProposal.title}`}
@@ -695,7 +696,7 @@ export function HomeContinuityView({
                                 Dismiss Proposal
                               </button>
                             </div>
-                          </div>
+                          </div>}
 
                           {feedback && (
                             <div
@@ -881,23 +882,23 @@ export function HomeContinuityView({
               Routine block saves and cursor sync are excluded from Home so you only review material project events.
             </span>
             <div className="flex flex-wrap items-center gap-3">
-              <button
+              {onStartEmptyWorkspace && <button
                 type="button"
                 data-testid="home-switch-empty-workspace-btn"
                 onClick={onStartEmptyWorkspace}
                 className="underline decoration-black/20 underline-offset-2 whitespace-nowrap shrink-0 hover:text-[#37352F] dark:decoration-white/20 dark:hover:text-white"
               >
                 Switch to Empty Workspace
-              </button>
-              <span aria-hidden="true">·</span>
-              <button
+              </button>}
+              {onStartEmptyWorkspace && onLoadSampleProjects && <span aria-hidden="true">·</span>}
+              {onLoadSampleProjects && <button
                 type="button"
                 data-testid="home-reload-samples-btn"
                 onClick={onLoadSampleProjects}
                 className="underline decoration-black/20 underline-offset-2 whitespace-nowrap shrink-0 hover:text-[#37352F] dark:decoration-white/20 dark:hover:text-white"
               >
                 Restore Sample Projects
-              </button>
+              </button>}
             </div>
           </footer>
         </div>
