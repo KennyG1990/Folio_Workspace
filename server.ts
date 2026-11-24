@@ -1013,16 +1013,17 @@ async function bootstrapServer() {
       let staleIgnored = 0;
 
       for (const p of parsed.data.pages) {
-        const existingConsent = await tx.agentIndexConsent.findUnique({
-          where: { pageId: p.id },
-        });
+        const [existingConsent, existingContentClock] = await Promise.all([
+          tx.agentIndexConsent.findUnique({ where: { pageId: p.id } }),
+          tx.agentIndexContentClock.findUnique({ where: { pageId: p.id } }),
+        ]);
 
         const decision = shouldAcceptIndexTransition(
           existingConsent
             ? {
                 mcpExposed: existingConsent.mcpExposed,
                 lastHlc: existingConsent.lastHlc,
-                lastContentHlc: existingConsent.lastContentHlc,
+                lastContentHlc: existingContentClock?.lastContentHlc ?? null,
               }
             : null,
           {
@@ -1067,7 +1068,6 @@ async function bootstrapServer() {
             update: {
               mcpExposed: true,
               lastHlc: decision.nextHlc,
-              lastContentHlc: decision.nextContentHlc,
               revokedAt: null,
             },
             create: {
@@ -1075,21 +1075,33 @@ async function bootstrapServer() {
               workspaceId: 'default',
               mcpExposed: true,
               lastHlc: decision.nextHlc,
-              lastContentHlc: decision.nextContentHlc,
               revokedAt: null,
             },
           });
+          if (decision.nextContentHlc) {
+            await tx.agentIndexContentClock.upsert({
+              where: { pageId: p.id },
+              update: { lastContentHlc: decision.nextContentHlc },
+              create: {
+                pageId: p.id,
+                workspaceId: 'default',
+                lastContentHlc: decision.nextContentHlc,
+              },
+            });
+          }
         } else {
           removedCount += 1;
           await tx.agentDocumentIndex.deleteMany({
             where: { id: p.id },
+          });
+          await tx.agentIndexContentClock.deleteMany({
+            where: { pageId: p.id },
           });
           await tx.agentIndexConsent.upsert({
             where: { pageId: p.id },
             update: {
               mcpExposed: false,
               lastHlc: decision.nextHlc,
-              lastContentHlc: null,
               revokedAt: new Date(),
             },
             create: {
@@ -1097,7 +1109,6 @@ async function bootstrapServer() {
               workspaceId: 'default',
               mcpExposed: false,
               lastHlc: decision.nextHlc,
-              lastContentHlc: null,
               revokedAt: new Date(),
             },
           });

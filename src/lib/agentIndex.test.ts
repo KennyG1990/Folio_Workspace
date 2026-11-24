@@ -79,18 +79,37 @@ describe('buildAgentIndexSyncPayload (Zero-Leak Client Serialization & Dedicated
     assert.equal('tags' in payload[0], false);
   });
 
-  it('emits ID-only removal record without consentHlc when a private page never had mcpConsentHlc', () => {
-    const neverExposed = wrapForbiddenContentProxy(
+  it('emits ID-only removal record without consentHlc when neither mcpConsentHlc nor hlc is set', () => {
+    const neverClocked = wrapForbiddenContentProxy(
       makePage({
         id: 'page_never_exposed',
         mcpExposed: false,
         isTrashed: false,
-        hlc: '0001700000099-0000-devA',
+        hlc: '',
       })
     );
 
-    const payload = buildAgentIndexSyncPayload([neverExposed]);
+    const payload = buildAgentIndexSyncPayload([neverClocked]);
     assert.deepEqual(payload, [{ id: 'page_never_exposed', mcpExposed: false }]);
+  });
+
+  it('satisfies Hetzner release.sh zero-leak gate for synthetic private and trashed records with hlc only', () => {
+    const clock = '1795459026000-0000-release';
+    const pages = {
+      private: { id: 'private', mcpExposed: false, hlc: clock, markdown: 'private test marker' },
+      trashed: {
+        id: 'trashed',
+        mcpExposed: true,
+        isTrashed: true,
+        hlc: clock,
+        title: 'trashed test marker',
+      },
+    } as unknown as Record<string, NotionPage>;
+
+    assert.deepEqual(buildAgentIndexSyncPayload(pages), [
+      { id: 'private', mcpExposed: false, consentHlc: clock },
+      { id: 'trashed', mcpExposed: false, consentHlc: clock },
+    ]);
   });
 
   it('emits ID-only removal record for trashed pages even if mcpExposed is true, without reading content', () => {

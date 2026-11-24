@@ -578,6 +578,7 @@ export function createInitialWorkspace(deviceId = 'seed'): WorkspaceState {
       isFavorite: false,
       isTrashed: false,
       mcpExposed: false,
+      mcpConsentHlc: nextHlc(),
       tags: ['Private', 'Zero-Knowledge'],
       style: { font: 'mono', smallText: false, fullWidth: false },
       order: pageOrder[4],
