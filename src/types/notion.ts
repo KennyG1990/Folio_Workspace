@@ -1681,10 +1681,122 @@ export interface McpPendingPageWriteRecord {
   createdAt: string;
 }
 
+// ---------------------------------------------------------------------------
+// Daily Workspace Switch Spec Types (Home, Project Continuity, Evidence, Proposals, Resume Brief)
+// ---------------------------------------------------------------------------
 
+export type ExternalAuthorityKind = 'folio' | 'github';
 
+export interface ExternalFieldAuthoritySpec {
+  field: string;
+  label: string;
+  authority: ExternalAuthorityKind;
+  sourceRef: string;
+  sourceUrl?: string;
+  lastValue: string;
+  lastObservedAt: string;
+  refreshStatus: 'ok' | 'disconnected' | 'failed';
+  errorSummary?: string;
+}
 
+export type EvidenceSourceKind =
+  | 'github_ci'
+  | 'deployment'
+  | 'runtime_check'
+  | 'folio_page'
+  | 'agent_audit';
 
+export interface EvidenceReferenceRecord {
+  id: string;
+  projectId: string;
+  claimKey: string;
+  claimLabel: string;
+  milestoneLabel?: string;
+  sourceKind: EvidenceSourceKind;
+  sourceLabel: string;
+  sourceId: string;
+  sourceUrl?: string;
+  restrictedPageId?: string;
+  subjectRevision: string;
+  expectedRevision?: string;
+  method: string;
+  observedAt: string;
+  expiresAt?: string;
+  recordedBy: string;
+  outcome: 'pass' | 'open' | 'failed';
+  sourceRevoked?: boolean;
+}
 
+export type ChangeProposalType = 'task_update' | 'decision_draft' | 'document_edit';
 
+export type ChangeProposalStatus =
+  | 'pending'
+  | 'approved_awaiting_client'
+  | 'applied'
+  | 'conflict'
+  | 'revision_requested'
+  | 'dismissed'
+  | 'denied';
+
+export interface ProposalSourceReference {
+  label: string;
+  targetId?: string;
+  url?: string;
+}
+
+export interface ChangeProposalPatch {
+  // task_update
+  rowId?: string;
+  propId?: string;
+  propName?: string;
+  beforePropValue?: PropertyValue;
+  afterPropValue?: PropertyValue;
+  // decision_draft
+  decisionField?: string;
+  beforeDecisionValue?: string;
+  afterDecisionValue?: string;
+  // document_edit
+  blockId?: string;
+  beforeContent?: string;
+  afterContent?: string;
+}
+
+export interface ChangeProposalItem {
+  id: string;
+  workspaceId: string;
+  projectId: string;
+  proposalType: ChangeProposalType;
+  title: string;
+  authorName: string;
+  authorKind: 'agent' | 'human';
+  targetPageId: string;
+  targetRowId?: string | null;
+  targetSubId?: string | null;
+  baseRevision: string;
+  beforeSummary: string;
+  afterSummary: string;
+  patch: ChangeProposalPatch;
+  sourceRefs: ProposalSourceReference[];
+  status: ChangeProposalStatus;
+  conflictSummary?: string | null;
+  reviewerNote?: string | null;
+  reviewedBy?: string | null;
+  reviewedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  receipt?: ApplicationReceiptItem | null;
+}
+
+export interface ApplicationReceiptItem {
+  id: string;
+  proposalId: string;
+  projectId: string;
+  targetPageId: string;
+  outcome: 'applied' | 'conflict' | 'denied' | 'dismissed' | 'revision_requested';
+  actorName: string;
+  resultingRevision: string | null;
+  updatedItemLink: string | null;
+  reasonSummary: string;
+  createdAt: string;
+}
 

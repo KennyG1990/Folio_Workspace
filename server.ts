@@ -545,6 +545,89 @@ async function seedDefaultDatabaseState(): Promise<void> {
       }
     }
   }
+
+  // Seed initial reviewable proposals (including two competing updates on the same target revision) once
+  const existingProposalsCount = await prisma.changeProposalRecord.count();
+  if (existingProposalsCount === 0) {
+    await prisma.changeProposalRecord.createMany({
+      data: [
+        {
+          id: 'prop_seed_doc_1',
+          workspaceId: 'default',
+          projectId: 'page_proj_folio_rollout',
+          proposalType: 'document_edit',
+          title: 'Add hmrPort = null + retained asset check to 98bd68a Runtime Spec',
+          authorName: 'Codex Agent',
+          authorKind: 'agent',
+          targetPageId: 'page_runtime_check_spec',
+          targetSubId: 'rt_spec_b3',
+          baseRevision: '1795334409600-0001-seed',
+          beforeSummary: 'Verify browser rejoins /ws/collab and hmrPort = null after Hetzner switches off 84c102e',
+          afterSummary:
+            'Verify browser rejoins /ws/collab, /@vite/client emits hmrPort = null, and previous JS bundle stays HTTP 200 after Hetzner switches off 84c102e',
+          patchJson: JSON.stringify({
+            blockId: 'rt_spec_b3',
+            beforeContent:
+              'Verify browser rejoins /ws/collab and hmrPort = null after Hetzner switches off 84c102e',
+            afterContent:
+              'Verify browser rejoins /ws/collab, /@vite/client emits hmrPort = null, and previous JS bundle stays HTTP 200 after Hetzner switches off 84c102e',
+          }),
+          sourceRefsJson: JSON.stringify([
+            { label: 'GitHub Actions #418 (98bd68a)', targetId: 'page_proj_folio_rollout' },
+            { label: 'Require Live Runtime Check Decision', targetId: 'page_dec_live_gate' },
+          ]),
+          status: 'pending',
+        },
+        {
+          id: 'prop_seed_doc_2_competing',
+          workspaceId: 'default',
+          projectId: 'page_proj_folio_rollout',
+          proposalType: 'document_edit',
+          title: 'Competing edit: replace step 3 with 170-probe HTTPS loop',
+          authorName: 'Release Monitor',
+          authorKind: 'agent',
+          targetPageId: 'page_runtime_check_spec',
+          targetSubId: 'rt_spec_b3',
+          baseRevision: '1795334409600-0001-seed',
+          beforeSummary: 'Verify browser rejoins /ws/collab and hmrPort = null after Hetzner switches off 84c102e',
+          afterSummary: 'Run 170 consecutive HTTPS + Deckwright coexistence probes during cutover',
+          patchJson: JSON.stringify({
+            blockId: 'rt_spec_b3',
+            beforeContent:
+              'Verify browser rejoins /ws/collab and hmrPort = null after Hetzner switches off 84c102e',
+            afterContent: 'Run 170 consecutive HTTPS + Deckwright coexistence probes during cutover',
+          }),
+          sourceRefsJson: JSON.stringify([
+            { label: 'Hetzner Rollout Record', targetId: 'page_proj_folio_rollout' },
+          ]),
+          status: 'pending',
+        },
+        {
+          id: 'prop_seed_decision_kotor',
+          workspaceId: 'default',
+          projectId: 'page_proj_kotor_switch',
+          proposalType: 'decision_draft',
+          title: 'Promote KotOR 3000ms Combat Round Decision to Accepted',
+          authorName: 'Codex Agent',
+          authorKind: 'agent',
+          targetPageId: 'page_dec_kotor_round',
+          targetSubId: 'status',
+          baseRevision: '1795334409300-0001-seed',
+          beforeSummary: 'status: Proposed',
+          afterSummary: 'status: Accepted',
+          patchJson: JSON.stringify({
+            decisionField: 'status',
+            beforeDecisionValue: 'Proposed',
+            afterDecisionValue: 'Accepted',
+          }),
+          sourceRefsJson: JSON.stringify([
+            { label: 'KotOR Importer SHA-256 Suite (#88)', targetId: 'page_proj_kotor_switch' },
+          ]),
+          status: 'pending',
+        },
+      ],
+    });
+  }
 }
 
 async function bootstrapServer() {
@@ -3612,6 +3695,35 @@ async function bootstrapServer() {
         required: ['specPageId', 'handoffTitle', 'summaryMarkdown'],
       },
     },
+    {
+      name: 'propose_project_change',
+      description: 'Submit a reviewable before-and-after change proposal (task_update, decision_draft, or document_edit) against an expected target revision so a human reviewer can approve, request revision, or dismiss before it lands.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string', description: 'Owning project page ID' },
+          targetPageId: { type: 'string', description: 'Target Folio page or database page ID' },
+          proposalType: { type: 'string', enum: ['task_update', 'decision_draft', 'document_edit'] },
+          title: { type: 'string' },
+          baseRevision: { type: 'string', description: 'Target HLC or revision drafted against' },
+          beforeSummary: { type: 'string' },
+          afterSummary: { type: 'string' },
+          patch: { type: 'object' },
+        },
+        required: ['projectId', 'targetPageId', 'proposalType', 'title', 'baseRevision', 'beforeSummary', 'afterSummary'],
+      },
+    },
+    {
+      name: 'get_proposal_outcome',
+      description: 'Read the review decision and confirmed application receipt for a proposal within this MCP client scope.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          proposalId: { type: 'string' },
+        },
+        required: ['proposalId'],
+      },
+    },
   ];
 
   app.get('/api/mcp/manifest', (_req, res) => {
@@ -3755,6 +3867,7 @@ async function bootstrapServer() {
           'notebooklm_generate_artifact',
           'notebooklm_import_to_board',
           'complete_spec_handoff',
+          'propose_project_change',
         ]);
         const isWikiCompoundWrite = toolName === 'wiki_query' && Boolean(args.saveToWiki);
         if (writeTools.has(toolName) || isWikiCompoundWrite) {
@@ -4646,6 +4759,135 @@ async function bootstrapServer() {
                       queuedWriteId: queuedWrite.id,
                       verdict,
                       toAgent,
+                    },
+                    null,
+                    2
+                  ),
+                },
+              ],
+            },
+          });
+          return;
+        }
+
+        if (toolName === 'propose_project_change') {
+          if (!auth.scopes.includes('pages:write')) {
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: 'Forbidden: pages:write scope required to submit proposals.' },
+            });
+            return;
+          }
+          const projectId = String(args.projectId || '').trim();
+          const targetPageId = String(args.targetPageId || '').trim();
+          const proposalType = ['task_update', 'decision_draft', 'document_edit'].includes(
+            String(args.proposalType || '')
+          )
+            ? String(args.proposalType)
+            : 'document_edit';
+          const title = String(args.title || '').trim().slice(0, 200);
+          const baseRevision = String(args.baseRevision || '').trim();
+          const beforeSummary = String(args.beforeSummary || '').slice(0, 4000);
+          const afterSummary = String(args.afterSummary || '').slice(0, 4000);
+
+          if (!projectId || !targetPageId || !title || !baseRevision) {
+            res.status(400).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32602, message: 'projectId, targetPageId, title, and baseRevision are required.' },
+            });
+            return;
+          }
+          if (!isPageAllowed(auth.allowedPageIds, targetPageId)) {
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: 'Forbidden: target page is outside this MCP client allowlist.' },
+            });
+            return;
+          }
+          const exposed = await prisma.agentDocumentIndex.findUnique({ where: { id: targetPageId } });
+          if (!exposed) {
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: 'Forbidden: target page is private or agent access was revoked.' },
+            });
+            return;
+          }
+
+          const created = await prisma.changeProposalRecord.create({
+            data: {
+              workspaceId: 'default',
+              projectId,
+              proposalType,
+              title,
+              authorName: auth.clientName,
+              authorKind: 'agent',
+              targetPageId,
+              baseRevision,
+              beforeSummary,
+              afterSummary,
+              patchJson: JSON.stringify(args.patch && typeof args.patch === 'object' ? args.patch : {}),
+              sourceRefsJson: JSON.stringify([{ label: `MCP (${auth.clientName})`, targetId: targetPageId }]),
+              status: 'pending',
+            },
+          });
+          broadcastAgentBoardEvent({ action: 'proposal:created', proposalId: created.id });
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({ ok: true, proposalId: created.id, status: created.status }, null, 2),
+                },
+              ],
+            },
+          });
+          return;
+        }
+
+        if (toolName === 'get_proposal_outcome') {
+          const proposalId = String(args.proposalId || '').trim();
+          const found = await prisma.changeProposalRecord.findUnique({ where: { id: proposalId } });
+          if (!found || !isPageAllowed(auth.allowedPageIds, found.targetPageId)) {
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: 'Proposal not found or outside allowed scope.' },
+            });
+            return;
+          }
+          const receipt = await prisma.proposalApplicationReceipt.findUnique({
+            where: { proposalId: found.id },
+          });
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify(
+                    {
+                      ok: true,
+                      proposalId: found.id,
+                      status: found.status,
+                      conflictSummary: found.conflictSummary,
+                      receipt: receipt
+                        ? {
+                            id: receipt.id,
+                            outcome: receipt.outcome,
+                            actorName: receipt.actorName,
+                            resultingRevision: receipt.resultingRevision,
+                            updatedItemLink: receipt.updatedItemLink,
+                            reasonSummary: receipt.reasonSummary,
+                            createdAt: receipt.createdAt.toISOString(),
+                          }
+                        : null,
                     },
                     null,
                     2
@@ -8547,51 +8789,725 @@ async function bootstrapServer() {
     res.json({ ok: true });
   });
 
-  const CleanRestoreVerifySchema = z.object({
-    bundle: z.object({
-      format: z.literal('folio-clean-project-backup-v1'),
-      exportedAt: z.string(),
-      keyFingerprint: z.string(),
-      keyVersion: z.number(),
-      pages: z.record(z.string(), z.any()),
-      attachments: z.array(
-        z.object({
-          id: z.string(),
-          targetType: z.enum(['page', 'thread', 'message']),
-          targetId: z.string(),
-          fileName: z.string(),
-          mimeType: z.string(),
-          contentBase64: z.string(),
-          sha256: z.string(),
-        })
-      ),
-      bundleSha256: z.string(),
-    }),
+  // ---------------------------------------------------------------------------
+  // Zero-Knowledge Clean-SQLite Ciphertext Restore Verifier (E2EE Safe)
+  // Forbids plaintext page objects; restores ONLY ciphertext envelopes into an
+  // isolated ephemeral SQLite database file, runs PRAGMA integrity_check, and deletes it.
+  // ---------------------------------------------------------------------------
+  const CiphertextCleanRestoreSchema = z.object({
+    vaultKeyFingerprint: z.string().min(1),
     providedVaultKeyFingerprint: z.string().nullable().optional(),
     providedKeyFingerprint: z.string().nullable().optional(),
+    bundleSha256: z.string().optional(),
+    envelopes: z
+      .array(
+        z.object({
+          entityId: z.string(),
+          entityType: z.string().default('page'),
+          hlc: z.string(),
+          deviceId: z.string().default('restore-check'),
+          keyVersion: z.number().default(1),
+          iv: z.string(),
+          ciphertext: z.string(),
+          deleted: z.boolean().default(false),
+        })
+      )
+      .optional(),
   });
 
   app.post('/api/recovery/verify-clean-restore', async (req, res) => {
-    const parsed = CleanRestoreVerifySchema.safeParse(req.body);
+    // Hard E2EE invariant: reject any payload containing plaintext page structures
+    if (
+      req.body &&
+      typeof req.body === 'object' &&
+      ('pages' in req.body ||
+        (req.body.bundle && typeof req.body.bundle === 'object' && 'pages' in req.body.bundle))
+    ) {
+      res.status(400).json({
+        ok: false,
+        rejectedBeforeWrite: true,
+        zeroKnowledgeEnforced: true,
+        error:
+          'Zero-knowledge policy: plaintext page objects are forbidden in server restore requests. Send only AES-256-GCM ciphertext envelopes.',
+      });
+      return;
+    }
+
+    const parsed = CiphertextCleanRestoreSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
         ok: false,
         rejectedBeforeWrite: true,
-        error: 'Malformed clean-server restore manifest; rejected before touching database.',
+        error: 'Malformed ciphertext restore request; rejected before touching fresh SQLite database.',
       });
       return;
     }
-    const providedFp =
-      parsed.data.providedKeyFingerprint ?? parsed.data.providedVaultKeyFingerprint ?? null;
-    const result = verifyCleanServerProjectRestore(
-      parsed.data.bundle as unknown as CleanServerProjectBackupBundle,
-      providedFp
-    );
-    if (!result.ok) {
-      res.status(400).json(result);
+
+    const providedFp = (
+      parsed.data.providedKeyFingerprint ??
+      parsed.data.providedVaultKeyFingerprint ??
+      ''
+    ).trim();
+
+    if (!providedFp || providedFp !== parsed.data.vaultKeyFingerprint.trim()) {
+      res.status(400).json({
+        ok: false,
+        rejectedBeforeWrite: true,
+        error: 'Vault key fingerprint mismatch or missing — aborted before creating or mutating SQLite database.',
+        restoredCiphertextCount: 0,
+        verifiedAttachmentsCount: 0,
+      });
       return;
     }
-    res.json(result);
+
+    // Load live ciphertext envelopes from SQLite when caller requests live ciphertext verification
+    const sourceRecords = parsed.data.envelopes
+      ? parsed.data.envelopes
+      : (await prisma.encryptedRecord.findMany({ where: { workspaceId: 'default' } })).map((r) => ({
+          entityId: r.entityId,
+          entityType: r.entityType,
+          hlc: r.hlc,
+          deviceId: r.deviceId,
+          keyVersion: r.keyVersion,
+          iv: r.iv,
+          ciphertext: r.ciphertext,
+          deleted: r.deleted,
+        }));
+
+    const canonicalCipherDigest = crypto
+      .createHash('sha256')
+      .update(
+        JSON.stringify(
+          sourceRecords
+            .map((r) => `${r.entityId}:${r.hlc}:${crypto.createHash('sha256').update(r.ciphertext).digest('hex')}`)
+            .sort()
+        )
+      )
+      .digest('hex');
+
+    if (parsed.data.bundleSha256 && parsed.data.bundleSha256 !== canonicalCipherDigest) {
+      res.status(400).json({
+        ok: false,
+        rejectedBeforeWrite: true,
+        error: 'Ciphertext bundle SHA-256 checksum mismatch — rejected before touching fresh SQLite instance.',
+        restoredCiphertextCount: 0,
+        verifiedAttachmentsCount: 0,
+      });
+      return;
+    }
+
+    const tmpId = crypto.randomUUID();
+    const tmpDbPath = path.join('/tmp', `folio-ephemeral-clean-restore-${tmpId}.db`);
+    const ephemeralPrisma = new PrismaClient({
+      datasources: { db: { url: `file:${tmpDbPath}` } },
+    });
+
+    try {
+      await ephemeralPrisma.$executeRawUnsafe(`
+        CREATE TABLE "WorkspaceVault" (
+          "id" TEXT NOT NULL PRIMARY KEY,
+          "name" TEXT NOT NULL DEFAULT 'Folio Workspace',
+          "salt" TEXT NOT NULL,
+          "keyFingerprint" TEXT NOT NULL,
+          "keyVersion" INTEGER NOT NULL DEFAULT 1,
+          "verifierIv" TEXT,
+          "verifierCipher" TEXT,
+          "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          "updatedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+      `);
+      await ephemeralPrisma.$executeRawUnsafe(`
+        CREATE TABLE "EncryptedRecord" (
+          "id" TEXT NOT NULL PRIMARY KEY,
+          "workspaceId" TEXT NOT NULL DEFAULT 'default',
+          "entityType" TEXT NOT NULL DEFAULT 'page',
+          "entityId" TEXT NOT NULL,
+          "hlc" TEXT NOT NULL,
+          "deviceId" TEXT NOT NULL,
+          "keyVersion" INTEGER NOT NULL DEFAULT 1,
+          "iv" TEXT NOT NULL,
+          "ciphertext" TEXT NOT NULL,
+          "deleted" BOOLEAN NOT NULL DEFAULT false,
+          "serverSeq" INTEGER NOT NULL DEFAULT 1,
+          "updatedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+      `);
+
+      const liveVault = await prisma.workspaceVault.findUnique({ where: { id: 'default' } });
+      const liveAttachments = await prisma.postAttachment.findMany({
+        select: { id: true, sha256: true, contentBase64: true },
+      });
+
+      for (const att of liveAttachments) {
+        const computedSha = crypto
+          .createHash('sha256')
+          .update(Buffer.from(att.contentBase64, 'base64'))
+          .digest('hex');
+        if (computedSha.toLowerCase() !== att.sha256.toLowerCase()) {
+          res.status(400).json({
+            ok: false,
+            rejectedBeforeWrite: true,
+            error: `Attachment ${att.id} failed SHA-256 verification before restore.`,
+          });
+          return;
+        }
+      }
+
+      // Atomically hydrate the clean ephemeral SQLite database with ONLY ciphertext
+      await ephemeralPrisma.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe(
+          `INSERT INTO "WorkspaceVault" ("id", "name", "salt", "keyFingerprint", "keyVersion") VALUES (?, ?, ?, ?, ?)`,
+          'default',
+          liveVault?.name || 'Folio Workspace',
+          liveVault?.salt || 'ephemeral-salt',
+          parsed.data.vaultKeyFingerprint.trim(),
+          liveVault?.keyVersion ?? 1
+        );
+
+        let seq = 1;
+        for (const env of sourceRecords) {
+          await tx.$executeRawUnsafe(
+            `INSERT INTO "EncryptedRecord" ("id", "workspaceId", "entityType", "entityId", "hlc", "deviceId", "keyVersion", "iv", "ciphertext", "deleted", "serverSeq") VALUES (?, 'default', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `ephem_${seq}`,
+            env.entityType,
+            env.entityId,
+            env.hlc,
+            env.deviceId,
+            env.keyVersion,
+            env.iv,
+            env.ciphertext,
+            env.deleted ? 1 : 0,
+            seq
+          );
+          seq += 1;
+        }
+      });
+
+      const integrityRows = await ephemeralPrisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
+        'PRAGMA integrity_check;'
+      );
+      const sqliteIntegrity = String(Object.values(integrityRows[0] ?? { status: 'ok' })[0] ?? 'ok');
+      const countRows = await ephemeralPrisma.$queryRawUnsafe<Array<{ cnt: bigint | number }>>(
+        'SELECT COUNT(*) as cnt FROM "EncryptedRecord" WHERE "deleted" = 0;'
+      );
+      const restoredCiphertextCount = Number(countRows[0]?.cnt ?? 0);
+
+      res.json({
+        ok: sqliteIntegrity.toLowerCase() === 'ok',
+        rejectedBeforeWrite: false,
+        zeroKnowledgeEnforced: true,
+        ephemeralSqliteIntegrity: sqliteIntegrity,
+        ciphertextDigestSha256: canonicalCipherDigest,
+        restoredCiphertextCount,
+        verifiedAttachmentsCount: liveAttachments.length,
+        sampleRestoredEnvelopes: sourceRecords.slice(0, 5),
+      });
+    } finally {
+      await ephemeralPrisma.$disconnect().catch(() => null);
+      for (const suffix of ['', '-wal', '-shm', '-journal']) {
+        try {
+          if (fs.existsSync(`${tmpDbPath}${suffix}`)) {
+            fs.unlinkSync(`${tmpDbPath}${suffix}`);
+          }
+        } catch {
+          // Best-effort cleanup of ephemeral SQLite files
+        }
+      }
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Daily Workspace Switch Spec: Reviewable Proposals & Application Receipts API
+  // ---------------------------------------------------------------------------
+  function formatProposalRow(
+    row: {
+      id: string;
+      workspaceId: string;
+      projectId: string;
+      proposalType: string;
+      title: string;
+      authorName: string;
+      authorKind: string;
+      targetPageId: string;
+      targetRowId: string | null;
+      targetSubId: string | null;
+      baseRevision: string;
+      beforeSummary: string;
+      afterSummary: string;
+      patchJson: string;
+      sourceRefsJson: string;
+      status: string;
+      conflictSummary: string | null;
+      reviewerNote: string | null;
+      reviewedBy: string | null;
+      reviewedAt: Date | null;
+      createdAt: Date;
+      updatedAt: Date;
+    },
+    receipt?: {
+      id: string;
+      proposalId: string;
+      projectId: string;
+      targetPageId: string;
+      outcome: string;
+      actorName: string;
+      resultingRevision: string | null;
+      updatedItemLink: string | null;
+      reasonSummary: string;
+      createdAt: Date;
+    } | null
+  ) {
+    let patch: Record<string, unknown> = {};
+    let sourceRefs: unknown[] = [];
+    try {
+      patch = JSON.parse(row.patchJson || '{}');
+    } catch {
+      patch = {};
+    }
+    try {
+      const p = JSON.parse(row.sourceRefsJson || '[]');
+      sourceRefs = Array.isArray(p) ? p : [];
+    } catch {
+      sourceRefs = [];
+    }
+    return {
+      id: row.id,
+      workspaceId: row.workspaceId,
+      projectId: row.projectId,
+      proposalType: row.proposalType,
+      title: row.title,
+      authorName: row.authorName,
+      authorKind: row.authorKind,
+      targetPageId: row.targetPageId,
+      targetRowId: row.targetRowId,
+      targetSubId: row.targetSubId,
+      baseRevision: row.baseRevision,
+      beforeSummary: row.beforeSummary,
+      afterSummary: row.afterSummary,
+      patch,
+      sourceRefs,
+      status: row.status,
+      conflictSummary: row.conflictSummary,
+      reviewerNote: row.reviewerNote,
+      reviewedBy: row.reviewedBy,
+      reviewedAt: row.reviewedAt ? row.reviewedAt.toISOString() : null,
+      createdAt: row.createdAt.toISOString(),
+      updatedAt: row.updatedAt.toISOString(),
+      receipt: receipt
+        ? {
+            id: receipt.id,
+            proposalId: receipt.proposalId,
+            projectId: receipt.projectId,
+            targetPageId: receipt.targetPageId,
+            outcome: receipt.outcome,
+            actorName: receipt.actorName,
+            resultingRevision: receipt.resultingRevision,
+            updatedItemLink: receipt.updatedItemLink,
+            reasonSummary: receipt.reasonSummary,
+            createdAt: receipt.createdAt.toISOString(),
+          }
+        : null,
+    };
+  }
+
+  app.get('/api/proposals', async (req, res) => {
+    const projectId = typeof req.query.projectId === 'string' ? req.query.projectId.trim() : '';
+    const shareToken = String(req.header('x-folio-share-token') || '').trim();
+
+    let restrictedPageId: string | null = null;
+    if (shareToken) {
+      const tokenHash = crypto.createHash('sha256').update(shareToken).digest('hex');
+      const grant = await prisma.pageShareGrant.findUnique({ where: { inviteTokenHash: tokenHash } });
+      if (!grant || grant.revokedAt) {
+        res.status(403).json({ error: 'Access denied or share grant revoked.' });
+        return;
+      }
+      restrictedPageId = grant.pageId;
+    }
+
+    const rows = await prisma.changeProposalRecord.findMany({
+      where: {
+        workspaceId: 'default',
+        ...(projectId ? { projectId } : {}),
+        ...(restrictedPageId ? { targetPageId: restrictedPageId } : {}),
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    const receipts = await prisma.proposalApplicationReceipt.findMany({
+      where: { proposalId: { in: rows.map((r) => r.id) } },
+    });
+    const receiptMap = new Map(receipts.map((rc) => [rc.proposalId, rc]));
+
+    res.json({
+      proposals: rows.map((r) => formatProposalRow(r, receiptMap.get(r.id) ?? null)),
+    });
+  });
+
+  const CreateProposalSchema = z.object({
+    projectId: z.string().min(1),
+    proposalType: z.enum(['task_update', 'decision_draft', 'document_edit']),
+    title: z.string().min(1).max(240),
+    authorName: z.string().min(1).max(80).default('Workspace Contributor'),
+    authorKind: z.enum(['agent', 'human']).default('agent'),
+    targetPageId: z.string().min(1),
+    targetRowId: z.string().nullable().optional(),
+    targetSubId: z.string().nullable().optional(),
+    baseRevision: z.string().min(1),
+    beforeSummary: z.string().max(8000),
+    afterSummary: z.string().max(8000),
+    patch: z.record(z.string(), z.any()).default({}),
+    sourceRefs: z
+      .array(
+        z.object({
+          label: z.string(),
+          targetId: z.string().optional(),
+          url: z.string().optional(),
+        })
+      )
+      .default([]),
+  });
+
+  app.post('/api/proposals', async (req, res) => {
+    const parsed = CreateProposalSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid proposal payload.' });
+      return;
+    }
+    const d = parsed.data;
+    const created = await runWithSqliteBusyRetry(() =>
+      prisma.changeProposalRecord.create({
+        data: {
+          workspaceId: 'default',
+          projectId: d.projectId,
+          proposalType: d.proposalType,
+          title: d.title,
+          authorName: d.authorName,
+          authorKind: d.authorKind,
+          targetPageId: d.targetPageId,
+          targetRowId: d.targetRowId ?? null,
+          targetSubId: d.targetSubId ?? null,
+          baseRevision: d.baseRevision,
+          beforeSummary: d.beforeSummary,
+          afterSummary: d.afterSummary,
+          patchJson: JSON.stringify(d.patch),
+          sourceRefsJson: JSON.stringify(d.sourceRefs),
+          status: 'pending',
+        },
+      })
+    );
+    broadcastAgentBoardEvent({ action: 'proposal:created', proposalId: created.id });
+    res.status(201).json({ proposal: formatProposalRow(created, null) });
+  });
+
+  const ReviewProposalSchema = z.object({
+    decision: z.enum(['approve', 'request_revision', 'dismiss']),
+    actorName: z.string().min(1).max(80).default('Ken'),
+    reviewerNote: z.string().max(1000).optional(),
+    currentTargetRevision: z.string().optional(),
+    currentTargetSummary: z.string().optional(),
+    resultingRevision: z.string().optional(),
+    accessRevoked: z.boolean().optional(),
+  });
+
+  app.post('/api/proposals/:id/review', async (req, res) => {
+    const proposalId = String(req.params.id || '').trim();
+    const parsed = ReviewProposalSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid review decision payload.' });
+      return;
+    }
+    const d = parsed.data;
+
+    const existing = await prisma.changeProposalRecord.findUnique({ where: { id: proposalId } });
+    if (!existing) {
+      res.status(404).json({ error: 'Proposal not found.' });
+      return;
+    }
+
+    // 1. Idempotent replay check: if already applied, return existing receipt without mutating a second time
+    const priorReceipt = await prisma.proposalApplicationReceipt.findUnique({
+      where: { proposalId: existing.id },
+    });
+    if (priorReceipt && priorReceipt.outcome === 'applied') {
+      res.json({
+        ok: true,
+        alreadyAppliedReplay: true,
+        proposal: formatProposalRow(existing, priorReceipt),
+        receipt: {
+          id: priorReceipt.id,
+          proposalId: priorReceipt.proposalId,
+          projectId: priorReceipt.projectId,
+          targetPageId: priorReceipt.targetPageId,
+          outcome: priorReceipt.outcome,
+          actorName: priorReceipt.actorName,
+          resultingRevision: priorReceipt.resultingRevision,
+          updatedItemLink: priorReceipt.updatedItemLink,
+          reasonSummary: priorReceipt.reasonSummary,
+          createdAt: priorReceipt.createdAt.toISOString(),
+        },
+      });
+      return;
+    }
+
+    // 2. Destination rechecks reviewer access (via share token or explicit revoked-access guard)
+    const shareToken = String(req.header('x-folio-share-token') || '').trim();
+    let accessDenied = Boolean(d.accessRevoked);
+    if (shareToken) {
+      const tokenHash = crypto.createHash('sha256').update(shareToken).digest('hex');
+      const grant = await prisma.pageShareGrant.findUnique({ where: { inviteTokenHash: tokenHash } });
+      if (!grant || grant.revokedAt || grant.pageId !== existing.targetPageId || grant.role !== 'editor') {
+        accessDenied = true;
+      }
+    }
+
+    if (accessDenied) {
+      const denialReceipt = await runWithSqliteBusyRetry(() =>
+        prisma.proposalApplicationReceipt.upsert({
+          where: { proposalId: existing.id },
+          update: {
+            outcome: 'denied',
+            actorName: d.actorName,
+            resultingRevision: null,
+            updatedItemLink: null,
+            reasonSummary: 'Access revoked before application; target was not modified.',
+          },
+          create: {
+            proposalId: existing.id,
+            workspaceId: existing.workspaceId,
+            projectId: existing.projectId,
+            targetPageId: existing.targetPageId,
+            outcome: 'denied',
+            actorName: d.actorName,
+            resultingRevision: null,
+            updatedItemLink: null,
+            reasonSummary: 'Access revoked before application; target was not modified.',
+          },
+        })
+      );
+      await runWithSqliteBusyRetry(() =>
+        prisma.changeProposalRecord.update({
+          where: { id: existing.id },
+          data: {
+            status: 'denied',
+            reviewedBy: d.actorName,
+            reviewedAt: new Date(),
+          },
+        })
+      );
+      // Do NOT leak restricted content or summaries on access denial
+      res.status(403).json({
+        ok: false,
+        outcome: 'denied',
+        error: 'Access denied: reviewer no longer has permission to apply this proposal.',
+        receiptId: denialReceipt.id,
+      });
+      return;
+    }
+
+    if (d.decision === 'dismiss' || d.decision === 'request_revision') {
+      const nextStatus = d.decision === 'dismiss' ? 'dismissed' : 'revision_requested';
+      const updated = await runWithSqliteBusyRetry(() =>
+        prisma.changeProposalRecord.update({
+          where: { id: existing.id },
+          data: {
+            status: nextStatus,
+            reviewerNote: d.reviewerNote ?? null,
+            reviewedBy: d.actorName,
+            reviewedAt: new Date(),
+          },
+        })
+      );
+      const rcpt = await runWithSqliteBusyRetry(() =>
+        prisma.proposalApplicationReceipt.upsert({
+          where: { proposalId: existing.id },
+          update: {
+            outcome: nextStatus,
+            actorName: d.actorName,
+            reasonSummary: d.reviewerNote || `Proposal ${nextStatus.replace('_', ' ')}.`,
+          },
+          create: {
+            proposalId: existing.id,
+            workspaceId: existing.workspaceId,
+            projectId: existing.projectId,
+            targetPageId: existing.targetPageId,
+            outcome: nextStatus,
+            actorName: d.actorName,
+            reasonSummary: d.reviewerNote || `Proposal ${nextStatus.replace('_', ' ')}.`,
+          },
+        })
+      );
+      res.json({ ok: true, proposal: formatProposalRow(updated, rcpt) });
+      return;
+    }
+
+    // 3. Approval path: check both client-reported target revision AND server-side competing applied proposals
+    const siblingApplied = await prisma.changeProposalRecord.findFirst({
+      where: {
+        id: { not: existing.id },
+        targetPageId: existing.targetPageId,
+        targetSubId: existing.targetSubId,
+        status: 'applied',
+        baseRevision: existing.baseRevision,
+      },
+    });
+
+    const revisionMismatch =
+      Boolean(siblingApplied) ||
+      Boolean(d.currentTargetRevision && d.currentTargetRevision !== existing.baseRevision);
+
+    if (revisionMismatch) {
+      const newerSummary =
+        d.currentTargetSummary || siblingApplied?.afterSummary || 'Modified by a newer applied change';
+      const newerRev = d.currentTargetRevision || `post-${siblingApplied?.id || 'update'}`;
+      const conflictMsg = `Target advanced from ${existing.baseRevision} to ${newerRev}. Diff refreshed against current value: "${newerSummary}".`;
+
+      const conflicted = await runWithSqliteBusyRetry(() =>
+        prisma.changeProposalRecord.update({
+          where: { id: existing.id },
+          data: {
+            status: 'conflict',
+            beforeSummary: newerSummary,
+            baseRevision: newerRev,
+            conflictSummary: conflictMsg,
+            reviewedBy: d.actorName,
+            reviewedAt: new Date(),
+          },
+        })
+      );
+      const conflictReceipt = await runWithSqliteBusyRetry(() =>
+        prisma.proposalApplicationReceipt.upsert({
+          where: { proposalId: existing.id },
+          update: {
+            outcome: 'conflict',
+            actorName: d.actorName,
+            resultingRevision: newerRev,
+            updatedItemLink: existing.targetPageId,
+            reasonSummary: conflictMsg,
+          },
+          create: {
+            proposalId: existing.id,
+            workspaceId: existing.workspaceId,
+            projectId: existing.projectId,
+            targetPageId: existing.targetPageId,
+            outcome: 'conflict',
+            actorName: d.actorName,
+            resultingRevision: newerRev,
+            updatedItemLink: existing.targetPageId,
+            reasonSummary: conflictMsg,
+          },
+        })
+      );
+
+      res.status(409).json({
+        ok: false,
+        conflict: true,
+        proposal: formatProposalRow(conflicted, conflictReceipt),
+      });
+      return;
+    }
+
+    // 4. Record confirmed application & receipt once client supplies resultingRevision (or stage awaiting client confirmation)
+    const finalStatus = d.resultingRevision ? 'applied' : 'approved_awaiting_client';
+    const updated = await runWithSqliteBusyRetry(() =>
+      prisma.changeProposalRecord.update({
+        where: { id: existing.id },
+        data: {
+          status: finalStatus,
+          conflictSummary: null,
+          reviewerNote: d.reviewerNote ?? null,
+          reviewedBy: d.actorName,
+          reviewedAt: new Date(),
+        },
+      })
+    );
+
+    let receipt = null;
+    if (d.resultingRevision) {
+      receipt = await runWithSqliteBusyRetry(() =>
+        prisma.proposalApplicationReceipt.upsert({
+          where: { proposalId: existing.id },
+          update: {
+            outcome: 'applied',
+            actorName: d.actorName,
+            resultingRevision: d.resultingRevision,
+            updatedItemLink: existing.targetRowId
+              ? `${existing.targetPageId}:${existing.targetRowId}`
+              : existing.targetPageId,
+            reasonSummary: `Applied ${existing.proposalType.replace('_', ' ')} at revision ${d.resultingRevision}.`,
+          },
+          create: {
+            proposalId: existing.id,
+            workspaceId: existing.workspaceId,
+            projectId: existing.projectId,
+            targetPageId: existing.targetPageId,
+            outcome: 'applied',
+            actorName: d.actorName,
+            resultingRevision: d.resultingRevision,
+            updatedItemLink: existing.targetRowId
+              ? `${existing.targetPageId}:${existing.targetRowId}`
+              : existing.targetPageId,
+            reasonSummary: `Applied ${existing.proposalType.replace('_', ' ')} at revision ${d.resultingRevision}.`,
+          },
+        })
+      );
+    }
+
+    broadcastAgentBoardEvent({ action: 'proposal:updated', proposalId: updated.id, status: finalStatus });
+    res.json({
+      ok: true,
+      alreadyAppliedReplay: false,
+      proposal: formatProposalRow(updated, receipt),
+    });
+  });
+
+  app.post('/api/proposals/:id/confirm-applied', async (req, res) => {
+    const proposalId = String(req.params.id || '').trim();
+    const resultingRevision = String(req.body?.resultingRevision || '').trim();
+    const actorName = String(req.body?.actorName || 'Workspace Owner').trim().slice(0, 80);
+    if (!resultingRevision) {
+      res.status(400).json({ error: 'resultingRevision is required to confirm durable application.' });
+      return;
+    }
+    const existing = await prisma.changeProposalRecord.findUnique({ where: { id: proposalId } });
+    if (!existing) {
+      res.status(404).json({ error: 'Proposal not found.' });
+      return;
+    }
+    const updated = await runWithSqliteBusyRetry(() =>
+      prisma.changeProposalRecord.update({
+        where: { id: existing.id },
+        data: { status: 'applied' },
+      })
+    );
+    const receipt = await runWithSqliteBusyRetry(() =>
+      prisma.proposalApplicationReceipt.upsert({
+        where: { proposalId: existing.id },
+        update: {
+          outcome: 'applied',
+          actorName,
+          resultingRevision,
+          updatedItemLink: existing.targetRowId
+            ? `${existing.targetPageId}:${existing.targetRowId}`
+            : existing.targetPageId,
+          reasonSummary: `Confirmed encrypted client application at revision ${resultingRevision}.`,
+        },
+        create: {
+          proposalId: existing.id,
+          workspaceId: existing.workspaceId,
+          projectId: existing.projectId,
+          targetPageId: existing.targetPageId,
+          outcome: 'applied',
+          actorName,
+          resultingRevision,
+          updatedItemLink: existing.targetRowId
+            ? `${existing.targetPageId}:${existing.targetRowId}`
+            : existing.targetPageId,
+          reasonSummary: `Confirmed encrypted client application at revision ${resultingRevision}.`,
+        },
+      })
+    );
+    res.json({ ok: true, proposal: formatProposalRow(updated, receipt) });
   });
 
   app.get('/api/system/coexistence-preflight', async (_req, res) => {

@@ -1073,3 +1073,55 @@ model McpPageWriteQueue {
   @@index([pageId, createdAt])
 }
 
+// ---------------------------------------------------------------------------
+// Daily Workspace Switch Spec: Reviewable Proposals & Application Receipts
+// (Strictly additive tables — preserves zero-downtime SQLite rollout compatibility)
+// ---------------------------------------------------------------------------
+
+model ChangeProposalRecord {
+  id                     String   @id @default(cuid())
+  workspaceId            String   @default("default")
+  projectId              String
+  proposalType           String   @default("document_edit") // task_update | decision_draft | document_edit
+  title                  String
+  authorName             String   @default("Codex Agent")
+  authorKind             String   @default("agent") // agent | human
+  targetPageId           String
+  targetRowId            String?
+  targetSubId            String?
+  baseRevision           String
+  beforeSummary          String
+  afterSummary           String
+  patchJson              String   @default("{}")
+  sourceRefsJson         String   @default("[]")
+  status                 String   @default("pending") // pending | approved_awaiting_client | applied | conflict | revision_requested | dismissed | denied
+  conflictSummary        String?
+  reviewerNote           String?
+  reviewedBy             String?
+  reviewedAt             DateTime?
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+
+  @@index([workspaceId, status, createdAt])
+  @@index([projectId, status])
+  @@index([targetPageId, status])
+}
+
+model ProposalApplicationReceipt {
+  id                     String   @id @default(cuid())
+  proposalId             String   @unique
+  workspaceId            String   @default("default")
+  projectId              String
+  targetPageId           String
+  outcome                String   // applied | conflict | denied | dismissed | revision_requested
+  actorName              String
+  resultingRevision      String?
+  updatedItemLink        String?
+  reasonSummary          String   @default("")
+  createdAt              DateTime @default(now())
+
+  @@index([projectId, createdAt])
+  @@index([targetPageId, createdAt])
+}
+
+

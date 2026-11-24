@@ -8,9 +8,11 @@ import {
   Copy,
   Download,
   FileCode2,
+  FolderKanban,
   GitBranch,
   GlobeLock,
   History,
+  Home,
   KeyRound,
   LayoutGrid,
   Lock,
@@ -46,6 +48,8 @@ interface TopBarProps {
   page: NotionPage | null;
   pages: Record<string, NotionPage>;
   activeView:
+    | 'home'
+    | 'projects'
     | 'page'
     | 'active-project-readiness'
     | 'daily-notes'
@@ -73,6 +77,7 @@ interface TopBarProps {
   isCanvasMode?: boolean;
   authUser?: AuthUserProfile | null;
   inboxRefreshTick?: number;
+  externalOpenInboxTick?: number;
   onUndo?: () => void;
   onRedo?: () => void;
   onToggleSplit?: () => void;
@@ -117,6 +122,7 @@ export function TopBar({
   isCanvasMode = false,
   authUser = null,
   inboxRefreshTick = 0,
+  externalOpenInboxTick = 0,
   onUndo,
   onRedo,
   onToggleSplit,
@@ -201,7 +207,17 @@ export function TopBar({
           </button>
         )}
 
-        {activeView === 'agent-board' ? (
+        {activeView === 'home' ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <Home className="h-4 w-4 text-[#2383E2]" />
+            <span>Home</span>
+          </div>
+        ) : activeView === 'projects' ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <FolderKanban className="h-4 w-4 text-[#0F7B6C] dark:text-[#4DAB9A]" />
+            <span>Projects</span>
+          </div>
+        ) : activeView === 'agent-board' ? (
           <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
             <Bot className="h-4 w-4 text-[#2383E2]" />
             <span>Agent Handoff Board</span>
@@ -578,7 +594,11 @@ export function TopBar({
           </>
         )}
 
-        <InboxPopover refreshTick={inboxRefreshTick} onSelectPage={onSelectPage} />
+        <InboxPopover
+          refreshTick={inboxRefreshTick}
+          externalOpenTick={externalOpenInboxTick}
+          onSelectPage={onSelectPage}
+        />
 
         {/* Account Menu / Sign In Trigger */}
         <div className="relative">
