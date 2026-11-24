@@ -16,7 +16,8 @@ export type BlockType =
   | 'button'
   | 'synced_block'
   | 'columns'
-  | 'sketch';
+  | 'sketch'
+  | 'linked_database';
 
 export type BlockColor = 'default' | 'gray' | 'amber' | 'blue' | 'green' | 'rose';
 
@@ -148,6 +149,16 @@ export interface AuthUserProfile {
   lastLoginAt: string | null;
 }
 
+export interface LinkedDatabaseViewConfig {
+  sourceDatabasePageId: string;
+  viewType: 'table' | 'board' | 'list';
+  filterPropId?: string;
+  filterValue?: string;
+  sortPropId?: string;
+  sortDir?: 'asc' | 'desc';
+  titleOverride?: string;
+}
+
 export interface NotionBlock {
   id: string;
   type: BlockType;
@@ -167,6 +178,7 @@ export interface NotionBlock {
   sketchStrokes?: CanvasInkStroke[];
   sketchHeight?: number;
   databaseId?: string;
+  linkedDbConfig?: LinkedDatabaseViewConfig;
   canvas?: SpatialBox;
   order: string;
   hlc: string;
@@ -262,6 +274,32 @@ export interface DatabaseSnapshotRecord {
   rowCount: number;
 }
 
+export type DatabaseAutomationAction =
+  | {
+      kind: 'set_property';
+      targetPropId: string;
+      value: PropertyValue;
+    }
+  | {
+      kind: 'notify_inbox';
+      recipient: string;
+      messageTemplate: string;
+    }
+  | {
+      kind: 'create_handoff';
+      channelSlug?: string;
+      summaryTemplate: string;
+    };
+
+export interface DatabaseAutomationRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  triggerPropId: string;
+  triggerEquals: string;
+  actions: DatabaseAutomationAction[];
+}
+
 export interface NotionDatabase {
   id: string;
   title: string;
@@ -273,6 +311,7 @@ export interface NotionDatabase {
   rows: Record<string, DatabaseRow>;
   canvasConfig?: DatabaseCanvasConfig;
   snapshots?: DatabaseSnapshotRecord[];
+  automations?: DatabaseAutomationRule[];
   hlc: string;
 }
 
@@ -284,6 +323,7 @@ export interface PageStyle {
 
 export interface NotionPage {
   id: string;
+  importedSourceId?: string;
   title: string;
   icon: string;
   cover?: string | null;
@@ -297,6 +337,7 @@ export interface NotionPage {
   canvasEdges?: CanvasEdge[];
   canvasStrokes?: CanvasInkStroke[];
   isFavorite: boolean;
+  isPinnedProject?: boolean;
   isTrashed: boolean;
   isReadOnly?: boolean;
   trashedAt?: number | null;
@@ -1571,6 +1612,75 @@ export interface NotebookLmEnterpriseConfigRecord {
   lastSyncStatus: string;
   lastSyncAt: string | null;
 }
+
+// ---------------------------------------------------------------------------
+// Active-Project Readiness Types (Sharing Roles, Comments, Inbox, MCP Writeback)
+// ---------------------------------------------------------------------------
+
+export type PageCollaboratorRole = 'viewer' | 'commenter' | 'editor';
+
+export interface PageShareGrantRecord {
+  id: string;
+  workspaceId: string;
+  pageId: string;
+  granteeEmail: string;
+  granteeName: string;
+  role: PageCollaboratorRole;
+  tokenPreview: string;
+  invitedBy: string;
+  revokedAt: string | null;
+  createdAt: string;
+  rawInviteToken?: string;
+}
+
+export interface PageCommentMessageRecord {
+  id: string;
+  threadId: string;
+  authorName: string;
+  authorEmail: string;
+  bodyMarkdown: string;
+  mentions: string[];
+  createdAt: string;
+}
+
+export interface PageCommentThreadRecord {
+  id: string;
+  pageId: string;
+  blockId: string | null;
+  anchorQuote: string;
+  status: 'open' | 'resolved';
+  createdBy: string;
+  resolvedBy: string | null;
+  resolvedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  messages: PageCommentMessageRecord[];
+}
+
+export interface WorkspaceNotificationRecord {
+  id: string;
+  recipient: string;
+  kind: 'mention' | 'comment_reply' | 'share_invite' | 'db_automation' | 'handoff';
+  title: string;
+  body: string;
+  pageId: string | null;
+  threadId: string | null;
+  actorName: string;
+  readAt: string | null;
+  createdAt: string;
+}
+
+export interface McpPendingPageWriteRecord {
+  id: string;
+  pageId: string;
+  actorName: string;
+  operation: 'append_markdown' | 'append_handoff';
+  heading: string;
+  markdownPayload: string;
+  linkedThreadId: string | null;
+  createdAt: string;
+}
+
 
 
 

@@ -8,6 +8,7 @@ import type {
   DatabaseProperty,
   DatabaseRow,
   EncryptedEnvelope,
+  McpPendingPageWriteRecord,
   NotionBlock,
   NotionDatabase,
   NotionPage,
@@ -80,6 +81,17 @@ import {
   savePendingOutbox,
   saveStoredVaultMaterial,
 } from '../lib/localStore';
+import {
+  computeHonestSyncSummary,
+  evaluateDatabaseRowChangeAutomations,
+  type MigrationDryRunReport,
+} from '../lib/activeProjectReadiness';
+import {
+  createOfflineFirstAttachment,
+  listAllPendingLocalAttachments,
+  subscribeAttachmentUpdates,
+  syncAllPendingAttachments,
+} from '../lib/attachmentStore';
 
 export interface VaultClientState {
   ready: boolean;
@@ -139,6 +151,11 @@ export function useWorkspaceEngine() {
 
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('synced');
   const [pendingCount, setPendingCount] = useState<number>(0);
+  const [attachmentSyncStats, setAttachmentSyncStats] = useState<{ pendingCount: number; failedCount: number }>({
+    pendingCount: 0,
+    failedCount: 0,
+  });
+  const [vaultKeyMismatch, setVaultKeyMismatch] = useState<boolean>(false);
   const [isOfflineSimulated, setIsOfflineSimulated] = useState<boolean>(false);
   const [lastSyncMs, setLastSyncMs] = useState<number | null>(null);
 
@@ -389,12 +406,15 @@ export function useWorkspaceEngine() {
           for (const env of data.envelopes) {
             try {
               const page = await decryptJson<NotionPage>(key, env.iv, env.ciphertext);
-              if (page && page.id) {
+                  if (page && page.id) {
                 hlcRef.current = receiveHlc(hlcRef.current, page.hlc, Date.now()).next;
                 decryptedPages.push(page);
               }
             } catch {
-              // Encrypted with a different vault key version; safely skip
+              // Encrypted with a different vault key version; record key mismatch if newer keyVersion
+              if ((env.keyVersion ?? 1) > vaultState.keyVersion) {
+                setVaultKeyMismatch(true);
+              }
             }
           }
 
@@ -415,14 +435,109 @@ export function useWorkspaceEngine() {
           }
         }
 
+        // 3. Pull any MCP agent handoff writebacks queued for E2EE pages and merge cleanly
+        const mcpWritesRes = await fetch('/api/mcp/pending-writes');
+        if (mcpWritesRes.ok) {
+          const mcpData = (await mcpWritesRes.json()) as { writes?: McpPendingPageWriteRecord[] };
+          const pendingWrites = mcpData.writes ?? [];
+          if (pendingWrites.length > 0) {
+            const ackIds: string[] = [];
+            const mutatedForSync: NotionPage[] = [];
+            setWorkspace((prev) => {
+              const nextPages = { ...prev.pages };
+              let changed = false;
+              for (const w of pendingWrites) {
+                const target = nextPages[w.pageId];
+                if (!target || target.isTrashed) continue;
+                const parsedBlocks = markdownToBlocks(w.markdownPayload, () => nextHlc());
+                if (parsedBlocks.length === 0) {
+                  ackIds.push(w.id);
+                  continue;
+                }
+                const hlc = nextHlc();
+                const ordered = getOrderedBlocks(target);
+                let tailOrder = ordered.length > 0 ? ordered[ordered.length - 1].order : null;
+                const nextBlocks = { ...target.blocks };
+                parsedBlocks.forEach((pb, idx) => {
+                  const orderKey = generateOrderKey(tailOrder, null);
+                  tailOrder = orderKey;
+                  const bId = `blk_mcp_${w.id.slice(-6)}_${idx}`;
+                  nextBlocks[bId] = {
+                    ...pb,
+                    id: bId,
+                    order: orderKey,
+                    hlc,
+                  };
+                });
+                const updatedPage: NotionPage = {
+                  ...target,
+                  blocks: nextBlocks,
+                  updatedAt: Date.now(),
+                  hlc,
+                };
+                nextPages[w.pageId] = updatedPage;
+                mutatedForSync.push(updatedPage);
+                ackIds.push(w.id);
+                changed = true;
+              }
+              if (!changed) return prev;
+              const nextWs: WorkspaceState = {
+                ...prev,
+                pages: nextPages,
+              };
+              void saveLocalWorkspace(nextWs);
+              for (const mp of mutatedForSync) {
+                void enqueueEncryptedPage(mp, nextPages);
+              }
+              void syncAgentIndex(nextPages);
+              return nextWs;
+            });
+
+            for (const id of ackIds) {
+              await fetch(`/api/mcp/pending-writes/${encodeURIComponent(id)}/ack`, {
+                method: 'POST',
+              }).catch(() => {});
+            }
+          }
+        }
+
+        // 4. Sync pending attachments and refresh counts
+        await syncAllPendingAttachments().catch(() => {});
+        const remainingAtts = await listAllPendingLocalAttachments().catch(() => []);
+        setAttachmentSyncStats({
+          pendingCount: remainingAtts.filter((a) => a.syncState === 'pending_upload').length,
+          failedCount: remainingAtts.filter((a) => a.syncState === 'sync_error').length,
+        });
+
         setLastSyncMs(Math.max(1, Math.round(performance.now() - start)));
         setSyncStatus(outboxRef.current.length > 0 ? 'pending' : 'synced');
       } catch {
         setSyncStatus('offline');
       }
     },
-    []
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [nextHlc, syncAgentIndex, vaultState.keyVersion]
   );
+
+  useEffect(() => {
+    let cancelled = false;
+    const refreshAttStats = async () => {
+      const pending = await listAllPendingLocalAttachments().catch(() => []);
+      if (cancelled) return;
+      setAttachmentSyncStats({
+        pendingCount: pending.filter((a) => a.syncState === 'pending_upload').length,
+        failedCount: pending.filter((a) => a.syncState === 'sync_error').length,
+      });
+    };
+    void refreshAttStats();
+    const unsub = subscribeAttachmentUpdates(() => {
+      void refreshAttStats();
+    });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, []);
 
   const enqueueEncryptedPage = useCallback(
     async (page: NotionPage, fullPagesMap: Record<string, NotionPage>) => {
@@ -1153,6 +1268,7 @@ export function useWorkspaceEngine() {
           | 'icon'
           | 'cover'
           | 'isFavorite'
+          | 'isPinnedProject'
           | 'isReadOnly'
           | 'mcpExposed'
           | 'tags'
@@ -1297,6 +1413,7 @@ export function useWorkspaceEngine() {
           buttonConfig: initial?.buttonConfig,
           sketchStrokes: initial?.sketchStrokes,
           sketchHeight: initial?.sketchHeight,
+          linkedDbConfig: initial?.linkedDbConfig,
           canvas: initial?.canvas,
           indent: initial?.indent ?? 0,
           order: generateOrderKey(prevOrder, nextOrder),
@@ -1703,10 +1820,22 @@ export function useWorkspaceEngine() {
 
   const updateDatabaseRow = useCallback(
     (pageId: string, rowId: string, propId: string, value: PropertyValue) => {
+      let notificationsToEmit: Array<{ recipient: string; title: string; body: string }> = [];
       mutatePage(pageId, (page, hlc) => {
         if (!page.database) return page;
         const row = page.database.rows[rowId];
         if (!row) return page;
+        const candidateProps: Record<string, PropertyValue> = {
+          ...row.properties,
+          [propId]: value,
+        };
+        const autoRes = evaluateDatabaseRowChangeAutomations(
+          page.database,
+          row.properties,
+          candidateProps,
+          propId
+        );
+        notificationsToEmit = autoRes.inboxNotifications;
         return {
           ...page,
           database: {
@@ -1715,7 +1844,10 @@ export function useWorkspaceEngine() {
               ...page.database.rows,
               [rowId]: {
                 ...row,
-                properties: { ...row.properties, [propId]: value },
+                properties: {
+                  ...candidateProps,
+                  ...autoRes.propertyPatch,
+                },
                 hlc,
               },
             },
@@ -1725,6 +1857,23 @@ export function useWorkspaceEngine() {
           hlc,
         };
       });
+
+      if (notificationsToEmit.length > 0 && !offlineSimRef.current) {
+        for (const n of notificationsToEmit) {
+          void fetch('/api/notifications/emit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              recipient: n.recipient,
+              kind: 'db_automation',
+              title: n.title,
+              body: n.body,
+              pageId,
+              actorName: 'Database Automation',
+            }),
+          }).catch(() => {});
+        }
+      }
     },
     [mutatePage]
   );
@@ -1776,7 +1925,12 @@ export function useWorkspaceEngine() {
   const updateDatabaseMeta = useCallback(
     (
       pageId: string,
-      patch: Partial<Pick<NotionDatabase, 'defaultView' | 'canvasConfig' | 'snapshots' | 'title' | 'description'>>
+      patch: Partial<
+        Pick<
+          NotionDatabase,
+          'defaultView' | 'canvasConfig' | 'snapshots' | 'title' | 'description' | 'automations'
+        >
+      >
     ) => {
       mutatePage(pageId, (page, hlc) => {
         if (!page.database) return page;
@@ -2837,6 +2991,94 @@ export function useWorkspaceEngine() {
     [enqueueEncryptedPage, nextHlc, pushUndoSnapshot]
   );
 
+  const applyProjectMigrationPlan = useCallback(
+    async (
+      report: MigrationDryRunReport
+    ): Promise<{ pageIds: string[]; attachmentsSaved: number }> => {
+      if (report.plannedPages.length === 0) {
+        return { pageIds: [], attachmentsSaved: 0 };
+      }
+      const hlc = nextHlc();
+      const targetIds = report.plannedPages.map((p) => p.targetPageId);
+
+      setWorkspace((prev) => {
+        pushUndoSnapshot(
+          prev.pages,
+          activePageIdRef.current,
+          `Migrate ${report.projectName}`,
+          false
+        );
+        const nextPages: Record<string, NotionPage> = { ...prev.pages };
+        const touched: NotionPage[] = [];
+
+        for (const planned of report.plannedPages) {
+          const stamped: NotionPage = {
+            ...planned.pageObject,
+            mcpConsentHlc:
+              planned.pageObject.mcpExposed && !prev.pages[planned.targetPageId]?.mcpExposed
+                ? hlc
+                : planned.pageObject.mcpConsentHlc,
+            updatedAt: Date.now(),
+            hlc,
+          };
+          nextPages[planned.targetPageId] = stamped;
+          touched.push(stamped);
+        }
+
+        const nextWs: WorkspaceState = {
+          ...prev,
+          pages: nextPages,
+          lastHlc: hlc,
+        };
+        void saveLocalWorkspace(nextWs);
+        syncChannelRef.current?.post({
+          type: 'CRDT_WORKSPACE_UPDATE',
+          deviceId: deviceIdRef.current,
+          senderTabId: tabIdRef.current,
+          state: nextWs,
+        });
+        for (const tp of touched) {
+          void enqueueEncryptedPage(tp, nextPages);
+        }
+        return nextWs;
+      });
+
+      let attachmentsSaved = 0;
+      for (const att of report.verifiedAttachments) {
+        const saved = await createOfflineFirstAttachment({
+          clientTempId: `att_mig_${att.sourceAttachmentId}`,
+          targetType: 'page',
+          targetId: att.targetPageId,
+          fileName: att.fileName,
+          mimeType: att.mimeType,
+          contentBase64: att.contentBase64,
+          description: `Migrated from ${report.projectName} (SHA-256 verified)`,
+          uploadedBy: displayNameRef.current || 'Migration Importer',
+          uploaderType: 'user',
+        });
+        if (saved.ok) {
+          attachmentsSaved += 1;
+        }
+      }
+
+      if (targetIds.length > 0) {
+        setActivePageId(targetIds[0]);
+      }
+      return { pageIds: targetIds, attachmentsSaved };
+    },
+    [enqueueEncryptedPage, nextHlc, pushUndoSnapshot]
+  );
+
+  const retryPendingAttachments = useCallback(async () => {
+    const res = await syncAllPendingAttachments();
+    const pending = await listAllPendingLocalAttachments().catch(() => []);
+    setAttachmentSyncStats({
+      pendingCount: pending.filter((a) => a.syncState === 'pending_upload').length,
+      failedCount: pending.filter((a) => a.syncState === 'sync_error').length,
+    });
+    return res;
+  }, []);
+
   const toggleOfflineSimulation = useCallback(() => {
     setIsOfflineSimulated((prev) => {
       const next = !prev;
@@ -3087,6 +3329,14 @@ export function useWorkspaceEngine() {
     }
   }, [flushOutboxAndPull, nextHlc, vaultState.keyVersion, workspace]);
 
+  const honestSyncSummary = computeHonestSyncSummary({
+    syncStatus: isOfflineSimulated || syncStatus === 'offline' ? 'offline' : syncStatus,
+    pendingOutboxCount: pendingCount,
+    pendingAttachmentCount: attachmentSyncStats.pendingCount,
+    failedAttachmentCount: attachmentSyncStats.failedCount,
+    vaultKeyMismatch,
+  });
+
   return {
     workspace,
     activePageId,
@@ -3103,6 +3353,9 @@ export function useWorkspaceEngine() {
     agentBoardEventTick,
     syncStatus,
     pendingCount,
+    attachmentSyncStats,
+    vaultKeyMismatch,
+    honestSyncSummary,
     lastSyncMs,
     isOfflineSimulated,
     vaultState,
@@ -3152,6 +3405,8 @@ export function useWorkspaceEngine() {
     linkUnlinkedMention,
     linkAllUnlinkedMentions,
     importPagesBatch,
+    applyProjectMigrationPlan,
+    retryPendingAttachments,
     canUndo: historyMeta.canUndo,
     canRedo: historyMeta.canRedo,
     undoCount: historyMeta.undoCount,

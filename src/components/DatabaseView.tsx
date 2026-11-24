@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import type {
   ButtonAutomationSpec,
+  DatabaseAutomationRule,
   DatabaseCanvasConfig,
   DatabaseProperty,
   DatabaseRow,
@@ -53,7 +54,7 @@ interface DatabaseViewProps {
   onDeleteRow: (rowId: string) => void;
   onAddProperty: (prop: Omit<DatabaseProperty, 'id'>) => void;
   onUpdateDatabaseMeta?: (
-    patch: Partial<Pick<NotionDatabase, 'defaultView' | 'canvasConfig' | 'snapshots'>>
+    patch: Partial<Pick<NotionDatabase, 'defaultView' | 'canvasConfig' | 'snapshots' | 'automations'>>
   ) => void;
   onImportCsv?: (csvText: string) => number;
   onExecuteButton?: (
@@ -98,6 +99,12 @@ export function DatabaseView({
   const [newColRollupAgg, setNewColRollupAgg] = useState<RollupAggregationType>('sum');
   const [tableScrollTop, setTableScrollTop] = useState(0);
   const [dragRowId, setDragRowId] = useState<string | null>(null);
+  const [showAutomations, setShowAutomations] = useState(false);
+  const [autoTriggerPropId, setAutoTriggerPropId] = useState<string>('');
+  const [autoTriggerEquals, setAutoTriggerEquals] = useState<string>('In Review');
+  const [autoActionKind, setAutoActionKind] = useState<'notify_inbox' | 'set_property'>('notify_inbox');
+  const [autoTargetPropId, setAutoTargetPropId] = useState<string>('');
+  const [autoTargetValue, setAutoTargetValue] = useState<string>('@qa-lead');
   const [csvNotice, setCsvNotice] = useState<string | null>(null);
   const csvInputRef = useRef<HTMLInputElement>(null);
 
@@ -621,6 +628,32 @@ export function DatabaseView({
             </select>
           </div>
 
+          {!readOnly && onUpdateDatabaseMeta && (
+            <button
+              type="button"
+              data-testid="db-automations-btn"
+              aria-expanded={showAutomations}
+              onClick={() => {
+                if (!autoTriggerPropId) {
+                  const defaultTrigger =
+                    statusProp?.id || database.properties[0]?.id || '';
+                  setAutoTriggerPropId(defaultTrigger);
+                }
+                if (!autoTargetPropId) {
+                  const nonTrigger = database.properties.find(
+                    (p) => p.id !== (statusProp?.id || '') && p.type !== 'title'
+                  );
+                  setAutoTargetPropId(nonTrigger?.id || database.properties[0]?.id || '');
+                }
+                setShowAutomations((prev) => !prev);
+              }}
+              className="inline-flex h-8 items-center gap-1 rounded-md border border-black/[0.09] px-2.5 text-xs font-medium text-[#5A5852] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:border-white/[0.1] dark:text-[#B4B3AE] dark:hover:bg-white/[0.06] dark:hover:text-white"
+            >
+              <Zap className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+              Automations ({(database.automations ?? []).length})
+            </button>
+          )}
+
           {!readOnly && (
             <button
               type="button"
@@ -628,7 +661,7 @@ export function DatabaseView({
                 const id = onAddRow();
                 setPeekRowId(id);
               }}
-              className="flex h-8 items-center gap-1 rounded-md bg-[#2383E2] px-3 text-xs font-medium text-white whitespace-nowrap transition-colors hover:bg-[#1A73CC]"
+              className="flex h-8 items-center gap-1 rounded-md bg-[#2383E2] px-3 text-xs font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#1A73CC]"
             >
               <Plus className="h-3.5 w-3.5" />
               New
@@ -636,6 +669,203 @@ export function DatabaseView({
           )}
         </div>
       </div>
+
+      {showAutomations && !readOnly && onUpdateDatabaseMeta && (
+        <div
+          data-testid="db-automations-panel"
+          className="mb-3 rounded-lg border border-black/[0.09] bg-[#FBFBFA] p-3.5 text-xs dark:border-white/[0.1] dark:bg-[#1E1E1E] space-y-3"
+        >
+          <div className="flex items-center justify-between">
+            <div>
+              <div className="font-semibold text-[#37352F] dark:text-white">
+                Database Property-Change Automations
+              </div>
+              <div className="text-[11px] text-[#787774] dark:text-[#9B9A97]">
+                Trigger assignee updates or Inbox notifications automatically when a tracker field changes.
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowAutomations(false)}
+              className="text-[11px] text-[#787774] hover:text-[#37352F] dark:hover:text-white"
+            >
+              Close
+            </button>
+          </div>
+
+          {(database.automations ?? []).length > 0 && (
+            <div className="space-y-1.5">
+              {(database.automations ?? []).map((rule) => {
+                const trigName =
+                  database.properties.find((p) => p.id === rule.triggerPropId)?.name ||
+                  rule.triggerPropId;
+                return (
+                  <div
+                    key={rule.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded border border-black/[0.08] bg-white px-3 py-2 dark:border-white/[0.09] dark:bg-[#252525]"
+                  >
+                    <div className="text-[#37352F] dark:text-[#E6E5E1]">
+                      <span className="font-medium">{rule.name}</span>
+                      <span className="text-[#787774] dark:text-[#9B9A97]">
+                        {' '}
+                        · When {trigName} = {rule.triggerEquals}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextRules = (database.automations ?? []).map((r) =>
+                            r.id === rule.id ? { ...r, enabled: !r.enabled } : r
+                          );
+                          onUpdateDatabaseMeta({ automations: nextRules });
+                        }}
+                        className="text-[11px] font-medium text-[#2383E2] hover:underline whitespace-nowrap shrink-0"
+                      >
+                        {rule.enabled ? 'Enabled' : 'Paused'}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Delete automation ${rule.name}`}
+                        onClick={() => {
+                          const nextRules = (database.automations ?? []).filter(
+                            (r) => r.id !== rule.id
+                          );
+                          onUpdateDatabaseMeta({ automations: nextRules });
+                        }}
+                        className="text-[#787774] hover:text-red-600"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-5 gap-2 items-end pt-1">
+            <label className="flex flex-col gap-1 text-[11px] text-[#5C5A54] dark:text-[#A3A29E]">
+              <span>When Property</span>
+              <select
+                value={autoTriggerPropId}
+                onChange={(e) => setAutoTriggerPropId(e.target.value)}
+                className="h-8 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] dark:border-white/[0.14] dark:bg-[#252525] dark:text-[#E6E5E1]"
+              >
+                {database.properties.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="flex flex-col gap-1 text-[11px] text-[#5C5A54] dark:text-[#A3A29E]">
+              <span>Equals Value</span>
+              <input
+                type="text"
+                value={autoTriggerEquals}
+                onChange={(e) => setAutoTriggerEquals(e.target.value)}
+                placeholder="In Review"
+                className="h-8 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] dark:border-white/[0.14] dark:bg-[#252525] dark:text-[#E6E5E1]"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1 text-[11px] text-[#5C5A54] dark:text-[#A3A29E]">
+              <span>Then Action</span>
+              <select
+                value={autoActionKind}
+                onChange={(e) =>
+                  setAutoActionKind(e.target.value as 'notify_inbox' | 'set_property')
+                }
+                className="h-8 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] dark:border-white/[0.14] dark:bg-[#252525] dark:text-[#E6E5E1]"
+              >
+                <option value="notify_inbox">Notify @handle in Inbox</option>
+                <option value="set_property">Set Another Property</option>
+              </select>
+            </label>
+
+            {autoActionKind === 'set_property' ? (
+              <label className="flex flex-col gap-1 text-[11px] text-[#5C5A54] dark:text-[#A3A29E]">
+                <span>Target Property &amp; Value</span>
+                <div className="flex gap-1">
+                  <select
+                    value={autoTargetPropId}
+                    onChange={(e) => setAutoTargetPropId(e.target.value)}
+                    className="h-8 w-1/2 rounded border border-black/[0.12] bg-white px-1.5 text-xs text-[#37352F] dark:border-white/[0.14] dark:bg-[#252525] dark:text-[#E6E5E1]"
+                  >
+                    {database.properties
+                      .filter((p) => p.id !== autoTriggerPropId)
+                      .map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                  </select>
+                  <input
+                    type="text"
+                    value={autoTargetValue}
+                    onChange={(e) => setAutoTargetValue(e.target.value)}
+                    placeholder="@qa-lead"
+                    className="h-8 w-1/2 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] dark:border-white/[0.14] dark:bg-[#252525] dark:text-[#E6E5E1]"
+                  />
+                </div>
+              </label>
+            ) : (
+              <label className="flex flex-col gap-1 text-[11px] text-[#5C5A54] dark:text-[#A3A29E]">
+                <span>Recipient Handle</span>
+                <input
+                  type="text"
+                  value={autoTargetValue}
+                  onChange={(e) => setAutoTargetValue(e.target.value)}
+                  placeholder="@qa-lead"
+                  className="h-8 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] dark:border-white/[0.14] dark:bg-[#252525] dark:text-[#E6E5E1]"
+                />
+              </label>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                if (!autoTriggerPropId || !autoTriggerEquals.trim()) return;
+                const trigProp = database.properties.find((p) => p.id === autoTriggerPropId);
+                const newRule: DatabaseAutomationRule = {
+                  id: `auto_${Date.now().toString(36)}`,
+                  name:
+                    autoActionKind === 'notify_inbox'
+                      ? `Notify ${autoTargetValue || '@qa-lead'} on ${autoTriggerEquals}`
+                      : `Auto-set field on ${trigProp?.name || 'change'} = ${autoTriggerEquals}`,
+                  enabled: true,
+                  triggerPropId: autoTriggerPropId,
+                  triggerEquals: autoTriggerEquals.trim(),
+                  actions:
+                    autoActionKind === 'notify_inbox'
+                      ? [
+                          {
+                            kind: 'notify_inbox',
+                            recipient: autoTargetValue.trim() || '@qa-lead',
+                            messageTemplate: `{{row.title}} moved to ${autoTriggerEquals.trim()}`,
+                          },
+                        ]
+                      : [
+                          {
+                            kind: 'set_property',
+                            targetPropId: autoTargetPropId,
+                            value: autoTargetValue,
+                          },
+                        ],
+                };
+                onUpdateDatabaseMeta({
+                  automations: [...(database.automations ?? []), newRule],
+                });
+              }}
+              className="h-8 rounded-md bg-[#37352F] px-3 text-xs font-medium text-white whitespace-nowrap shrink-0 hover:bg-[#262520] dark:bg-[#E6E5E1] dark:text-[#191919]"
+            >
+              Add Rule
+            </button>
+          </div>
+        </div>
+      )}
 
       {csvNotice && (
         <div className="mb-3 flex items-center justify-between rounded-md border border-emerald-600/25 bg-emerald-500/[0.07] px-3 py-1.5 text-xs text-emerald-800 dark:text-emerald-300">

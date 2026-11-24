@@ -210,6 +210,7 @@ export async function readBrowserFileToBase64(file: File): Promise<{
 }
 
 export async function createOfflineFirstAttachment(params: {
+  clientTempId?: string;
   targetType: AttachmentTargetType;
   targetId: string;
   fileName: string;
@@ -226,7 +227,33 @@ export async function createOfflineFirstAttachment(params: {
 
   const bytes = decodeBase64ToBytesPure(validated.contentBase64);
   const sha256 = await computeSha256HexClient(bytes);
-  const clientTempId = `att_local_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
+  const existingForTarget = await listLocalAttachmentsForTarget(
+    validated.targetType,
+    validated.targetId
+  );
+  const matchingExisting = existingForTarget.find(
+    (item) =>
+      (params.clientTempId && item.clientTempId === params.clientTempId) ||
+      (item.fileName === validated.fileName && item.sha256 === sha256)
+  );
+  if (matchingExisting) {
+    if (matchingExisting.syncState === 'synced') {
+      const { contentBase64: _strip, ...meta } = matchingExisting;
+      return { ok: true, record: meta };
+    }
+    const onlineNow = typeof navigator === 'undefined' ? true : navigator.onLine;
+    if (!onlineNow) {
+      const { contentBase64: _strip, ...meta } = matchingExisting;
+      return { ok: true, record: meta };
+    }
+    const retried = await uploadLocalAttachmentToServer(matchingExisting);
+    return { ok: true, record: retried };
+  }
+
+  const clientTempId =
+    params.clientTempId?.trim() ||
+    `att_local_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
   const localEntry: LocalStoredAttachment = {
     id: clientTempId,

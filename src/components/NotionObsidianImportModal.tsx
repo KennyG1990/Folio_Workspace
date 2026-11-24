@@ -1,11 +1,21 @@
 import React, { useRef, useState } from 'react';
-import { CheckCircle2, Database, FileText, Sparkles, Upload, X } from 'lucide-react';
+import { CheckCircle2, Database, FileText, FolderGit2, Sparkles, Upload, X } from 'lucide-react';
+import type { NotionPage } from '../types/notion';
 import { parseImportedDocument, type ImportedPagePayload } from '../lib/notionFeatures';
+import {
+  buildKotorProjectMigrationBundle,
+  planProjectMigration,
+  type MigrationDryRunReport,
+} from '../lib/activeProjectReadiness';
 
 interface NotionObsidianImportModalProps {
   isOpen: boolean;
+  existingPages?: Record<string, NotionPage>;
   onClose: () => void;
   onImportPages: (docs: ImportedPagePayload[]) => string[];
+  onApplyMigrationPlan?: (
+    report: MigrationDryRunReport
+  ) => Promise<{ pageIds: string[]; attachmentsSaved: number }>;
 }
 
 const SAMPLE_BUNDLE: Array<{ fileName: string; content: string }> = [
@@ -35,11 +45,15 @@ Wire MCP agent handoff board,Backlog,3,2026-12-09,false`,
 
 export function NotionObsidianImportModal({
   isOpen,
+  existingPages = {},
   onClose,
   onImportPages,
+  onApplyMigrationPlan,
 }: NotionObsidianImportModalProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [stagedDocs, setStagedDocs] = useState<ImportedPagePayload[]>([]);
+  const [stagedMigrationReport, setStagedMigrationReport] =
+    useState<MigrationDryRunReport | null>(null);
   const [pasteFileName, setPasteFileName] = useState('Imported Notes a1b2c3d4e5f60718293a4b5c6d7e8f90.md');
   const [pasteContent, setPasteContent] = useState('');
   const [isDragging, setIsDragging] = useState(false);
@@ -57,6 +71,7 @@ export function NotionObsidianImportModal({
       parsed.push(parseImportedDocument(file.name, text, hlc));
     }
     if (parsed.length > 0) {
+      setStagedMigrationReport(null);
       setStagedDocs((prev) => [...prev, ...parsed]);
     }
   };
@@ -68,6 +83,7 @@ export function NotionObsidianImportModal({
       pasteContent,
       hlc
     );
+    setStagedMigrationReport(null);
     setStagedDocs((prev) => [...prev, parsed]);
     setPasteContent('');
   };
@@ -76,10 +92,24 @@ export function NotionObsidianImportModal({
     const parsed = SAMPLE_BUNDLE.map((item) =>
       parseImportedDocument(item.fileName, item.content, hlc)
     );
+    setStagedMigrationReport(null);
     setStagedDocs(parsed);
   };
 
-  const handleConfirmImport = () => {
+  const handleStageKotorContinuityPack = () => {
+    const bundle = buildKotorProjectMigrationBundle();
+    const report = planProjectMigration(existingPages, bundle, hlc);
+    setStagedDocs([]);
+    setStagedMigrationReport(report);
+  };
+
+  const handleConfirmImport = async () => {
+    if (stagedMigrationReport && onApplyMigrationPlan) {
+      await onApplyMigrationPlan(stagedMigrationReport);
+      setStagedMigrationReport(null);
+      onClose();
+      return;
+    }
     if (stagedDocs.length === 0) return;
     onImportPages(stagedDocs);
     setStagedDocs([]);
@@ -155,11 +185,22 @@ export function NotionObsidianImportModal({
                 type="button"
                 data-testid="load-sample-import-btn"
                 onClick={handleLoadSampleBundle}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[#2383E2]/35 bg-[#2383E2]/10 px-3 py-1.5 text-xs font-medium text-[#2383E2] hover:bg-[#2383E2]/15"
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#2383E2]/35 bg-[#2383E2]/10 px-3 py-1.5 text-xs font-medium text-[#2383E2] whitespace-nowrap shrink-0 hover:bg-[#2383E2]/15"
               >
                 <Sparkles className="h-3.5 w-3.5" />
                 Load Notion + Obsidian Sample Bundle
               </button>
+              {onApplyMigrationPlan && (
+                <button
+                  type="button"
+                  data-testid="load-kotor-migration-pack-btn"
+                  onClick={handleStageKotorContinuityPack}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#0F7B6C]/35 bg-[#0F7B6C]/10 px-3 py-1.5 text-xs font-medium text-[#0F7B6C] whitespace-nowrap shrink-0 hover:bg-[#0F7B6C]/15 dark:text-[#4DAB9A]"
+                >
+                  <FolderGit2 className="h-3.5 w-3.5" />
+                  Load KotOR Active Project Pack
+                </button>
+              )}
             </div>
             <input
               ref={fileInputRef}
@@ -206,6 +247,60 @@ export function NotionObsidianImportModal({
               </button>
             </div>
           </div>
+
+          {/* Staged Active-Project Migration Dry-Run Report */}
+          {stagedMigrationReport && (
+            <div
+              data-testid="staged-migration-report"
+              className="space-y-2.5 rounded-lg border border-[#0F7B6C]/30 bg-[#0F7B6C]/[0.05] p-3.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-xs font-semibold text-[#0F7B6C] dark:text-[#4DAB9A]">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  Dry-Run Continuity Report · {stagedMigrationReport.plannedPages.length} project artifacts
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setStagedMigrationReport(null)}
+                  className="text-[11px] text-[#787774] hover:text-[#37352F] dark:hover:text-white"
+                >
+                  Clear
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums text-[#5A5852] dark:text-[#B4B3AE]">
+                <span>Create: {stagedMigrationReport.createCount}</span>
+                <span aria-hidden="true">·</span>
+                <span>Idempotent update: {stagedMigrationReport.updateCount}</span>
+                <span aria-hidden="true">·</span>
+                <span>Duplicates: {stagedMigrationReport.duplicateCount}</span>
+                <span aria-hidden="true">·</span>
+                <span>Hierarchy edges: {stagedMigrationReport.preservedHierarchyLinks}</span>
+                <span aria-hidden="true">·</span>
+                <span>Remapped links: {stagedMigrationReport.remappedWikiLinksCount}</span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  Attachments SHA-256 verified: {stagedMigrationReport.verifiedAttachmentsCount}/
+                  {stagedMigrationReport.verifiedAttachments.length}
+                </span>
+              </div>
+              <div className="space-y-1.5">
+                {stagedMigrationReport.plannedPages.map((p) => (
+                  <div
+                    key={p.targetPageId}
+                    className="flex items-center justify-between gap-3 rounded-md border border-black/[0.07] bg-white px-3 py-2 text-xs dark:border-white/[0.08] dark:bg-[#252525]"
+                  >
+                    <span className="truncate font-medium text-[#37352F] dark:text-white">
+                      {p.icon} {p.title}
+                    </span>
+                    <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[#787774]">
+                      {p.action.toUpperCase()} ·{' '}
+                      {p.resolvedParentPageId ? `child of ${p.resolvedParentPageId}` : 'root project'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Staged Preview */}
           {stagedDocs.length > 0 && (
@@ -270,11 +365,13 @@ export function NotionObsidianImportModal({
             <button
               type="button"
               data-testid="confirm-import-btn"
-              disabled={stagedDocs.length === 0}
-              onClick={handleConfirmImport}
+              disabled={stagedDocs.length === 0 && !stagedMigrationReport}
+              onClick={() => void handleConfirmImport()}
               className="rounded-md bg-[#2383E2] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#1A73CC] disabled:opacity-40"
             >
-              Import {stagedDocs.length > 0 ? `(${stagedDocs.length})` : ''} into Vault
+              {stagedMigrationReport
+                ? `Import Project Pack (${stagedMigrationReport.plannedPages.length})`
+                : `Import ${stagedDocs.length > 0 ? `(${stagedDocs.length})` : ''} into Vault`}
             </button>
           </div>
         </div>

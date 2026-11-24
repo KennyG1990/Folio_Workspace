@@ -29,6 +29,8 @@ import { CanvasView } from './components/CanvasView';
 import { AuthScreen } from './components/AuthScreen';
 import { DailyNotesView } from './components/DailyNotesView';
 import { TypedObjectsView } from './components/TypedObjectsView';
+import { ActiveProjectReadinessView } from './components/ActiveProjectReadinessView';
+import { PageCommentsDrawer } from './components/PageCommentsDrawer';
 import { OfflineIndicator } from './components/PWAInstallBanner';
 import { Columns2, X } from 'lucide-react';
 import { getOrderedBlocks } from './lib/crdt';
@@ -51,6 +53,7 @@ export default function App() {
   );
   const [activeView, setActiveView] = useState<
     | 'page'
+    | 'active-project-readiness'
     | 'daily-notes'
     | 'typed-objects'
     | 'knowledge-graph'
@@ -75,6 +78,12 @@ export default function App() {
   const [importOpen, setImportOpen] = useState(false);
   const [captureOpen, setCaptureOpen] = useState(false);
   const [publishOpen, setPublishOpen] = useState(false);
+  const [commentsDrawer, setCommentsDrawer] = useState<{
+    open: boolean;
+    blockId: string | null;
+    quote: string;
+  }>({ open: false, blockId: null, quote: '' });
+  const [inboxRefreshTick, setInboxRefreshTick] = useState<number>(0);
   const [splitPageId, setSplitPageId] = useState<string | null>(null);
   const [commandToast, setCommandToast] = useState<string | null>(null);
 
@@ -623,6 +632,11 @@ export default function App() {
         isOpen={sidebarOpen}
         syncStatus={engine.syncStatus}
         pendingCount={engine.pendingCount}
+        honestSyncSummary={engine.honestSyncSummary}
+        onRetryPendingAttachments={() => {
+          void engine.retryPendingAttachments();
+          showCommandToast('Retrying queued attachment uploads…');
+        }}
         onCloseMobile={() => {
           if (window.innerWidth < 1024) setSidebarOpen(false);
         }}
@@ -631,6 +645,7 @@ export default function App() {
           engine.setActivePageId(id);
           setActiveView('page');
         }}
+        onSelectActiveProjectReadiness={() => setActiveView('active-project-readiness')}
         onSelectDailyNotes={() => setActiveView('daily-notes')}
         onSelectTypedObjects={() => setActiveView('typed-objects')}
         onSelectKnowledgeGraph={() => setActiveView('knowledge-graph')}
@@ -652,6 +667,10 @@ export default function App() {
           setActiveView('page');
         }}
         onToggleFavorite={(id, isFavorite) => engine.updatePageMeta(id, { isFavorite })}
+        onTogglePinProject={(id, isPinnedProject) => {
+          engine.updatePageMeta(id, { isPinnedProject });
+          showCommandToast(isPinnedProject ? 'Pinned to Projects' : 'Unpinned from Projects');
+        }}
         onTrashPage={(id) => engine.trashPage(id)}
         onRestorePage={(id) => {
           engine.restorePage(id);
@@ -689,6 +708,7 @@ export default function App() {
           splitActive={Boolean(splitPage)}
           isCanvasMode={activePage?.canvasMode === 'canvas'}
           authUser={authUser}
+          inboxRefreshTick={inboxRefreshTick}
           onUndo={() => {
             if (engine.undo()) showCommandToast('Undid last workspace edit');
           }}
@@ -709,6 +729,15 @@ export default function App() {
             engine.setPageCanvasMode(activePage.id, mode);
           }}
           onOpenPublish={() => setPublishOpen(true)}
+          onOpenComments={() =>
+            setCommentsDrawer({ open: true, blockId: null, quote: '' })
+          }
+          onTogglePinProject={() => {
+            if (!activePage) return;
+            const nextPinned = !activePage.isPinnedProject;
+            engine.updatePageMeta(activePage.id, { isPinnedProject: nextPinned });
+            showCommandToast(nextPinned ? 'Pinned to Projects' : 'Unpinned from Projects');
+          }}
           onOpenAuth={() => setShowAuthScreen(true)}
           onLogout={handleLogout}
           onChangePassword={handleChangePassword}
@@ -759,7 +788,8 @@ export default function App() {
           }}
         />
 
-        <main className="flex-1 overflow-y-auto">
+        <div className="flex flex-1 min-h-0 overflow-hidden">
+          <main className="flex-1 min-w-0 overflow-y-auto">
           {activeView === 'agent-board' ? (
             <AgentBoardView
               pages={engine.workspace.pages}
@@ -920,6 +950,26 @@ export default function App() {
                 engine.createTypedObjectPage(objectType, title)
               }
             />
+          ) : activeView === 'active-project-readiness' ? (
+            <ActiveProjectReadinessView
+              pages={engine.workspace.pages}
+              vaultFingerprint={engine.vaultState.fingerprint}
+              honestSyncSummary={engine.honestSyncSummary}
+              onBackToPage={() => setActiveView('page')}
+              onSelectPage={(pageId) => {
+                engine.setActivePageId(pageId);
+                setActiveView('page');
+              }}
+              onApplyMigrationPlan={async (report) => {
+                const res = await engine.applyProjectMigrationPlan(report);
+                showCommandToast(
+                  `Verified KotOR Project Pack (${res.pageIds.length} pages, ${res.attachmentsSaved} SHA-256 attachments)`
+                );
+                return res;
+              }}
+              onForceSyncNow={engine.forceSyncNow}
+              onOpenImportModal={() => setImportOpen(true)}
+            />
           ) : activePage ? (
             <div
               className={
@@ -997,6 +1047,16 @@ export default function App() {
                         sourceText: text,
                       })
                     }
+                    onOpenCommentsForBlock={(blockId, quote) =>
+                      setCommentsDrawer({ open: true, blockId, quote })
+                    }
+                    onUpdateSourceDbRow={(sourcePageId, rowId, propId, value) => {
+                      engine.updateDatabaseRow(sourcePageId, rowId, propId, value);
+                      setInboxRefreshTick((t) => t + 1);
+                    }}
+                    onAddSourceDbRow={(sourcePageId, initialProps) =>
+                      engine.addDatabaseRow(sourcePageId, initialProps)
+                    }
                     onUpdatePageMeta={(patch) => engine.updatePageMeta(activePage.id, patch)}
                     onAddBlock={(afterId, initial) => engine.addBlock(activePage.id, afterId, initial)}
                     onUpdateBlock={(blockId, patch) => engine.updateBlock(activePage.id, blockId, patch)}
@@ -1038,9 +1098,10 @@ export default function App() {
                         allPages={engine.workspace.pages}
                         readOnly={Boolean(activePage.isReadOnly)}
                         onAddRow={(initialProps) => engine.addDatabaseRow(activePage.id, initialProps)}
-                        onUpdateRow={(rowId, propId, value) =>
-                          engine.updateDatabaseRow(activePage.id, rowId, propId, value)
-                        }
+                        onUpdateRow={(rowId, propId, value) => {
+                          engine.updateDatabaseRow(activePage.id, rowId, propId, value);
+                          setInboxRefreshTick((t) => t + 1);
+                        }}
                         onDeleteRow={(rowId) => engine.deleteDatabaseRow(activePage.id, rowId)}
                         onAddProperty={(prop) => engine.addDatabaseProperty(activePage.id, prop)}
                         onUpdateDatabaseMeta={(patch) => engine.updateDatabaseMeta(activePage.id, patch)}
@@ -1108,6 +1169,13 @@ export default function App() {
                       selfClientId={engine.selfClientId}
                       onAttachInlineDatabase={() =>
                         engine.attachInlineDatabase(splitPage.id, `${splitPage.title} · Database`)
+                      }
+                      onUpdateSourceDbRow={(sourcePageId, rowId, propId, value) => {
+                        engine.updateDatabaseRow(sourcePageId, rowId, propId, value);
+                        setInboxRefreshTick((t) => t + 1);
+                      }}
+                      onAddSourceDbRow={(sourcePageId, initialProps) =>
+                        engine.addDatabaseRow(sourcePageId, initialProps)
                       }
                       onUpdatePageMeta={(patch) => engine.updatePageMeta(splitPage.id, patch)}
                       onAddBlock={(afterId, initial) => engine.addBlock(splitPage.id, afterId, initial)}
@@ -1179,7 +1247,21 @@ export default function App() {
               </button>
             </div>
           )}
-        </main>
+          </main>
+
+          <PageCommentsDrawer
+            isOpen={commentsDrawer.open && activeView === 'page'}
+            page={activePage}
+            activeAuthorName={authUser?.displayName || engine.displayName || 'Collaborator'}
+            draftAnchorBlockId={commentsDrawer.blockId}
+            draftAnchorQuote={commentsDrawer.quote}
+            onClearDraftAnchor={() =>
+              setCommentsDrawer((prev) => ({ ...prev, blockId: null, quote: '' }))
+            }
+            onClose={() => setCommentsDrawer({ open: false, blockId: null, quote: '' })}
+            onNotificationsChanged={() => setInboxRefreshTick((t) => t + 1)}
+          />
+        </div>
       </div>
 
       <AiAssistPanel
@@ -1219,6 +1301,7 @@ export default function App() {
 
       <NotionObsidianImportModal
         isOpen={importOpen}
+        existingPages={engine.workspace.pages}
         onClose={() => setImportOpen(false)}
         onImportPages={(docs) => {
           const ids = engine.importPagesBatch(docs);
@@ -1226,7 +1309,20 @@ export default function App() {
           showCommandToast(`Imported ${ids.length} document${ids.length === 1 ? '' : 's'} into E2EE vault`);
           return ids;
         }}
+        onApplyMigrationPlan={async (report) => {
+          const res = await engine.applyProjectMigrationPlan(report);
+          if (res.pageIds[0]) {
+            engine.setActivePageId(res.pageIds[0]);
+          }
+          setActiveView('page');
+          showCommandToast(
+            `Imported KotOR Project Pack (${res.pageIds.length} pages, ${res.attachmentsSaved} SHA-256 attachments)`
+          );
+          return res;
+        }}
       />
+
+
 
       <QuickCaptureModal
         isOpen={captureOpen}

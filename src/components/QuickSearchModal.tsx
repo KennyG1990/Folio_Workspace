@@ -22,7 +22,11 @@ import {
   Zap,
 } from 'lucide-react';
 import type { NotionPage } from '../types/notion';
-import { buildEncryptedSearchIndex, searchEncryptedIndex } from '../lib/encryptedSearch';
+import {
+  buildEncryptedSearchIndex,
+  parseSearchQuery,
+  searchEncryptedIndex,
+} from '../lib/encryptedSearch';
 import {
   filterShortcuts,
   isHelpCommandQuery,
@@ -193,6 +197,11 @@ export function QuickSearchModal({
   // Purely client-side inverted search index over decrypted pages, blocks, DB cells & #tags
   const searchIndex = useMemo(() => buildEncryptedSearchIndex(pages), [pages]);
   const tagStats = useMemo(() => collectWorkspaceTagStats(pages), [pages]);
+
+  const parsedQuery = useMemo(
+    () => parseSearchQuery(isCommandMode ? '' : query),
+    [isCommandMode, query]
+  );
 
   const results = useMemo(
     () =>
@@ -737,7 +746,11 @@ export function QuickSearchModal({
 
                   <div className="flex items-center justify-between px-2.5 py-1 text-[11px] font-medium text-[#787774]">
                     <span>
-                      Matches ({results.length}) {selectedTag ? `· filtered by #${selectedTag}` : ''}
+                      Matches ({results.length}){' '}
+                      {parsedQuery.exactPhrases.length > 0
+                        ? `· exact phrase "${parsedQuery.exactPhrases.join('", "')}"`
+                        : ''}
+                      {selectedTag ? ` · filtered by #${selectedTag}` : ''}
                     </span>
                     <span className="font-mono text-[10px]">
                       {searchIndex.docs.length} decrypted docs indexed

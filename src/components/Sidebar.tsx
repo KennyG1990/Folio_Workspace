@@ -18,13 +18,16 @@ import {
   MoreHorizontal,
   Network,
   PanelLeftClose,
+  Pin,
   PlayCircle,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   Settings,
   Shapes,
   Shield,
+  ShieldCheck,
   Sliders,
   Star,
   Terminal,
@@ -33,6 +36,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { AuthUserProfile, NotionPage, SyncStatus } from '../types/notion';
+import type { HonestSyncSummary } from '../lib/activeProjectReadiness';
 import { pageToMarkdown } from '../lib/markdown';
 import { collectWorkspaceTagStats, filterPagesByTag } from '../lib/pageTags';
 import { TagCloud } from './TagCloud';
@@ -44,6 +48,7 @@ interface SidebarProps {
   activePageId: string;
   activeView:
     | 'page'
+    | 'active-project-readiness'
     | 'daily-notes'
     | 'typed-objects'
     | 'knowledge-graph'
@@ -60,9 +65,12 @@ interface SidebarProps {
   isOpen: boolean;
   syncStatus: SyncStatus;
   pendingCount: number;
+  honestSyncSummary?: HonestSyncSummary;
+  onRetryPendingAttachments?: () => void;
   onCloseMobile: () => void;
   onToggleCollapse: () => void;
   onSelectPage: (id: string) => void;
+  onSelectActiveProjectReadiness: () => void;
   onSelectDailyNotes: () => void;
   onSelectTypedObjects: () => void;
   onSelectKnowledgeGraph: () => void;
@@ -78,6 +86,7 @@ interface SidebarProps {
   onCreatePage: (parentId?: string | null, pageType?: 'page' | 'database') => void;
   onDuplicatePage: (id: string) => void;
   onToggleFavorite: (id: string, isFavorite: boolean) => void;
+  onTogglePinProject?: (id: string, isPinnedProject: boolean) => void;
   onTrashPage: (id: string) => void;
   onRestorePage: (id: string) => void;
   onOpenSearch: () => void;
@@ -100,9 +109,12 @@ export function Sidebar({
   isOpen,
   syncStatus,
   pendingCount,
+  honestSyncSummary,
+  onRetryPendingAttachments,
   onCloseMobile,
   onToggleCollapse,
   onSelectPage,
+  onSelectActiveProjectReadiness,
   onSelectDailyNotes,
   onSelectTypedObjects,
   onSelectKnowledgeGraph,
@@ -118,6 +130,7 @@ export function Sidebar({
   onCreatePage,
   onDuplicatePage,
   onToggleFavorite,
+  onTogglePinProject,
   onTrashPage,
   onRestorePage,
   onOpenSearch,
@@ -132,10 +145,50 @@ export function Sidebar({
 }: SidebarProps) {
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({
     page_welcome: true,
+    page_kotor_project_home: true,
+  });
+  const [sectionOpen, setSectionOpen] = useState<{
+    pinned: boolean;
+    favorites: boolean;
+    workspace: boolean;
+  }>(() => {
+    if (typeof window === 'undefined') {
+      return { pinned: true, favorites: true, workspace: true };
+    }
+    try {
+      const raw = localStorage.getItem('folio_sidebar_sections_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<{
+          pinned: boolean;
+          favorites: boolean;
+          workspace: boolean;
+        }>;
+        return {
+          pinned: parsed.pinned ?? true,
+          favorites: parsed.favorites ?? true,
+          workspace: parsed.workspace ?? true,
+        };
+      }
+    } catch {
+      // Ignore corrupt localStorage
+    }
+    return { pinned: true, favorites: true, workspace: true };
   });
   const [menuPageId, setMenuPageId] = useState<string | null>(null);
   const [showTrash, setShowTrash] = useState(false);
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
+
+  const toggleSection = (key: 'pinned' | 'favorites' | 'workspace') => {
+    setSectionOpen((prev) => {
+      const next = { ...prev, [key]: !prev[key] };
+      try {
+        localStorage.setItem('folio_sidebar_sections_v1', JSON.stringify(next));
+      } catch {
+        // Ignore
+      }
+      return next;
+    });
+  };
 
   const visiblePages = useMemo(
     () =>
@@ -150,6 +203,11 @@ export function Sidebar({
   const tagFilteredPages = useMemo(
     () => (selectedTag ? filterPagesByTag(visiblePages, selectedTag) : []),
     [visiblePages, selectedTag]
+  );
+
+  const pinnedProjectPages = useMemo(
+    () => visiblePages.filter((p) => Boolean(p.isPinnedProject)),
+    [visiblePages]
   );
 
   const favoritePages = useMemo(
@@ -261,6 +319,19 @@ export function Sidebar({
             role="menu"
             className="absolute right-2 top-8 z-40 w-48 rounded-lg border border-black/[0.09] bg-white p-1 shadow-lg dark:border-white/[0.12] dark:bg-[#252525]"
           >
+            {onTogglePinProject && (
+              <button
+                type="button"
+                onClick={() => {
+                  onTogglePinProject(page.id, !page.isPinnedProject);
+                  setMenuPageId(null);
+                }}
+                className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              >
+                <Pin className="h-3.5 w-3.5" />
+                {page.isPinnedProject ? 'Unpin from Projects' : 'Pin to Projects'}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -315,8 +386,9 @@ export function Sidebar({
     );
   };
 
-  const syncSummary =
-    syncStatus === 'offline'
+  const syncSummary = honestSyncSummary
+    ? honestSyncSummary.headline
+    : syncStatus === 'offline'
       ? `Offline · ${pendingCount} queued`
       : syncStatus === 'syncing'
         ? 'Syncing encrypted CRDT'
@@ -480,6 +552,23 @@ export function Sidebar({
 
           <button
             type="button"
+            data-testid="sidebar-readiness-btn"
+            onClick={() => {
+              onSelectActiveProjectReadiness();
+              onCloseMobile();
+            }}
+            className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13.5px] transition-colors ${
+              activeView === 'active-project-readiness'
+                ? 'bg-black/[0.08] font-medium text-[#37352F] dark:bg-white/[0.1] dark:text-white'
+                : 'text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#A5A4A0] dark:hover:bg-white/[0.06] dark:hover:text-white'
+            }`}
+          >
+            <ShieldCheck className="h-4 w-4 text-[#0F7B6C] dark:text-[#4DAB9A]" />
+            Active-Project Readiness
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
               onSelectAgentBoard();
               onCloseMobile();
@@ -637,31 +726,88 @@ export function Sidebar({
 
         {/* Scrollable Tree */}
         <div className="mt-2 flex-1 overflow-y-auto px-2 pb-4">
+          {pinnedProjectPages.length > 0 && (
+            <div data-testid="sidebar-pinned-projects-group" className="mb-3">
+              <button
+                type="button"
+                onClick={() => toggleSection('pinned')}
+                aria-expanded={sectionOpen.pinned}
+                className="flex w-full items-center justify-between px-2.5 pb-1 text-left text-[11px] font-semibold text-[#787774] hover:text-[#37352F] dark:text-[#8E8D89] dark:hover:text-white"
+              >
+                <span className="flex items-center gap-1">
+                  {sectionOpen.pinned ? (
+                    <ChevronDown className="h-3 w-3" />
+                  ) : (
+                    <ChevronRight className="h-3 w-3" />
+                  )}
+                  Pinned Projects ({pinnedProjectPages.length})
+                </span>
+              </button>
+              {sectionOpen.pinned && (
+                <div className="space-y-0.5">
+                  {pinnedProjectPages.map((page) => (
+                    <button
+                      key={`pin_${page.id}`}
+                      type="button"
+                      data-testid={`sidebar-pinned-project-${page.id}`}
+                      onClick={() => {
+                        onSelectPage(page.id);
+                        onCloseMobile();
+                      }}
+                      className={`flex w-full items-center gap-2 rounded-md px-2.5 py-1 text-left text-[13.5px] transition-colors ${
+                        activeView === 'page' && activePageId === page.id
+                          ? 'bg-black/[0.07] font-medium text-[#37352F] dark:bg-white/[0.09] dark:text-white'
+                          : 'text-[#5A5852] hover:bg-black/[0.045] dark:text-[#A5A4A0] dark:hover:bg-white/[0.05]'
+                      }`}
+                    >
+                      <span className="shrink-0 text-[15px] leading-none">{page.icon}</span>
+                      <span className="truncate">{page.title || 'Untitled'}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {favoritePages.length > 0 && (
-            <div className="mb-4">
-              <div className="px-2.5 pb-1 text-[11px] font-semibold text-[#787774] dark:text-[#8E8D89]">
-                Favorites
-              </div>
-              <div className="space-y-0.5">
-                {favoritePages.map((page) => (
-                  <button
-                    key={`fav_${page.id}`}
-                    type="button"
-                    onClick={() => {
-                      onSelectPage(page.id);
-                      onCloseMobile();
-                    }}
-                    className={`flex w-full items-center gap-2 rounded-md px-2.5 py-1 text-left text-[13.5px] transition-colors ${
-                      activePageId === page.id
-                        ? 'bg-black/[0.07] font-medium text-[#37352F] dark:bg-white/[0.09] dark:text-white'
-                        : 'text-[#5A5852] hover:bg-black/[0.045] dark:text-[#A5A4A0] dark:hover:bg-white/[0.05]'
-                    }`}
-                  >
-                    <span className="shrink-0 text-[15px] leading-none">{page.icon}</span>
-                    <span className="truncate">{page.title || 'Untitled'}</span>
-                  </button>
-                ))}
-              </div>
+            <div className="mb-3">
+              <button
+                type="button"
+                onClick={() => toggleSection('favorites')}
+                aria-expanded={sectionOpen.favorites}
+                className="flex w-full items-center justify-between px-2.5 pb-1 text-left text-[11px] font-semibold text-[#787774] hover:text-[#37352F] dark:text-[#8E8D89] dark:hover:text-white"
+              >
+                <span className="flex items-center gap-1">
+                  {sectionOpen.favorites ? (
+                    <ChevronDown className="h-3 w-3" />
+                  ) : (
+                    <ChevronRight className="h-3 w-3" />
+                  )}
+                  Favorites
+                </span>
+              </button>
+              {sectionOpen.favorites && (
+                <div className="space-y-0.5">
+                  {favoritePages.map((page) => (
+                    <button
+                      key={`fav_${page.id}`}
+                      type="button"
+                      onClick={() => {
+                        onSelectPage(page.id);
+                        onCloseMobile();
+                      }}
+                      className={`flex w-full items-center gap-2 rounded-md px-2.5 py-1 text-left text-[13.5px] transition-colors ${
+                        activePageId === page.id
+                          ? 'bg-black/[0.07] font-medium text-[#37352F] dark:bg-white/[0.09] dark:text-white'
+                          : 'text-[#5A5852] hover:bg-black/[0.045] dark:text-[#A5A4A0] dark:hover:bg-white/[0.05]'
+                      }`}
+                    >
+                      <span className="shrink-0 text-[15px] leading-none">{page.icon}</span>
+                      <span className="truncate">{page.title || 'Untitled'}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -673,9 +819,21 @@ export function Sidebar({
 
           <div>
             <div className="flex items-center justify-between px-2.5 pb-1">
-              <span className="text-[11px] font-semibold text-[#787774] dark:text-[#8E8D89]">
-                {selectedTag ? `Tagged #${selectedTag} (${tagFilteredPages.length})` : 'Private Workspace'}
-              </span>
+              <button
+                type="button"
+                onClick={() => toggleSection('workspace')}
+                aria-expanded={sectionOpen.workspace}
+                className="flex items-center gap-1 text-left text-[11px] font-semibold text-[#787774] hover:text-[#37352F] dark:text-[#8E8D89] dark:hover:text-white"
+              >
+                {sectionOpen.workspace ? (
+                  <ChevronDown className="h-3 w-3" />
+                ) : (
+                  <ChevronRight className="h-3 w-3" />
+                )}
+                <span>
+                  {selectedTag ? `Tagged #${selectedTag} (${tagFilteredPages.length})` : 'Private Workspace'}
+                </span>
+              </button>
               <button
                 type="button"
                 onClick={() => onCreatePage(null, 'page')}
@@ -685,45 +843,46 @@ export function Sidebar({
                 <Plus className="h-3.5 w-3.5" />
               </button>
             </div>
-            {selectedTag ? (
-              <div data-testid="sidebar-tag-filtered-list" className="space-y-0.5">
-                {tagFilteredPages.length === 0 ? (
-                  <p className="px-2.5 py-2 text-xs text-[#787774]">
-                    No pages tagged #{selectedTag}.
-                  </p>
-                ) : (
-                  tagFilteredPages.map((page) => {
-                    const isActive = activeView === 'page' && activePageId === page.id;
-                    return (
-                      <button
-                        key={`tag_${page.id}`}
-                        type="button"
-                        data-testid={`sidebar-filtered-page-${page.id}`}
-                        onClick={() => {
-                          onSelectPage(page.id);
-                          onCloseMobile();
-                        }}
-                        className={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[13.5px] transition-colors ${
-                          isActive
-                            ? 'bg-black/[0.07] font-medium text-[#37352F] dark:bg-white/[0.09] dark:text-white'
-                            : 'text-[#5A5852] hover:bg-black/[0.045] dark:text-[#A5A4A0] dark:hover:bg-white/[0.05]'
-                        }`}
-                      >
-                        <span className="shrink-0 text-[15px] leading-none">{page.icon}</span>
-                        <span className="min-w-0 flex-1 truncate">{page.title || 'Untitled'}</span>
-                        {page.isReadOnly && (
-                          <Lock aria-label="Read-only page" className="h-3 w-3 shrink-0 text-[#9B9A97]" />
-                        )}
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-            ) : (
-              <div className="space-y-0.5">
-                {(childrenMap.__root__ ?? []).map((page) => renderPageNode(page, 0))}
-              </div>
-            )}
+            {sectionOpen.workspace &&
+              (selectedTag ? (
+                <div data-testid="sidebar-tag-filtered-list" className="space-y-0.5">
+                  {tagFilteredPages.length === 0 ? (
+                    <p className="px-2.5 py-2 text-xs text-[#787774]">
+                      No pages tagged #{selectedTag}.
+                    </p>
+                  ) : (
+                    tagFilteredPages.map((page) => {
+                      const isActive = activeView === 'page' && activePageId === page.id;
+                      return (
+                        <button
+                          key={`tag_${page.id}`}
+                          type="button"
+                          data-testid={`sidebar-filtered-page-${page.id}`}
+                          onClick={() => {
+                            onSelectPage(page.id);
+                            onCloseMobile();
+                          }}
+                          className={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[13.5px] transition-colors ${
+                            isActive
+                              ? 'bg-black/[0.07] font-medium text-[#37352F] dark:bg-white/[0.09] dark:text-white'
+                              : 'text-[#5A5852] hover:bg-black/[0.045] dark:text-[#A5A4A0] dark:hover:bg-white/[0.05]'
+                          }`}
+                        >
+                          <span className="shrink-0 text-[15px] leading-none">{page.icon}</span>
+                          <span className="min-w-0 flex-1 truncate">{page.title || 'Untitled'}</span>
+                          {page.isReadOnly && (
+                            <Lock aria-label="Read-only page" className="h-3 w-3 shrink-0 text-[#9B9A97]" />
+                          )}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-0.5">
+                  {(childrenMap.__root__ ?? []).map((page) => renderPageNode(page, 0))}
+                </div>
+              ))}
           </div>
 
           <div className="mt-4 space-y-0.5 border-t border-black/[0.06] pt-3 dark:border-white/[0.07]">
@@ -851,14 +1010,36 @@ export function Sidebar({
             <PlayCircle className="h-3.5 w-3.5 shrink-0 text-[#2383E2]" />
             <span className="truncate">Interactive Walkthrough</span>
           </button>
-          <button
-            type="button"
-            onClick={() => onOpenSettings('vault')}
-            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-[#787774] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-[#E6E5E1]"
-          >
-            <Shield className="h-3.5 w-3.5 shrink-0" />
-            <span className="truncate">{syncSummary}</span>
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              data-testid="sidebar-honest-sync-status"
+              onClick={() => onOpenSettings('vault')}
+              title={honestSyncSummary?.detail}
+              className={`flex min-w-0 flex-1 items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.06] ${
+                honestSyncSummary?.severity === 'error'
+                  ? 'font-medium text-red-600 dark:text-red-400'
+                  : honestSyncSummary?.severity === 'warning'
+                    ? 'font-medium text-amber-700 dark:text-amber-300'
+                    : 'text-[#787774] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-[#E6E5E1]'
+              }`}
+            >
+              <Shield className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">{syncSummary}</span>
+            </button>
+            {honestSyncSummary?.canRetryAttachments && onRetryPendingAttachments && (
+              <button
+                type="button"
+                data-testid="sidebar-retry-attachments-btn"
+                onClick={onRetryPendingAttachments}
+                title="Retry pending or failed attachment uploads"
+                className="shrink-0 rounded-md border border-amber-600/30 px-2 py-1 text-[11px] font-medium text-amber-700 whitespace-nowrap hover:bg-amber-500/10 dark:text-amber-300"
+              >
+                <RefreshCw className="mr-1 inline h-3 w-3" />
+                Retry
+              </button>
+            )}
+          </div>
         </div>
       </aside>
     </>

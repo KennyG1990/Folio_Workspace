@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Copy,
@@ -8,9 +8,16 @@ import {
   Lock,
   ShieldCheck,
   Trash2,
+  UserPlus,
+  Users,
   X,
 } from 'lucide-react';
-import type { NotionPage, ScopedShareConfig } from '../types/notion';
+import type {
+  NotionPage,
+  PageCollaboratorRole,
+  PageShareGrantRecord,
+  ScopedShareConfig,
+} from '../types/notion';
 import { bytesToBase64, encryptJson, generateVaultKey } from '../lib/crypto';
 import { getOrderedRows } from '../lib/crdt';
 import { buildScopedSnapshotPayload } from '../lib/beyondNotion';
@@ -31,6 +38,15 @@ export function PublicPublishModal({
   onClose,
   onOpenPreviewHash,
 }: PublicPublishModalProps) {
+  const [activeTab, setActiveTab] = useState<'collaborators' | 'snapshot'>('collaborators');
+  const [shares, setShares] = useState<PageShareGrantRecord[]>([]);
+  const [granteeEmail, setGranteeEmail] = useState('');
+  const [granteeName, setGranteeName] = useState('');
+  const [granteeRole, setGranteeRole] = useState<PageCollaboratorRole>('commenter');
+  const [inviting, setInviting] = useState(false);
+  const [latestInviteToken, setLatestInviteToken] = useState<string | null>(null);
+  const [shareError, setShareError] = useState<string | null>(null);
+
   const [expiresInHours, setExpiresInHours] = useState<number>(168);
   const [scopeMode, setScopeMode] = useState<ScopedShareConfig['scopeMode']>('full_page');
   const [allowedPropertyIds, setAllowedPropertyIds] = useState<string[]>([]);
@@ -56,12 +72,26 @@ export function PublicPublishModal({
     [db]
   );
 
+  const loadPageShares = useCallback(async (pageId: string) => {
+    try {
+      const res = await fetch(`/api/pages/${encodeURIComponent(pageId)}/shares`);
+      if (!res.ok) return;
+      const data = (await res.json()) as { shares?: PageShareGrantRecord[] };
+      setShares(data.shares ?? []);
+    } catch {
+      // Ignore offline
+    }
+  }, []);
+
   useEffect(() => {
     if (!isOpen || !page) return;
     setPublished(null);
     setError(null);
+    setShareError(null);
+    setLatestInviteToken(null);
     setScopeMode('full_page');
     setStatusFilter('ALL');
+    void loadPageShares(page.id);
     if (page.database) {
       // Mask sensitive columns BEFORE encryption by default
       setAllowedPropertyIds(
@@ -72,7 +102,7 @@ export function PublicPublishModal({
     } else {
       setAllowedPropertyIds([]);
     }
-  }, [isOpen, page?.id]);
+  }, [isOpen, loadPageShares, page?.id, page?.database]);
 
   const matchingRowsCount = useMemo(() => {
     if (!db) return 0;
@@ -82,6 +112,54 @@ export function PublicPublishModal({
   }, [db, statusFilter, statusProp]);
 
   if (!isOpen || !page) return null;
+
+  const handleInviteCollaborator = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const email = granteeEmail.trim();
+    if (!email || !email.includes('@')) {
+      setShareError('Enter a valid collaborator email address.');
+      return;
+    }
+    setInviting(true);
+    setShareError(null);
+    try {
+      const res = await fetch(`/api/pages/${encodeURIComponent(page.id)}/shares`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          granteeEmail: email,
+          granteeName: granteeName.trim(),
+          role: granteeRole,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to invite collaborator.');
+      }
+      setLatestInviteToken(data.rawInviteToken || null);
+      setGranteeEmail('');
+      setGranteeName('');
+      await loadPageShares(page.id);
+    } catch (err) {
+      setShareError(err instanceof Error ? err.message : 'Invite failed.');
+    } finally {
+      setInviting(false);
+    }
+  };
+
+  const handleRevokeCollaborator = async (shareId: string) => {
+    try {
+      const res = await fetch(
+        `/api/pages/${encodeURIComponent(page.id)}/shares/${encodeURIComponent(shareId)}`,
+        { method: 'DELETE' }
+      );
+      if (res.ok) {
+        await loadPageShares(page.id);
+      }
+    } catch {
+      // Ignore
+    }
+  };
 
   const togglePropertyAllowed = (propId: string) => {
     setAllowedPropertyIds((prev) =>
@@ -180,6 +258,8 @@ export function PublicPublishModal({
     }
   };
 
+  const activeShares = shares.filter((s) => !s.revokedAt);
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4 py-6"
@@ -187,7 +267,7 @@ export function PublicPublishModal({
     >
       <div
         role="dialog"
-        aria-label="Zero-Knowledge Encrypted Public Publish"
+        aria-label="Page Sharing and Encrypted Publish"
         data-testid="public-publish-modal"
         onClick={(e) => e.stopPropagation()}
         className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-xl border border-black/[0.1] bg-white shadow-2xl dark:border-white/[0.12] dark:bg-[#222222]"
@@ -196,7 +276,7 @@ export function PublicPublishModal({
           <div className="flex items-center gap-2">
             <GlobeLock className="h-4 w-4 text-[#0F7B6C]" />
             <h2 className="text-sm font-semibold text-[#37352F] dark:text-white">
-              View-Scoped &amp; Property-Masked E2EE Share
+              Share &ldquo;{page.title || 'Untitled'}&rdquo;
             </h2>
           </div>
           <button
@@ -209,6 +289,149 @@ export function PublicPublishModal({
           </button>
         </div>
 
+        {/* Mode Switcher */}
+        <div className="flex items-center gap-1 border-b border-black/[0.08] bg-[#FBFBFA] px-5 py-2 dark:border-white/[0.08] dark:bg-[#1B1B1B]">
+          <button
+            type="button"
+            data-testid="share-tab-collaborators"
+            onClick={() => setActiveTab('collaborators')}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+              activeTab === 'collaborators'
+                ? 'bg-white text-[#37352F] shadow-xs dark:bg-[#2B2B2B] dark:text-white'
+                : 'text-[#787774] hover:text-[#37352F] dark:hover:text-white'
+            }`}
+          >
+            <Users className="h-3.5 w-3.5" />
+            Collaborators &amp; Roles ({activeShares.length})
+          </button>
+          <button
+            type="button"
+            data-testid="share-tab-snapshot"
+            onClick={() => setActiveTab('snapshot')}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+              activeTab === 'snapshot'
+                ? 'bg-white text-[#37352F] shadow-xs dark:bg-[#2B2B2B] dark:text-white'
+                : 'text-[#787774] hover:text-[#37352F] dark:hover:text-white'
+            }`}
+          >
+            <GlobeLock className="h-3.5 w-3.5" />
+            Encrypted Public Snapshot
+          </button>
+        </div>
+
+        {activeTab === 'collaborators' ? (
+          <div className="space-y-4 p-5 text-xs">
+            <p className="text-[#5C5A54] dark:text-[#A3A29E]">
+              Invite named collaborators to this single page only (sibling and parent pages remain
+              inaccessible) with <strong>Viewer</strong>, <strong>Commenter</strong>, or{' '}
+              <strong>Editor</strong> access.
+            </p>
+
+            <form onSubmit={handleInviteCollaborator} className="space-y-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <input
+                  type="email"
+                  aria-label="Collaborator email"
+                  value={granteeEmail}
+                  onChange={(e) => setGranteeEmail(e.target.value)}
+                  placeholder="tester@studio.dev"
+                  className="sm:col-span-2 h-8 rounded-md border border-black/[0.12] bg-white px-2.5 text-xs text-[#37352F] dark:border-white/[0.14] dark:bg-[#1B1B1B] dark:text-[#E6E5E1]"
+                />
+                <select
+                  aria-label="Collaborator role"
+                  value={granteeRole}
+                  onChange={(e) => setGranteeRole(e.target.value as PageCollaboratorRole)}
+                  className="h-8 rounded-md border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] dark:border-white/[0.14] dark:bg-[#1B1B1B] dark:text-[#E6E5E1]"
+                >
+                  <option value="viewer">Can view</option>
+                  <option value="commenter">Can comment</option>
+                  <option value="editor">Can edit</option>
+                </select>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <input
+                  type="text"
+                  aria-label="Collaborator display name"
+                  value={granteeName}
+                  onChange={(e) => setGranteeName(e.target.value)}
+                  placeholder="Display name (optional)"
+                  className="flex-1 h-8 rounded-md border border-black/[0.12] bg-white px-2.5 text-xs text-[#37352F] dark:border-white/[0.14] dark:bg-[#1B1B1B] dark:text-[#E6E5E1]"
+                />
+                <button
+                  type="submit"
+                  disabled={inviting}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#2383E2] px-3.5 text-xs font-medium text-white hover:bg-[#1A73CC] disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <UserPlus className="h-3.5 w-3.5" />
+                  {inviting ? 'Inviting...' : 'Invite to Page'}
+                </button>
+              </div>
+            </form>
+
+            {shareError && (
+              <div className="rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300">
+                {shareError}
+              </div>
+            )}
+
+            {latestInviteToken && (
+              <div className="rounded-lg border border-emerald-600/30 bg-emerald-500/[0.06] p-3 space-y-1">
+                <div className="font-semibold text-emerald-800 dark:text-emerald-300">
+                  One-time scoped page token generated (SHA-256 stored on server)
+                </div>
+                <input
+                  type="text"
+                  readOnly
+                  aria-label="Generated page share token"
+                  value={latestInviteToken}
+                  className="w-full bg-transparent font-mono text-[11px] text-[#37352F] dark:text-[#E6E5E1] outline-none"
+                />
+              </div>
+            )}
+
+            <div className="space-y-2 pt-1">
+              <div className="font-semibold text-[#37352F] dark:text-white">
+                Page Access List
+              </div>
+              {shares.length === 0 ? (
+                <div className="rounded-md border border-black/[0.07] p-3 text-[#787774] dark:border-white/[0.08]">
+                  Private to workspace owner — no external collaborators invited yet.
+                </div>
+              ) : (
+                <div className="divide-y divide-black/[0.07] rounded-lg border border-black/[0.08] dark:divide-white/[0.08] dark:border-white/[0.1]">
+                  {shares.map((s) => (
+                    <div
+                      key={s.id}
+                      className="flex items-center justify-between gap-2 px-3 py-2.5"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-medium text-[#37352F] dark:text-[#E6E5E1] truncate">
+                          {s.granteeName || s.granteeEmail}{' '}
+                          <span className="font-normal text-[#787774]">
+                            · {s.granteeEmail}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[#787774] tabular-nums">
+                          Role: {s.role} · Token {s.tokenPreview}
+                          {s.revokedAt ? ' · Revoked' : ''}
+                        </div>
+                      </div>
+                      {!s.revokedAt && (
+                        <button
+                          type="button"
+                          onClick={() => void handleRevokeCollaborator(s.id)}
+                          className="rounded px-2 py-1 text-[11px] font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/30 whitespace-nowrap shrink-0"
+                        >
+                          Revoke
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : (
         <div className="space-y-4 p-5">
           <div className="rounded-lg border border-[#0F7B6C]/25 bg-[#0F7B6C]/[0.05] p-3 text-xs text-[#37352F] dark:text-[#E6E5E1]">
             <div className="flex items-center gap-1.5 font-semibold text-[#0F7B6C] dark:text-[#4DAA95]">
@@ -448,6 +671,7 @@ export function PublicPublishModal({
             </div>
           )}
         </div>
+        )}
       </div>
     </div>
   );

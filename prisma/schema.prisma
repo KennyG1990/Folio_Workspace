@@ -985,3 +985,91 @@ model UserSession {
   @@index([userId, revoked])
   @@index([expiresAt])
 }
+
+// ---------------------------------------------------------------------------
+// Active-Project Readiness: Per-Page Sharing, Anchored Comments, Inbox & MCP Writeback
+// (Strictly additive tables — preserves zero-downtime SQLite rollout compatibility)
+// ---------------------------------------------------------------------------
+
+model PageShareGrant {
+  id              String    @id @default(cuid())
+  workspaceId     String    @default("default")
+  pageId          String
+  granteeEmail    String
+  granteeName     String    @default("")
+  role            String    @default("viewer") // viewer | commenter | editor
+  inviteTokenHash String    @unique
+  tokenPreview    String    @default("")
+  invitedBy       String    @default("Workspace Owner")
+  revokedAt       DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([pageId, revokedAt])
+  @@index([granteeEmail, revokedAt])
+}
+
+model PageCommentThread {
+  id          String               @id @default(cuid())
+  workspaceId String               @default("default")
+  pageId      String
+  blockId     String?
+  anchorQuote String               @default("")
+  status      String               @default("open") // open | resolved
+  createdBy   String               @default("Workspace Author")
+  resolvedBy  String?
+  resolvedAt  DateTime?
+  createdAt   DateTime             @default(now())
+  updatedAt   DateTime             @updatedAt
+  messages    PageCommentMessage[]
+
+  @@index([pageId, status, createdAt])
+}
+
+model PageCommentMessage {
+  id           String            @id @default(cuid())
+  threadId     String
+  thread       PageCommentThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  authorName   String
+  authorEmail  String            @default("")
+  bodyMarkdown String
+  mentionsJson String            @default("[]")
+  createdAt    DateTime          @default(now())
+
+  @@index([threadId, createdAt])
+}
+
+model WorkspaceNotification {
+  id          String    @id @default(cuid())
+  workspaceId String    @default("default")
+  recipient   String    @default("all") // @handle, email, or "all"
+  kind        String    @default("mention") // mention | comment_reply | share_invite | db_automation | handoff
+  title       String
+  body        String    @default("")
+  pageId      String?
+  threadId    String?
+  actorName   String    @default("System")
+  readAt      DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@index([workspaceId, readAt, createdAt])
+  @@index([recipient, readAt])
+}
+
+model McpPageWriteQueue {
+  id                String    @id @default(cuid())
+  workspaceId       String    @default("default")
+  pageId            String
+  clientId          String?
+  actorName         String    @default("MCP Agent")
+  operation         String    @default("append_handoff") // append_markdown | append_handoff
+  heading           String    @default("")
+  markdownPayload   String
+  linkedThreadId    String?
+  appliedByClientAt DateTime?
+  createdAt         DateTime  @default(now())
+
+  @@index([workspaceId, appliedByClientAt, createdAt])
+  @@index([pageId, createdAt])
+}
+
