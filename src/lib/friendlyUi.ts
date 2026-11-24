@@ -288,3 +288,159 @@ export function computeProjectInspectorSummary(params: {
     totalAttentionCount,
   };
 }
+
+export interface BreadcrumbSegment {
+  id: string;
+  kind: 'home' | 'projects' | 'page';
+  pageId?: string;
+  title: string;
+  icon: string;
+  isCurrent: boolean;
+}
+
+export interface PageBreadcrumbHierarchy {
+  segments: BreadcrumbSegment[];
+  parentPageSegment: BreadcrumbSegment | null;
+}
+
+export interface CollapsedBreadcrumbLayout {
+  leading: BreadcrumbSegment[];
+  collapsedMiddle: BreadcrumbSegment[];
+  trailing: BreadcrumbSegment[];
+}
+
+export interface MinimalHierarchyPage {
+  id: string;
+  title: string;
+  icon: string;
+  parentId: string | null;
+  pageType?: 'page' | 'database';
+  objectType?: string;
+  objectProperties?: Record<string, unknown>;
+  isDatabaseRowPage?: boolean;
+  sourceDatabasePageId?: string;
+  isTrashed?: boolean;
+}
+
+/**
+ * Resolves the complete ancestor chain for a workspace page across direct tree
+ * `parentId` links, database-row `sourceDatabasePageId` parents, and typed
+ * `objectProperties.projectId` ownership, guarded against cycles and trashed nodes.
+ */
+export function buildPageBreadcrumbHierarchy(
+  page: MinimalHierarchyPage | null | undefined,
+  pages: Record<string, MinimalHierarchyPage>
+): PageBreadcrumbHierarchy {
+  if (!page || page.isTrashed) {
+    return { segments: [], parentPageSegment: null };
+  }
+
+  const pageChain: MinimalHierarchyPage[] = [];
+  const visited = new Set<string>();
+  let cursor: MinimalHierarchyPage | undefined = page;
+  let steps = 0;
+
+  while (cursor && !visited.has(cursor.id) && steps < 32) {
+    visited.add(cursor.id);
+    pageChain.unshift(cursor);
+    steps += 1;
+
+    let nextParentId: string | null = null;
+    if (cursor.parentId && pages[cursor.parentId] && !pages[cursor.parentId].isTrashed) {
+      nextParentId = cursor.parentId;
+    } else if (
+      cursor.isDatabaseRowPage &&
+      cursor.sourceDatabasePageId &&
+      pages[cursor.sourceDatabasePageId] &&
+      !pages[cursor.sourceDatabasePageId].isTrashed
+    ) {
+      nextParentId = cursor.sourceDatabasePageId;
+    } else if (cursor.objectType !== 'project') {
+      const explicitProjectId = String(cursor.objectProperties?.projectId ?? '').trim();
+      if (
+        explicitProjectId &&
+        explicitProjectId !== cursor.id &&
+        pages[explicitProjectId] &&
+        !pages[explicitProjectId].isTrashed
+      ) {
+        nextParentId = explicitProjectId;
+      }
+    }
+
+    cursor = nextParentId ? pages[nextParentId] : undefined;
+  }
+
+  const rootPage = pageChain[0];
+  const segments: BreadcrumbSegment[] = [
+    {
+      id: '__root_home__',
+      kind: 'home',
+      title: 'Home',
+      icon: '',
+      isCurrent: false,
+    },
+  ];
+
+  if (rootPage?.objectType === 'project') {
+    segments.push({
+      id: '__root_projects__',
+      kind: 'projects',
+      title: 'Projects',
+      icon: '',
+      isCurrent: false,
+    });
+  }
+
+  for (let i = 0; i < pageChain.length; i += 1) {
+    const node = pageChain[i];
+    const isCurrent = i === pageChain.length - 1;
+    segments.push({
+      id: node.id,
+      kind: 'page',
+      pageId: node.id,
+      title: node.title?.trim() || 'Untitled',
+      icon: node.icon || (node.pageType === 'database' ? '🗂️' : '📄'),
+      isCurrent,
+    });
+  }
+
+  const pageOnlySegments = segments.filter((s) => s.kind === 'page');
+  const parentPageSegment =
+    pageOnlySegments.length >= 2 ? pageOnlySegments[pageOnlySegments.length - 2] : null;
+
+  return {
+    segments,
+    parentPageSegment,
+  };
+}
+
+/**
+ * Collapses middle breadcrumb ancestors on deep hierarchies (macOS Finder Path Bar style)
+ * while keeping the root anchor, immediate parent, and active leaf visible.
+ */
+export function collapseBreadcrumbSegments(
+  segments: BreadcrumbSegment[],
+  maxVisible: number = 4
+): CollapsedBreadcrumbLayout {
+  const safeMax = Math.max(3, maxVisible);
+  if (segments.length <= safeMax) {
+    return {
+      leading: segments,
+      collapsedMiddle: [],
+      trailing: [],
+    };
+  }
+
+  // Keep first segment (Home) + last (safeMax - 1) segments (e.g. immediate parent(s) + current page)
+  const trailingCount = safeMax - 1;
+  const leading = segments.slice(0, 1);
+  const collapsedMiddle = segments.slice(1, segments.length - trailingCount);
+  const trailing = segments.slice(segments.length - trailingCount);
+
+  return {
+    leading,
+    collapsedMiddle,
+    trailing,
+  };
+}
+

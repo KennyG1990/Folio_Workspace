@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildPageBreadcrumbHierarchy,
+  collapseBreadcrumbSegments,
   computeProjectInspectorSummary,
   formatFriendlyOutcomeLabel,
   formatFriendlyRevisionLabel,
@@ -88,3 +90,115 @@ test('computeProjectInspectorSummary builds clean segmented tabs and stays colla
   assert.equal(conflictSummary.recommendedInitialTab, 'proposals');
   assert.equal(conflictSummary.tabs.find((t) => t.id === 'proposals')?.needsAttention, true);
 });
+
+test('buildPageBreadcrumbHierarchy resolves multi-level parentId, database row sourceDatabasePageId, and projectId parents', () => {
+  const pages = {
+    proj_1: {
+      id: 'proj_1',
+      title: 'Folio Live Rollout',
+      icon: '🚀',
+      parentId: null,
+      objectType: 'project',
+    },
+    db_ledger: {
+      id: 'db_ledger',
+      title: 'Decision Ledger',
+      icon: '🗂️',
+      parentId: 'proj_1',
+      pageType: 'database' as const,
+    },
+    row_doc: {
+      id: 'row_doc',
+      title: 'COUNCIL-BUILD-1 Funding',
+      icon: '🏛️',
+      parentId: null,
+      isDatabaseRowPage: true,
+      sourceDatabasePageId: 'db_ledger',
+    },
+    orphan_decision: {
+      id: 'orphan_decision',
+      title: 'Require Live Check',
+      icon: '📐',
+      parentId: null,
+      objectType: 'decision',
+      objectProperties: { projectId: 'proj_1' },
+    },
+  };
+
+  const rowHierarchy = buildPageBreadcrumbHierarchy(pages.row_doc, pages);
+  assert.deepEqual(
+    rowHierarchy.segments.map((s) => s.title),
+    ['Home', 'Projects', 'Folio Live Rollout', 'Decision Ledger', 'COUNCIL-BUILD-1 Funding']
+  );
+  assert.equal(rowHierarchy.parentPageSegment?.pageId, 'db_ledger');
+  assert.equal(rowHierarchy.segments[rowHierarchy.segments.length - 1].isCurrent, true);
+
+  const decisionHierarchy = buildPageBreadcrumbHierarchy(pages.orphan_decision, pages);
+  assert.deepEqual(
+    decisionHierarchy.segments.map((s) => s.title),
+    ['Home', 'Projects', 'Folio Live Rollout', 'Require Live Check']
+  );
+  assert.equal(decisionHierarchy.parentPageSegment?.pageId, 'proj_1');
+});
+
+test('buildPageBreadcrumbHierarchy & collapseBreadcrumbSegments handle cycles, trashed ancestors, and deep path collapsing safely (negative check)', () => {
+  const cyclicPages = {
+    p_a: { id: 'p_a', title: 'Alpha', icon: '🅰️', parentId: 'p_b' },
+    p_b: { id: 'p_b', title: 'Beta', icon: '🅱️', parentId: 'p_a' },
+    p_trashed_parent: {
+      id: 'p_trashed_parent',
+      title: 'Deleted Folder',
+      icon: '🗑️',
+      parentId: null,
+      isTrashed: true,
+    },
+    p_child_of_trashed: {
+      id: 'p_child_of_trashed',
+      title: 'Surviving Spec',
+      icon: '📄',
+      parentId: 'p_trashed_parent',
+    },
+  };
+
+  const cycleRes = buildPageBreadcrumbHierarchy(cyclicPages.p_b, cyclicPages);
+  assert.deepEqual(
+    cycleRes.segments.map((s) => s.title),
+    ['Home', 'Alpha', 'Beta']
+  );
+
+  const trashedParentRes = buildPageBreadcrumbHierarchy(
+    cyclicPages.p_child_of_trashed,
+    cyclicPages
+  );
+  assert.deepEqual(
+    trashedParentRes.segments.map((s) => s.title),
+    ['Home', 'Surviving Spec']
+  );
+  assert.equal(trashedParentRes.parentPageSegment, null);
+
+  const nullRes = buildPageBreadcrumbHierarchy(null, cyclicPages);
+  assert.equal(nullRes.segments.length, 0);
+
+  // Deep hierarchy collapsing (6 total segments -> Home + 2 collapsed + 3 trailing when maxVisible = 4)
+  const deepPages = {
+    l1: { id: 'l1', title: 'Engineering', icon: '🏗️', parentId: null, objectType: 'project' },
+    l2: { id: 'l2', title: 'Backend', icon: '⚙️', parentId: 'l1' },
+    l3: { id: 'l3', title: 'Sync Engine', icon: '🔄', parentId: 'l2' },
+    l4: { id: 'l4', title: 'CRDT Spec', icon: '📐', parentId: 'l3' },
+  };
+  const deepTrail = buildPageBreadcrumbHierarchy(deepPages.l4, deepPages);
+  const collapsed = collapseBreadcrumbSegments(deepTrail.segments, 4);
+  assert.deepEqual(
+    collapsed.leading.map((s) => s.title),
+    ['Home']
+  );
+  assert.deepEqual(
+    collapsed.collapsedMiddle.map((s) => s.title),
+    ['Projects', 'Engineering']
+  );
+  assert.deepEqual(
+    collapsed.trailing.map((s) => s.title),
+    ['Backend', 'Sync Engine', 'CRDT Spec']
+  );
+});
+

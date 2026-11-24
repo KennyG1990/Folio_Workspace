@@ -76,3 +76,79 @@
 .dark ::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.26);
 }
+
+/* Subtle macOS-inspired compositor-only drawer & Side-Peek transitions */
+.folio-drawer-left {
+  transition:
+    transform 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform, opacity;
+}
+
+.folio-drawer-left-entering,
+.folio-drawer-left-exiting {
+  opacity: 0;
+  transform: translate3d(-18px, 0, 0);
+}
+
+.folio-drawer-left-entered {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+}
+
+.folio-peek-right {
+  transition:
+    transform 210ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform, opacity;
+}
+
+.folio-peek-right-entering,
+.folio-peek-right-exiting {
+  opacity: 0;
+  transform: translate3d(20px, 0, 0);
+}
+
+.folio-peek-right-entered {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+}
+
+.folio-scrim-fade {
+  transition: opacity 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes folioSubtleContentSwap {
+  from {
+    opacity: 0.72;
+    transform: translate3d(8px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.folio-peek-swap {
+  animation: folioSubtleContentSwap 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .folio-drawer-left,
+  .folio-peek-right,
+  .folio-scrim-fade {
+    transition-duration: 1ms !important;
+  }
+
+  .folio-drawer-left-entering,
+  .folio-drawer-left-exiting,
+  .folio-peek-right-entering,
+  .folio-peek-right-exiting {
+    transform: none !important;
+  }
+
+  .folio-peek-swap {
+    animation: none !important;
+  }
+}
+

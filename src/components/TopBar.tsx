@@ -167,17 +167,6 @@ export function TopBar({
     return () => window.removeEventListener('mousedown', onPointerDown);
   }, [menuOpen, collabOpen]);
 
-  const breadcrumbs: NotionPage[] = [];
-  if (page && activeView === 'page') {
-    let cursor: NotionPage | undefined = page;
-    const seen = new Set<string>();
-    while (cursor && !seen.has(cursor.id)) {
-      breadcrumbs.unshift(cursor);
-      seen.add(cursor.id);
-      cursor = cursor.parentId ? pages[cursor.parentId] : undefined;
-    }
-  }
-
   const handleExportMd = () => {
     if (!page) return;
     const md = `# ${page.title}\n\n${pageToMarkdown(page)}\n`;
@@ -301,30 +290,17 @@ export function TopBar({
             <ShieldCheck className="h-3.5 w-3.5 opacity-75" />
             <span>Active-Project Readiness</span>
           </div>
-        ) : (
-          <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1 text-[13px]">
-            {breadcrumbs.map((crumb, idx) => {
-              const isLast = idx === breadcrumbs.length - 1;
-              return (
-                <React.Fragment key={crumb.id}>
-                  {idx > 0 && <span className="text-[#B4B3AE] dark:text-[#555552]">/</span>}
-                  <button
-                    type="button"
-                    onClick={() => onSelectPage(crumb.id)}
-                    className={`flex max-w-[220px] items-center gap-1.5 truncate rounded-lg px-2 py-1 transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.07] ${
-                      isLast
-                        ? 'font-medium text-[#2F2E2B] dark:text-[#E6E5E1]'
-                        : 'text-[#787774] dark:text-[#9B9A97]'
-                    }`}
-                  >
-                    <span className="shrink-0 text-[13.5px] leading-none">{crumb.icon}</span>
-                    <span className="truncate">{crumb.title || 'Untitled'}</span>
-                  </button>
-                </React.Fragment>
-              );
-            })}
-          </nav>
-        )}
+        ) : page ? (
+          <div
+            data-testid="topbar-page-title"
+            className="flex min-w-0 items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#2F2E2B] dark:text-[#E6E5E1]"
+          >
+            <span aria-hidden="true" className="shrink-0 text-[13.5px] leading-none">
+              {page.icon || '📄'}
+            </span>
+            <span className="max-w-[360px] truncate">{page.title || 'Untitled'}</span>
+          </div>
+        ) : null}
       </div>
 
       {/* Right: Clean Notion Action Cluster (Share · Updates/Analytics · Favorite · ···) */}

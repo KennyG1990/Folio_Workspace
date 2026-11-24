@@ -57,6 +57,7 @@ import type {
 import { getOrderedRows } from '../lib/crdt';
 import { computeDatabaseRollups, evaluateDatabaseFormula } from '../lib/notionFeatures';
 import { DATABASE_LAYOUT_OPTIONS, getDatabaseLayoutMeta } from '../lib/friendlyUi';
+import { usePresenceTransition } from '../hooks/usePresenceTransition';
 import {
   buildRowFormulaContext,
   computeVirtualWindow,
@@ -458,6 +459,9 @@ export function DatabaseView({
   );
 
   const peekRow = peekRowId ? database.rows[peekRowId] : null;
+  const activeLivePeekRow = peekRow && !peekRow.deleted ? peekRow : null;
+  const peekPresence = usePresenceTransition(activeLivePeekRow, 175);
+  const renderedPeekRow = peekPresence.retainedValue;
 
   useEffect(() => {
     if (!peekRowId || readOnly || !onEnsureRowPage) return;
@@ -1374,15 +1378,15 @@ export function DatabaseView({
         })()
       : null;
 
-  const isPeekOpen = Boolean(peekRow && !peekRow.deleted);
+  const isPeekOpen = Boolean(activeLivePeekRow);
 
   return (
     <section aria-label={`${database.title} database`} className="pt-2">
       <div
         className={
           isPeekOpen
-            ? 'flex flex-col items-stretch gap-0 lg:flex-row'
-            : ''
+            ? 'relative flex flex-col items-stretch gap-0 lg:flex-row'
+            : 'relative'
         }
       >
         {/* LEFT PANE: Database Toolbar + Active View */}
@@ -2979,13 +2983,21 @@ export function DatabaseView({
         </div>
 
         {/* RIGHT PANE: Side-by-Side Docked Row Detail Sheet (023433_7475f714.png — zero dark modal backdrop!) */}
-        {peekRow && !peekRow.deleted && (
+        {peekPresence.shouldRender && renderedPeekRow && (
           <aside
             role="region"
             aria-label="Database item details"
+            aria-hidden={peekPresence.isExiting ? true : undefined}
             data-testid="database-side-peek-sheet"
-            className={`mt-4 flex flex-col border-t border-black/[0.08] bg-white pt-3 lg:mt-0 lg:shrink-0 lg:border-t-0 lg:border-l lg:pl-7 lg:pr-2 lg:pt-0 dark:border-white/[0.08] dark:bg-[#191919] ${
+            data-presence-stage={peekPresence.stage}
+            className={`folio-peek-right mt-4 flex flex-col border-t border-black/[0.08] bg-white pt-3 lg:mt-0 lg:shrink-0 lg:border-t-0 lg:border-l lg:pl-7 lg:pr-2 lg:pt-0 dark:border-white/[0.08] dark:bg-[#191919] ${
               peekExpanded ? 'lg:w-[66%]' : 'lg:w-[50%]'
+            } ${
+              peekPresence.stage === 'entered'
+                ? 'folio-peek-right-entered'
+                : peekPresence.stage === 'exiting'
+                  ? 'folio-peek-right-exiting pointer-events-none lg:absolute lg:inset-y-0 lg:right-0 lg:z-20'
+                  : 'folio-peek-right-entering'
             }`}
           >
             {/* Top Sheet Controls */}
@@ -3014,7 +3026,7 @@ export function DatabaseView({
                     data-testid="db-peek-open-full-page-btn"
                     onClick={() => {
                       const ensuredId =
-                        peekRow.pageId ?? onEnsureRowPage?.(peekRow.id) ?? null;
+                        renderedPeekRow.pageId ?? onEnsureRowPage?.(renderedPeekRow.id) ?? null;
                       if (ensuredId) {
                         onNavigatePage(ensuredId);
                       }
@@ -3032,7 +3044,7 @@ export function DatabaseView({
                   onClick={() => {
                     try {
                       void navigator.clipboard.writeText(
-                        `${window.location.origin}/?row=${peekRow.id}`
+                        `${window.location.origin}/?row=${renderedPeekRow.id}`
                       );
                     } catch {
                       // ignore
@@ -3046,24 +3058,30 @@ export function DatabaseView({
                 </button>
                 <button
                   type="button"
-                  aria-label={peekRow.isFavorite ? 'Remove item from Favorites' : 'Add item to Favorites'}
+                  aria-label={
+                    renderedPeekRow.isFavorite
+                      ? 'Remove item from Favorites'
+                      : 'Add item to Favorites'
+                  }
                   onClick={() =>
-                    onUpdateRowMeta?.(peekRow.id, { isFavorite: !peekRow.isFavorite })
+                    onUpdateRowMeta?.(renderedPeekRow.id, {
+                      isFavorite: !renderedPeekRow.isFavorite,
+                    })
                   }
                   className={`flex h-7 w-7 items-center justify-center rounded hover:bg-black/[0.05] dark:hover:bg-white/[0.06] ${
-                    peekRow.isFavorite
+                    renderedPeekRow.isFavorite
                       ? 'text-amber-500'
                       : 'text-[#787774] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white'
                   }`}
                 >
-                  <Star className={`h-4 w-4 ${peekRow.isFavorite ? 'fill-current' : ''}`} />
+                  <Star className={`h-4 w-4 ${renderedPeekRow.isFavorite ? 'fill-current' : ''}`} />
                 </button>
                 <button
                   type="button"
                   aria-label="More item actions"
                   onClick={(e) => {
                     const r = e.currentTarget.getBoundingClientRect();
-                    openRowMenu(peekRow.id, r.left - 220, r.bottom + 4);
+                    openRowMenu(renderedPeekRow.id, r.left - 220, r.bottom + 4);
                   }}
                   className="flex h-7 w-7 items-center justify-center rounded text-[#787774] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
                 >
@@ -3072,147 +3090,151 @@ export function DatabaseView({
               </div>
             </div>
 
-            {/* Large Multiline Editable Row Title */}
-            {titleProp &&
-              (() => {
-                const rawTitle = String(peekRow.properties[titleProp.id] ?? '');
-                const titleRows = Math.max(1, Math.min(4, Math.ceil(rawTitle.length / 54)));
-                return readOnly ? (
-                  <h2 className="mb-5 text-[24px] font-bold leading-snug tracking-tight text-[#37352F] dark:text-[#F1F1EF]">
-                    {rawTitle || 'Untitled'}
-                  </h2>
-                ) : (
-                  <textarea
-                    rows={titleRows}
-                    aria-label="Item title"
-                    data-testid="side-peek-title-input"
-                    value={rawTitle}
-                    onChange={(e) => onUpdateRow(peekRow.id, titleProp.id, e.target.value)}
-                    placeholder="Untitled"
-                    className="mb-5 w-full resize-none bg-transparent text-[24px] font-bold leading-snug tracking-tight text-[#37352F] outline-none placeholder:text-[#9B9A97] dark:text-[#F1F1EF]"
-                  />
-                );
-              })()}
+            <div key={renderedPeekRow.id} className="folio-peek-swap flex min-h-0 flex-1 flex-col">
+              {/* Large Multiline Editable Row Title */}
+              {titleProp &&
+                (() => {
+                  const rawTitle = String(renderedPeekRow.properties[titleProp.id] ?? '');
+                  const titleRows = Math.max(1, Math.min(4, Math.ceil(rawTitle.length / 54)));
+                  return readOnly ? (
+                    <h2 className="mb-5 text-[24px] font-bold leading-snug tracking-tight text-[#37352F] dark:text-[#F1F1EF]">
+                      {rawTitle || 'Untitled'}
+                    </h2>
+                  ) : (
+                    <textarea
+                      rows={titleRows}
+                      aria-label="Item title"
+                      data-testid="side-peek-title-input"
+                      value={rawTitle}
+                      onChange={(e) =>
+                        onUpdateRow(renderedPeekRow.id, titleProp.id, e.target.value)
+                      }
+                      placeholder="Untitled"
+                      className="mb-5 w-full resize-none bg-transparent text-[24px] font-bold leading-snug tracking-tight text-[#37352F] outline-none placeholder:text-[#9B9A97] dark:text-[#F1F1EF]"
+                    />
+                  );
+                })()}
 
-            {/* Borderless Notion 2-Column Vertical Property List */}
-            <div className="space-y-0.5">
-              {database.properties
-                .filter((p) => p.id !== titleProp?.id)
-                .map((prop) => (
-                  <div
-                    key={prop.id}
-                    className="grid grid-cols-[148px_1fr] items-start gap-3 rounded px-1.5 py-1.5 transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
-                  >
-                    <div className="flex items-center gap-2 pt-0.5 text-[12.5px] text-[#787774] dark:text-[#9B9A97]">
-                      <span className="w-4 shrink-0 text-center font-mono text-[11px] opacity-80">
-                        {getPropertyGlyph(prop.type, prop.name)}
-                      </span>
-                      <span className="truncate">{prop.name}</span>
-                    </div>
-                    <div className="min-w-0">
-                      {renderCellEditor(peekRow, prop, { inSidePeek: true })}
-                    </div>
-                  </div>
-                ))}
-
-              {!readOnly && (
-                <button
-                  type="button"
-                  data-testid="side-peek-add-property-btn"
-                  onClick={() => setShowAddCol(true)}
-                  className="mt-1 inline-flex items-center gap-1.5 rounded px-1.5 py-1 text-[12px] text-[#787774] hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.05] dark:hover:text-white"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>Add a property</span>
-                </button>
-              )}
-            </div>
-
-            {/* Discussions Section */}
-            <div className="mt-5 border-t border-black/[0.07] pt-4 dark:border-white/[0.07]">
-              <div className="mb-2.5 text-[11.5px] font-medium text-[#787774] dark:text-[#9B9A97]">
-                Discussions
-              </div>
-
-              {(peekRow.comments ?? []).length > 0 && (
-                <div className="mb-3 space-y-2">
-                  {(peekRow.comments ?? []).map((c) => (
-                    <div key={c.id} className="flex items-start gap-2 text-[12.5px]">
-                      <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#337EA9] text-[10px] font-semibold text-white">
-                        {(c.author || 'K').slice(0, 1).toUpperCase()}
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <span className="font-medium text-[#37352F] dark:text-[#EAE9E5]">
-                            {c.author}
-                          </span>
-                          <span className="text-[11px] tabular-nums text-[#787774]">
-                            {formatNotionRelativeTime(c.createdAt)}
-                          </span>
-                        </div>
-                        <p className="text-[#5A5852] dark:text-[#C8C7C3]">{c.text}</p>
+              {/* Borderless Notion 2-Column Vertical Property List */}
+              <div className="space-y-0.5">
+                {database.properties
+                  .filter((p) => p.id !== titleProp?.id)
+                  .map((prop) => (
+                    <div
+                      key={prop.id}
+                      className="grid grid-cols-[148px_1fr] items-start gap-3 rounded px-1.5 py-1.5 transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
+                    >
+                      <div className="flex items-center gap-2 pt-0.5 text-[12.5px] text-[#787774] dark:text-[#9B9A97]">
+                        <span className="w-4 shrink-0 text-center font-mono text-[11px] opacity-80">
+                          {getPropertyGlyph(prop.type, prop.name)}
+                        </span>
+                        <span className="truncate">{prop.name}</span>
+                      </div>
+                      <div className="min-w-0">
+                        {renderCellEditor(renderedPeekRow, prop, { inSidePeek: true })}
                       </div>
                     </div>
                   ))}
+
+                {!readOnly && (
+                  <button
+                    type="button"
+                    data-testid="side-peek-add-property-btn"
+                    onClick={() => setShowAddCol(true)}
+                    className="mt-1 inline-flex items-center gap-1.5 rounded px-1.5 py-1 text-[12px] text-[#787774] hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.05] dark:hover:text-white"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Add a property</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Discussions Section */}
+              <div className="mt-5 border-t border-black/[0.07] pt-4 dark:border-white/[0.07]">
+                <div className="mb-2.5 text-[11.5px] font-medium text-[#787774] dark:text-[#9B9A97]">
+                  Discussions
                 </div>
-              )}
 
-              {!readOnly && (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const trimmed = commentDraft.trim();
-                    if (!trimmed) return;
-                    const nextComments = [
-                      ...(peekRow.comments ?? []),
-                      {
-                        id: `rc_${Date.now().toString(36)}`,
-                        author: authorName,
-                        text: trimmed,
-                        createdAt: Date.now(),
-                      },
-                    ];
-                    onUpdateRowMeta?.(peekRow.id, { comments: nextComments });
-                    setCommentDraft('');
-                  }}
-                  className="flex items-center gap-2"
-                >
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#337EA9] text-[10px] font-semibold text-white">
-                    {(authorName || 'K').slice(0, 1).toUpperCase()}
-                  </span>
-                  <input
-                    ref={commentInputRef}
-                    type="text"
-                    aria-label="Add a comment to this item"
-                    value={commentDraft}
-                    onChange={(e) => setCommentDraft(e.target.value)}
-                    placeholder="Add a comment..."
-                    className="h-7 flex-1 bg-transparent text-[12.5px] text-[#37352F] outline-none placeholder:text-[#9B9A97] dark:text-[#E6E5E1] dark:placeholder:text-[#6E6D69]"
+                {(renderedPeekRow.comments ?? []).length > 0 && (
+                  <div className="mb-3 space-y-2">
+                    {(renderedPeekRow.comments ?? []).map((c) => (
+                      <div key={c.id} className="flex items-start gap-2 text-[12.5px]">
+                        <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#337EA9] text-[10px] font-semibold text-white">
+                          {(c.author || 'K').slice(0, 1).toUpperCase()}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="font-medium text-[#37352F] dark:text-[#EAE9E5]">
+                              {c.author}
+                            </span>
+                            <span className="text-[11px] tabular-nums text-[#787774]">
+                              {formatNotionRelativeTime(c.createdAt)}
+                            </span>
+                          </div>
+                          <p className="text-[#5A5852] dark:text-[#C8C7C3]">{c.text}</p>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {!readOnly && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const trimmed = commentDraft.trim();
+                      if (!trimmed) return;
+                      const nextComments = [
+                        ...(renderedPeekRow.comments ?? []),
+                        {
+                          id: `rc_${Date.now().toString(36)}`,
+                          author: authorName,
+                          text: trimmed,
+                          createdAt: Date.now(),
+                        },
+                      ];
+                      onUpdateRowMeta?.(renderedPeekRow.id, { comments: nextComments });
+                      setCommentDraft('');
+                    }}
+                    className="flex items-center gap-2"
+                  >
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#337EA9] text-[10px] font-semibold text-white">
+                      {(authorName || 'K').slice(0, 1).toUpperCase()}
+                    </span>
+                    <input
+                      ref={commentInputRef}
+                      type="text"
+                      aria-label="Add a comment to this item"
+                      value={commentDraft}
+                      onChange={(e) => setCommentDraft(e.target.value)}
+                      placeholder="Add a comment..."
+                      className="h-7 flex-1 bg-transparent text-[12.5px] text-[#37352F] outline-none placeholder:text-[#9B9A97] dark:text-[#E6E5E1] dark:placeholder:text-[#6E6D69]"
+                    />
+                  </form>
+                )}
+              </div>
+
+              {/* Full Recursive BlockEditor Row Page Body */}
+              <div
+                data-testid="db-row-page-body"
+                className="mt-4 flex-1 border-t border-black/[0.07] pt-3 dark:border-white/[0.07]"
+              >
+                {renderedPeekRow.pageId && renderRowPageEditor ? (
+                  renderRowPageEditor(renderedPeekRow.pageId)
+                ) : (
+                  <textarea
+                    rows={4}
+                    readOnly={readOnly}
+                    aria-label="Item page notes"
+                    value={renderedPeekRow.notes ?? ''}
+                    onChange={(e) =>
+                      onUpdateRowMeta?.(renderedPeekRow.id, { notes: e.target.value })
+                    }
+                    placeholder="Press 'enter' to continue with an empty page, or write notes..."
+                    className="w-full resize-none bg-transparent text-[13px] leading-relaxed text-[#37352F] outline-none placeholder:text-[#9B9A97] dark:text-[#E6E5E1] dark:placeholder:text-[#6E6D69]"
                   />
-                </form>
-              )}
-            </div>
-
-            {/* Full Recursive BlockEditor Row Page Body */}
-            <div
-              data-testid="db-row-page-body"
-              className="mt-4 flex-1 border-t border-black/[0.07] pt-3 dark:border-white/[0.07]"
-            >
-              {peekRow.pageId && renderRowPageEditor ? (
-                renderRowPageEditor(peekRow.pageId)
-              ) : (
-                <textarea
-                  rows={4}
-                  readOnly={readOnly}
-                  aria-label="Item page notes"
-                  value={peekRow.notes ?? ''}
-                  onChange={(e) =>
-                    onUpdateRowMeta?.(peekRow.id, { notes: e.target.value })
-                  }
-                  placeholder="Press 'enter' to continue with an empty page, or write notes..."
-                  className="w-full resize-none bg-transparent text-[13px] leading-relaxed text-[#37352F] outline-none placeholder:text-[#9B9A97] dark:text-[#E6E5E1] dark:placeholder:text-[#6E6D69]"
-                />
-              )}
+                )}
+              </div>
             </div>
           </aside>
         )}
