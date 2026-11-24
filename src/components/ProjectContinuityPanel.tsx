@@ -1006,7 +1006,8 @@ export function ProjectContinuityPanel({
               </div>
               {assembledBrief.contradictions.map((c) => (
                 <div key={c.id} className="text-[11.5px]">
-                  {c.summary}: <span className="font-mono">{c.claimA}</span> vs{' '}
+                  {c.summary}: <span className="font-mono">{c.claimA}</span>
+                  {' vs '}
                   <span className="font-mono">{c.claimB}</span>
                 </div>
               ))}

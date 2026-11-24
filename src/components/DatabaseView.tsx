@@ -44,6 +44,8 @@ import {
 } from '../lib/beyondNotion';
 import { formatCanvasValue, generateDefaultCanvasConfig } from '../lib/dataCanvas';
 import { DatabaseCanvasView } from './DatabaseCanvasView';
+import { CategorySelectPopover } from './CategorySelectPopover';
+import { CATEGORY_COLOR_THEMES, resolveCategoryColorKey } from '../lib/notionOverhaul';
 
 interface DatabaseViewProps {
   database: NotionDatabase;
@@ -53,6 +55,7 @@ interface DatabaseViewProps {
   onUpdateRow: (rowId: string, propId: string, value: PropertyValue) => void;
   onDeleteRow: (rowId: string) => void;
   onAddProperty: (prop: Omit<DatabaseProperty, 'id'>) => void;
+  onUpdateProperty?: (propId: string, patch: Partial<Omit<DatabaseProperty, 'id'>>) => void;
   onUpdateDatabaseMeta?: (
     patch: Partial<Pick<NotionDatabase, 'defaultView' | 'canvasConfig' | 'snapshots' | 'automations'>>
   ) => void;
@@ -80,6 +83,7 @@ export function DatabaseView({
   onUpdateRow,
   onDeleteRow,
   onAddProperty,
+  onUpdateProperty,
   onUpdateDatabaseMeta,
   onImportCsv,
   onExecuteButton,
@@ -385,31 +389,35 @@ export function DatabaseView({
 
     if (prop.type === 'status' || prop.type === 'select') {
       const strVal = String(val ?? '');
-      const colorCls = STATUS_DOT_TEXT[strVal] ?? 'text-[#37352F] dark:text-[#E6E5E1]';
-      if (readOnly) {
-        return <span className={`text-[13px] font-medium ${colorCls}`}>{strVal || '—'}</span>;
-      }
       return (
-        <select
-          aria-label={`${prop.name} for ${String(row.properties[titleProp?.id] ?? row.id)}`}
+        <CategorySelectPopover
+          ariaLabel={`${prop.name} for ${String(row.properties[titleProp?.id] ?? row.id)}`}
           value={strVal}
-          onChange={(e) => onUpdateRow(row.id, prop.id, e.target.value)}
-          className={`w-full cursor-pointer bg-transparent text-[13px] font-medium outline-none ${colorCls}`}
-        >
-          {(prop.options ?? ['Backlog', 'In Progress', 'Shipped']).map((opt) => (
-            <option key={opt} value={opt} className="bg-white text-[#37352F] dark:bg-[#252525] dark:text-[#E6E5E1]">
-              {opt}
-            </option>
-          ))}
-        </select>
+          options={prop.options ?? ['Backlog', 'In Progress', 'Shipped']}
+          optionColors={prop.optionColors}
+          readOnly={readOnly}
+          placeholder="Empty"
+          testIdPrefix={`db-cat-${row.id}-${prop.id}`}
+          onChange={(nextVal) => onUpdateRow(row.id, prop.id, nextVal)}
+          onUpdateOptions={
+            onUpdateProperty
+              ? (nextOptions, nextColors) =>
+                  onUpdateProperty(prop.id, {
+                    options: nextOptions,
+                    optionColors: nextColors,
+                  })
+              : undefined
+          }
+        />
       );
     }
 
     if (prop.type === 'date') {
+      const rawStr = String(val ?? '');
       if (readOnly) {
         return (
-          <span className="font-mono text-xs tabular-nums text-[#5A5852] dark:text-[#B4B3AE]">
-            {String(val ?? '') || '—'}
+          <span className="text-[12.5px] tabular-nums text-[#5A5852] dark:text-[#C8C7C3]">
+            {rawStr || ''}
           </span>
         );
       }
@@ -417,9 +425,9 @@ export function DatabaseView({
         <input
           type="date"
           aria-label={`${prop.name} for ${String(row.properties[titleProp?.id] ?? row.id)}`}
-          value={String(val ?? '')}
+          value={rawStr}
           onChange={(e) => onUpdateRow(row.id, prop.id, e.target.value)}
-          className="w-full bg-transparent font-mono text-xs tabular-nums text-[#5A5852] outline-none dark:text-[#B4B3AE]"
+          className="w-full bg-transparent text-[12.5px] tabular-nums text-[#5A5852] outline-none dark:text-[#C8C7C3]"
         />
       );
     }
@@ -427,7 +435,7 @@ export function DatabaseView({
     if (prop.type === 'number') {
       if (readOnly) {
         return (
-          <span className="block text-right font-mono text-[13px] tabular-nums text-[#37352F] dark:text-[#E6E5E1]">
+          <span className="block text-right font-mono text-[12.5px] tabular-nums text-[#37352F] dark:text-[#E6E5E1]">
             {typeof val === 'number' ? val : Number(val || 0)}
           </span>
         );
@@ -438,7 +446,7 @@ export function DatabaseView({
           aria-label={`${prop.name} for ${String(row.properties[titleProp?.id] ?? row.id)}`}
           value={typeof val === 'number' ? val : Number(val || 0)}
           onChange={(e) => onUpdateRow(row.id, prop.id, Number(e.target.value))}
-          className="w-full bg-transparent text-right font-mono text-[13px] tabular-nums text-[#37352F] outline-none dark:text-[#E6E5E1]"
+          className="w-full bg-transparent text-right font-mono text-[12.5px] tabular-nums text-[#37352F] outline-none dark:text-[#E6E5E1]"
         />
       );
     }
@@ -446,13 +454,13 @@ export function DatabaseView({
     if (readOnly) {
       return (
         <span
-          className={`block text-[13.5px] ${
+          className={`block truncate text-[12.5px] ${
             prop.type === 'title'
-              ? 'font-medium text-[#37352F] dark:text-white'
-              : 'text-[#5A5852] dark:text-[#B4B3AE]'
+              ? 'font-medium text-[#37352F] dark:text-[#F1F1EF]'
+              : 'text-[#5A5852] dark:text-[#C8C7C3]'
           }`}
         >
-          {String(val ?? '') || '—'}
+          {String(val ?? '') || ''}
         </span>
       );
     }
@@ -463,33 +471,33 @@ export function DatabaseView({
         aria-label={`${prop.name} for ${String(row.properties[titleProp?.id] ?? row.id)}`}
         value={String(val ?? '')}
         onChange={(e) => onUpdateRow(row.id, prop.id, e.target.value)}
-        className={`w-full bg-transparent text-[13.5px] outline-none ${
+        className={`w-full bg-transparent text-[12.5px] outline-none ${
           prop.type === 'title'
-            ? 'font-medium text-[#37352F] dark:text-white'
-            : 'text-[#5A5852] dark:text-[#B4B3AE]'
+            ? 'font-medium text-[#37352F] dark:text-[#F1F1EF]'
+            : 'text-[#5A5852] dark:text-[#C8C7C3]'
         }`}
       />
     );
   };
 
   return (
-    <section aria-label={`${database.title} database`} className="border-t border-black/[0.07] pt-5 dark:border-white/[0.08]">
-      {/* Toolbar: View Switcher + Filter/Sort + Convert to Canvas + CSV + New Item */}
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+    <section aria-label={`${database.title} database`} className="pt-2">
+      {/* Quiet Notion View Bar + Controls */}
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.07] pb-1.5 dark:border-white/[0.08]">
         <div
           role="tablist"
           aria-label="Database views"
-          className="flex flex-wrap items-center gap-1 rounded-md bg-black/[0.04] p-0.5 dark:bg-white/[0.06]"
+          className="flex flex-wrap items-center gap-0.5"
         >
           {(
             [
-              { id: 'table', label: 'Table', icon: <Table2 className="h-3.5 w-3.5" /> },
-              { id: 'split', label: 'Sheet + Canvas', icon: <Columns2 className="h-3.5 w-3.5" /> },
-              { id: 'canvas', label: 'Canvas', icon: <BarChart3 className="h-3.5 w-3.5" /> },
+              { id: 'table', label: 'Default view', icon: <Table2 className="h-3.5 w-3.5" /> },
               { id: 'board', label: 'Board', icon: <Columns3 className="h-3.5 w-3.5" /> },
               { id: 'list', label: 'List', icon: <ListIcon className="h-3.5 w-3.5" /> },
               { id: 'gallery', label: 'Gallery', icon: <LayoutGrid className="h-3.5 w-3.5" /> },
               { id: 'timeline', label: 'Timeline', icon: <CalendarRange className="h-3.5 w-3.5" /> },
+              { id: 'canvas', label: 'Canvas', icon: <BarChart3 className="h-3.5 w-3.5" /> },
+              { id: 'split', label: 'Sheet + Canvas', icon: <Columns2 className="h-3.5 w-3.5" /> },
             ] as const
           ).map((tab) => (
             <button
@@ -502,10 +510,10 @@ export function DatabaseView({
                 setView(tab.id);
                 onUpdateDatabaseMeta?.({ defaultView: tab.id });
               }}
-              className={`flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+              className={`flex items-center gap-1.5 rounded px-2 py-1 text-[12px] font-medium whitespace-nowrap shrink-0 transition-colors ${
                 view === tab.id
-                  ? 'bg-white text-[#37352F] shadow-xs dark:bg-[#2E2E2E] dark:text-white'
-                  : 'text-[#787774] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white'
+                  ? 'bg-black/[0.06] text-[#37352F] dark:bg-white/[0.09] dark:text-[#F1F1EF]'
+                  : 'text-[#787774] hover:bg-black/[0.035] hover:text-[#37352F] dark:text-[#8E8D89] dark:hover:bg-white/[0.05] dark:hover:text-[#E6E5E1]'
               }`}
             >
               {tab.icon}
@@ -514,20 +522,93 @@ export function DatabaseView({
           ))}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1">
+          <div className="relative flex items-center">
+            <Search className="pointer-events-none absolute left-2 h-3.5 w-3.5 text-[#9B9A97]" />
+            <input
+              type="search"
+              aria-label="Filter database rows"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search..."
+              className="h-6.5 w-28 rounded bg-transparent pl-7 pr-2 text-[12px] text-[#37352F] outline-none transition-all placeholder:text-[#9B9A97] focus:w-40 focus:bg-black/[0.04] dark:text-[#E6E5E1] dark:focus:bg-white/[0.06]"
+            />
+          </div>
+
+          {statusProp?.options && (
+            <select
+              aria-label="Filter by status"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="h-6.5 cursor-pointer rounded bg-transparent px-1.5 text-[12px] text-[#787774] outline-none hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
+            >
+              <option value="ALL" className="bg-white dark:bg-[#252525]">Filter</option>
+              {statusProp.options.map((opt) => (
+                <option key={opt} value={opt} className="bg-white dark:bg-[#252525]">
+                  {opt}
+                </option>
+              ))}
+            </select>
+          )}
+
+          <div className="flex items-center gap-0.5 rounded px-1.5 hover:bg-black/[0.04] dark:hover:bg-white/[0.06]">
+            <ArrowUpDown className="h-3 w-3 text-[#787774]" />
+            <select
+              aria-label="Sort database rows"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value)}
+              className="h-6.5 cursor-pointer bg-transparent text-[12px] text-[#787774] outline-none hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white"
+            >
+              <option value="order" className="bg-white dark:bg-[#252525]">Sort</option>
+              {database.properties.map((p) => (
+                <option key={p.id} value={p.id} className="bg-white dark:bg-[#252525]">
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {!readOnly && onUpdateDatabaseMeta && (
+            <button
+              type="button"
+              data-testid="db-automations-btn"
+              aria-expanded={showAutomations}
+              title="Database automations"
+              onClick={() => {
+                if (!autoTriggerPropId) {
+                  const defaultTrigger =
+                    statusProp?.id || database.properties[0]?.id || '';
+                  setAutoTriggerPropId(defaultTrigger);
+                }
+                if (!autoTargetPropId) {
+                  const nonTrigger = database.properties.find(
+                    (p) => p.id !== (statusProp?.id || '') && p.type !== 'title'
+                  );
+                  setAutoTargetPropId(nonTrigger?.id || database.properties[0]?.id || '');
+                }
+                setShowAutomations((prev) => !prev);
+              }}
+              className="inline-flex h-6.5 items-center gap-1 rounded px-1.5 text-[12px] text-[#787774] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
+            >
+              <Zap className="h-3.5 w-3.5" />
+              <span className="hidden 2xl:inline">Automations</span>
+            </button>
+          )}
+
           {view === 'table' && (
             <button
               type="button"
               data-testid="convert-to-canvas-btn"
+              title="Convert to Canvas"
               onClick={() => {
                 const nextCfg = database.canvasConfig ?? generateDefaultCanvasConfig(database);
                 onUpdateDatabaseMeta?.({ canvasConfig: nextCfg, defaultView: 'split' });
                 setView('split');
               }}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#2383E2]/35 bg-[#2383E2]/[0.08] px-2.5 text-xs font-medium text-[#1A5FA8] whitespace-nowrap shrink-0 transition-colors hover:bg-[#2383E2]/[0.14] dark:text-[#7EB9F0]"
+              className="inline-flex h-6.5 items-center gap-1 rounded px-1.5 text-[12px] text-[#787774] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
             >
               <Sparkles className="h-3.5 w-3.5" />
-              Convert to Canvas
+              <span className="hidden 2xl:inline">Canvas</span>
             </button>
           )}
 
@@ -558,11 +639,12 @@ export function DatabaseView({
               <button
                 type="button"
                 data-testid="db-import-csv-btn"
+                title="Import CSV"
                 onClick={() => csvInputRef.current?.click()}
-                className="inline-flex h-8 items-center gap-1 rounded-md border border-black/[0.09] px-2.5 text-xs font-medium text-[#5A5852] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:border-white/[0.1] dark:text-[#B4B3AE] dark:hover:bg-white/[0.06] dark:hover:text-white"
+                className="inline-flex h-6.5 items-center gap-1 rounded px-1.5 text-[12px] text-[#787774] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
               >
                 <Upload className="h-3.5 w-3.5" />
-                Import CSV
+                <span className="hidden 2xl:inline">CSV</span>
               </button>
             </>
           )}
@@ -571,86 +653,16 @@ export function DatabaseView({
             <button
               type="button"
               data-testid="db-generate-10k-btn"
+              title="Generate 10k benchmark rows"
               onClick={() => {
                 const added = onBulkGenerateRows(10000);
                 setCsvNotice(
                   `Generated ${added.toLocaleString()} rows — virtualized table window active.`
                 );
               }}
-              className="inline-flex h-8 items-center gap-1 rounded-md border border-black/[0.09] px-2.5 text-xs font-medium text-[#5A5852] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:border-white/[0.1] dark:text-[#B4B3AE] dark:hover:bg-white/[0.06] dark:hover:text-white"
+              className="inline-flex h-6.5 items-center gap-1 rounded px-1.5 text-[11.5px] text-[#787774] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
             >
-              <Zap className="h-3.5 w-3.5 text-[#2383E2]" />
-              10k Benchmark
-            </button>
-          )}
-          <div className="relative flex items-center">
-            <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#9B9A97]" />
-            <input
-              type="search"
-              aria-label="Filter database rows"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Filter items..."
-              className="h-8 w-40 rounded-md border border-black/[0.09] bg-transparent pl-8 pr-2.5 text-xs text-[#37352F] outline-none focus:border-[#2383E2] dark:border-white/[0.1] dark:text-[#E6E5E1]"
-            />
-          </div>
-
-          {statusProp?.options && (
-            <select
-              aria-label="Filter by status"
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-              className="h-8 rounded-md border border-black/[0.09] bg-transparent px-2 text-xs text-[#5A5852] outline-none dark:border-white/[0.1] dark:text-[#B4B3AE]"
-            >
-              <option value="ALL" className="bg-white dark:bg-[#252525]">All statuses</option>
-              {statusProp.options.map((opt) => (
-                <option key={opt} value={opt} className="bg-white dark:bg-[#252525]">
-                  {opt}
-                </option>
-              ))}
-            </select>
-          )}
-
-          <div className="flex items-center gap-1 rounded-md border border-black/[0.09] px-2 dark:border-white/[0.1]">
-            <ArrowUpDown className="h-3 w-3 text-[#787774]" />
-            <select
-              aria-label="Sort database rows"
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value)}
-              className="h-8 bg-transparent text-xs text-[#5A5852] outline-none dark:text-[#B4B3AE]"
-            >
-              <option value="order" className="bg-white dark:bg-[#252525]">Manual order</option>
-              {database.properties.map((p) => (
-                <option key={p.id} value={p.id} className="bg-white dark:bg-[#252525]">
-                  Sort: {p.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {!readOnly && onUpdateDatabaseMeta && (
-            <button
-              type="button"
-              data-testid="db-automations-btn"
-              aria-expanded={showAutomations}
-              onClick={() => {
-                if (!autoTriggerPropId) {
-                  const defaultTrigger =
-                    statusProp?.id || database.properties[0]?.id || '';
-                  setAutoTriggerPropId(defaultTrigger);
-                }
-                if (!autoTargetPropId) {
-                  const nonTrigger = database.properties.find(
-                    (p) => p.id !== (statusProp?.id || '') && p.type !== 'title'
-                  );
-                  setAutoTargetPropId(nonTrigger?.id || database.properties[0]?.id || '');
-                }
-                setShowAutomations((prev) => !prev);
-              }}
-              className="inline-flex h-8 items-center gap-1 rounded-md border border-black/[0.09] px-2.5 text-xs font-medium text-[#5A5852] whitespace-nowrap shrink-0 hover:bg-black/[0.04] hover:text-[#37352F] dark:border-white/[0.1] dark:text-[#B4B3AE] dark:hover:bg-white/[0.06] dark:hover:text-white"
-            >
-              <Zap className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-              Automations ({(database.automations ?? []).length})
+              10k
             </button>
           )}
 
@@ -661,9 +673,8 @@ export function DatabaseView({
                 const id = onAddRow();
                 setPeekRowId(id);
               }}
-              className="flex h-8 items-center gap-1 rounded-md bg-[#2383E2] px-3 text-xs font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#1A73CC]"
+              className="ml-1 flex h-7 items-center gap-1 rounded-[5px] bg-[#2383E2] px-2.5 text-[12px] font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#1B70C5]"
             >
-              <Plus className="h-3.5 w-3.5" />
               New
             </button>
           )}
@@ -911,33 +922,56 @@ export function DatabaseView({
         return (
         <div className={view === 'split' ? 'grid grid-cols-1 gap-5 xl:grid-cols-12' : ''}>
           <div className={view === 'split' ? 'xl:col-span-6' : ''}>
-        <div className="overflow-hidden rounded-lg border border-black/[0.08] dark:border-white/[0.09]">
+        <div className="overflow-hidden border-t border-b border-black/[0.08] dark:border-white/[0.08]">
           <div
             data-testid="database-table-scroll"
             onScroll={(e) => setTableScrollTop(e.currentTarget.scrollTop)}
-            className="max-h-[620px] overflow-auto"
+            className="max-h-[640px] overflow-auto"
           >
           <table className="w-full border-collapse text-left">
             <thead className="sticky top-0 z-10">
-              <tr className="border-b border-black/[0.08] bg-[#FBFBFA] text-xs font-medium text-[#787774] dark:border-white/[0.08] dark:bg-[#202020] dark:text-[#9B9A97]">
-                {database.properties.map((prop) => (
-                  <th
-                    key={prop.id}
-                    className={`border-r border-black/[0.06] px-3 py-2 font-medium whitespace-nowrap last:border-r-0 dark:border-white/[0.07] ${
-                      prop.type === 'number' || prop.type === 'rollup' ? 'text-right' : ''
-                    }`}
-                    style={{ minWidth: `${prop.type === 'title' ? Math.max(prop.width ?? 300, 320) : (prop.width ?? 115)}px` }}
-                  >
-                    {prop.name}
-                  </th>
-                ))}
-                <th className="w-20 px-2 py-2 text-right">
+              <tr className="border-b border-black/[0.08] bg-white text-[11.5px] font-normal text-[#787774] dark:border-white/[0.08] dark:bg-[#191919] dark:text-[#8E8D89]">
+                {database.properties.map((prop) => {
+                  const typeGlyph =
+                    prop.type === 'title'
+                      ? 'Aa'
+                      : prop.type === 'checkbox'
+                        ? '☑'
+                        : prop.type === 'select' || prop.type === 'status'
+                          ? '▾'
+                          : prop.type === 'date'
+                            ? '📅'
+                            : prop.type === 'number'
+                              ? '#'
+                              : '≡';
+                  return (
+                    <th
+                      key={prop.id}
+                      className={`border-r border-black/[0.055] px-2.5 py-1.5 font-normal whitespace-nowrap last:border-r-0 dark:border-white/[0.06] ${
+                        prop.type === 'number' || prop.type === 'rollup' ? 'text-right' : ''
+                      }`}
+                      style={{
+                        minWidth: `${
+                          prop.type === 'title'
+                            ? Math.max(prop.width ?? 270, 270)
+                            : prop.width ?? 120
+                        }px`,
+                      }}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="text-[10.5px] opacity-70">{typeGlyph}</span>
+                        <span>{prop.name}</span>
+                      </span>
+                    </th>
+                  );
+                })}
+                <th className="w-16 px-2 py-1.5 text-right">
                   {!readOnly && (
                     <button
                       type="button"
                       onClick={() => setShowAddCol((v) => !v)}
                       aria-label="Add property column"
-                      className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-xs text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:hover:bg-white/[0.08] dark:hover:text-white"
+                      className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-xs text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:hover:bg-white/[0.08] dark:hover:text-white"
                     >
                       <Plus className="h-3.5 w-3.5" />
                     </button>
@@ -945,7 +979,7 @@ export function DatabaseView({
                 </th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-black/[0.06] dark:divide-white/[0.06]">
+            <tbody className="divide-y divide-black/[0.055] dark:divide-white/[0.055]">
               {filteredRows.length === 0 ? (
                 <tr>
                   <td
@@ -967,25 +1001,25 @@ export function DatabaseView({
                   {visibleRows.map((row) => (
                     <tr
                       key={row.id}
-                      className="group transition-colors hover:bg-black/[0.02] dark:hover:bg-white/[0.025]"
+                      className="group h-[34px] transition-colors hover:bg-black/[0.02] dark:hover:bg-white/[0.03]"
                     >
                       {database.properties.map((prop) => (
                         <td
                           key={prop.id}
-                          className="border-r border-black/[0.05] px-3 py-2 last:border-r-0 dark:border-white/[0.05]"
+                          className="border-r border-black/[0.05] px-2.5 py-1 last:border-r-0 dark:border-white/[0.055]"
                         >
                           {renderCellEditor(row, prop)}
                         </td>
                       ))}
-                      <td className="px-2 py-2 text-right">
-                        <div className="flex items-center justify-end gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                      <td className="px-1.5 py-1 text-right">
+                        <div className="flex items-center justify-end gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
                           <button
                             type="button"
                             onClick={() => setPeekRowId(row.id)}
                             aria-label={`Open ${String(row.properties[titleProp?.id] ?? 'item')}`}
                             className="rounded p-1 text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:hover:bg-white/[0.08] dark:hover:text-white"
                           >
-                            <Maximize2 className="h-3.5 w-3.5" />
+                            <Maximize2 className="h-3 w-3" />
                           </button>
                           {!readOnly && (
                             <button
@@ -994,7 +1028,7 @@ export function DatabaseView({
                               aria-label={`Delete ${String(row.properties[titleProp?.id] ?? 'item')}`}
                               className="rounded p-1 text-[#787774] hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400"
                             >
-                              <Trash2 className="h-3.5 w-3.5" />
+                              <Trash2 className="h-3 w-3" />
                             </button>
                           )}
                         </div>
@@ -1195,7 +1229,13 @@ export function DatabaseView({
                 className="flex min-h-[260px] flex-col rounded-lg border border-black/[0.07] bg-[#FBFBFA] p-2.5 dark:border-white/[0.08] dark:bg-[#202020]"
               >
                 <div className="mb-2.5 flex items-center justify-between px-1">
-                  <span className={`text-xs font-semibold ${STATUS_DOT_TEXT[group] ?? ''}`}>
+                  <span
+                    className={`inline-flex items-center rounded-[4px] px-1.5 py-0.5 text-[12px] font-medium ${
+                      CATEGORY_COLOR_THEMES[
+                        resolveCategoryColorKey(group, statusProp.optionColors)
+                      ].chipClass
+                    }`}
+                  >
                     {group}
                   </span>
                   <span className="tabular-nums text-xs text-[#787774]">{groupRows.length}</span>

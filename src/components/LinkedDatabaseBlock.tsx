@@ -1,6 +1,7 @@
 import React from 'react';
 import { Database, ExternalLink, Plus, SlidersHorizontal } from 'lucide-react';
 import type {
+  DatabaseProperty,
   LinkedDatabaseViewConfig,
   NotionBlock,
   NotionPage,
@@ -10,6 +11,7 @@ import {
   computeLinkedDatabaseSummary,
   resolveLinkedDatabaseRows,
 } from '../lib/activeProjectReadiness';
+import { CategorySelectPopover } from './CategorySelectPopover';
 
 interface LinkedDatabaseBlockProps {
   block: NotionBlock;
@@ -24,6 +26,11 @@ interface LinkedDatabaseBlockProps {
     value: PropertyValue
   ) => void;
   onAddSourceDbRow: (sourcePageId: string, initialProps?: Record<string, PropertyValue>) => void;
+  onUpdateSourceDbProperty?: (
+    sourcePageId: string,
+    propId: string,
+    patch: Partial<Omit<DatabaseProperty, 'id'>>
+  ) => void;
 }
 
 export const LinkedDatabaseBlock: React.FC<LinkedDatabaseBlockProps> = ({
@@ -34,6 +41,7 @@ export const LinkedDatabaseBlock: React.FC<LinkedDatabaseBlockProps> = ({
   onOpenSourcePage,
   onUpdateSourceDbRow,
   onAddSourceDbRow,
+  onUpdateSourceDbProperty,
 }) => {
   const databasePages = React.useMemo(
     () =>
@@ -309,26 +317,31 @@ export const LinkedDatabaseBlock: React.FC<LinkedDatabaseBlockProps> = ({
                         </td>
                       );
                     }
-                    if ((prop.type === 'status' || prop.type === 'select') && prop.options?.length) {
+                    if (prop.type === 'status' || prop.type === 'select') {
                       return (
-                        <td key={prop.id} className="px-3 py-1.5">
-                          <select
-                            aria-label={`${prop.name} for ${String(
+                        <td key={prop.id} className="px-2.5 py-1">
+                          <CategorySelectPopover
+                            ariaLabel={`${prop.name} for ${String(
                               titleProp ? row.properties[titleProp.id] ?? row.id : row.id
                             )}`}
-                            disabled={readOnly}
                             value={String(val ?? '')}
-                            onChange={(e) =>
-                              onUpdateSourceDbRow(sourcePage.id, row.id, prop.id, e.target.value)
+                            options={prop.options ?? ['Backlog', 'In Progress', 'Shipped']}
+                            optionColors={prop.optionColors}
+                            readOnly={readOnly}
+                            testIdPrefix={`linked-cat-${row.id}-${prop.id}`}
+                            onChange={(nextVal) =>
+                              onUpdateSourceDbRow(sourcePage.id, row.id, prop.id, nextVal)
                             }
-                            className="px-2 py-1 rounded border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-800 dark:text-neutral-200 text-xs"
-                          >
-                            {prop.options.map((opt) => (
-                              <option key={opt} value={opt}>
-                                {opt}
-                              </option>
-                            ))}
-                          </select>
+                            onUpdateOptions={
+                              onUpdateSourceDbProperty
+                                ? (nextOpts, nextColors) =>
+                                    onUpdateSourceDbProperty(sourcePage.id, prop.id, {
+                                      options: nextOpts,
+                                      optionColors: nextColors,
+                                    })
+                                : undefined
+                            }
+                          />
                         </td>
                       );
                     }

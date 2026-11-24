@@ -3,6 +3,7 @@ import {
   BookMarked,
   BookOpen,
   Bot,
+  Calendar,
   CalendarDays,
   Columns2,
   Copy,
@@ -15,6 +16,7 @@ import {
   Home,
   KeyRound,
   LayoutGrid,
+  Library,
   Lock,
   LogIn,
   LogOut,
@@ -40,30 +42,20 @@ import {
   Upload,
   Users,
 } from 'lucide-react';
-import type { AuthUserProfile, CollaboratorPresence, NotionPage, PageStyle } from '../types/notion';
+import type {
+  AppViewId,
+  AuthUserProfile,
+  CollaboratorPresence,
+  NotionPage,
+  PageStyle,
+} from '../types/notion';
 import { pageToMarkdown } from '../lib/markdown';
 import { InboxPopover } from './InboxPopover';
 
 interface TopBarProps {
   page: NotionPage | null;
   pages: Record<string, NotionPage>;
-  activeView:
-    | 'home'
-    | 'projects'
-    | 'page'
-    | 'active-project-readiness'
-    | 'daily-notes'
-    | 'typed-objects'
-    | 'knowledge-graph'
-    | 'llm-wiki'
-    | 'notebooklm'
-    | 'agent-board'
-    | 'github-hub'
-    | 'enterprise-hub'
-    | 'external-databases'
-    | 'guide'
-    | 'discord-bots'
-    | 'api-registry';
+  activeView: AppViewId;
   sidebarOpen: boolean;
   editorMode: 'blocks' | 'markdown';
   darkMode: boolean;
@@ -193,28 +185,39 @@ export function TopBar({
   };
 
   return (
-    <header className="sticky top-0 z-20 flex h-11 shrink-0 items-center justify-between gap-4 border-b border-black/[0.06] bg-white/95 px-3 backdrop-blur-sm dark:border-white/[0.07] dark:bg-[#191919]/95">
+    <header className="sticky top-0 z-20 flex h-10 shrink-0 items-center justify-between gap-4 bg-white/95 px-3 backdrop-blur-sm dark:bg-[#191919]/95">
       {/* Left: Sidebar toggle + Breadcrumb Trail */}
-      <div className="flex min-w-0 items-center gap-1.5">
+      <div className="flex min-w-0 items-center gap-1">
         {!sidebarOpen && (
           <button
             type="button"
             onClick={onToggleSidebar}
             aria-label="Open sidebar"
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+            title="Open sidebar (Ctrl+\)"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
           >
             <PanelLeft className="h-4 w-4" />
           </button>
         )}
 
         {activeView === 'home' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <Home className="h-4 w-4 text-[#2383E2]" />
+          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <Home className="h-3.5 w-3.5 opacity-75" />
             <span>Home</span>
           </div>
+        ) : activeView === 'library' ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <Library className="h-3.5 w-3.5 opacity-75" />
+            <span>Library</span>
+          </div>
+        ) : activeView === 'meetings' ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <Calendar className="h-3.5 w-3.5 opacity-75" />
+            <span>Meetings</span>
+          </div>
         ) : activeView === 'projects' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13.5px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <FolderKanban className="h-4 w-4 text-[#0F7B6C] dark:text-[#4DAB9A]" />
+          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <FolderKanban className="h-3.5 w-3.5 opacity-75" />
             <span>Projects</span>
           </div>
         ) : activeView === 'agent-board' ? (
@@ -407,7 +410,7 @@ export function TopBar({
 
         {activeView === 'page' && page && (
           <>
-            <div className="hidden items-center gap-0.5 sm:flex">
+            <div className="hidden items-center gap-0.5 xl:flex">
               <button
                 type="button"
                 data-testid="topbar-undo-btn"
@@ -415,7 +418,7 @@ export function TopBar({
                 onClick={onUndo}
                 aria-label="Undo last edit"
                 title="Undo (⌘Z)"
-                className="flex h-7 w-7 items-center justify-center rounded-md text-[#787774] transition-colors hover:bg-black/[0.06] hover:text-[#37352F] disabled:opacity-30 dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+                className="flex h-7 w-7 items-center justify-center rounded-[5px] text-[#787774] transition-colors hover:bg-black/[0.06] hover:text-[#37352F] disabled:opacity-30 dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
               >
                 <Undo2 className="h-3.5 w-3.5" />
               </button>
@@ -426,7 +429,7 @@ export function TopBar({
                 onClick={onRedo}
                 aria-label="Redo edit"
                 title="Redo (⌘⇧Z)"
-                className="flex h-7 w-7 items-center justify-center rounded-md text-[#787774] transition-colors hover:bg-black/[0.06] hover:text-[#37352F] disabled:opacity-30 dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+                className="flex h-7 w-7 items-center justify-center rounded-[5px] text-[#787774] transition-colors hover:bg-black/[0.06] hover:text-[#37352F] disabled:opacity-30 dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
               >
                 <Redo2 className="h-3.5 w-3.5" />
               </button>
@@ -434,30 +437,28 @@ export function TopBar({
 
             <button
               type="button"
-              data-testid="topbar-split-btn"
-              onClick={onToggleSplit}
-              aria-label="Toggle side-by-side split view"
-              title="Side-by-Side Split View (/split)"
-              className={`flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-                splitActive
-                  ? 'border-[#2383E2]/40 bg-[#2383E2]/10 text-[#2383E2]'
-                  : 'border-black/[0.09] text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:border-white/[0.12] dark:text-[#B4B3AE] dark:hover:bg-white/[0.07]'
-              }`}
+              data-testid="topbar-publish-btn"
+              onClick={onOpenPublish}
+              aria-label="Share page with collaborators or zero-knowledge link"
+              title="Share Page & Collaborators"
+              className="flex h-7 items-center gap-1 rounded-[5px] px-2 text-[12.5px] font-medium text-[#5A5852] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#C8C7C3] dark:hover:bg-white/[0.07] dark:hover:text-white"
             >
-              <Columns2 className="h-3.5 w-3.5" />
-              <span className="hidden lg:inline">Split</span>
+              <span>Share</span>
             </button>
 
             <button
               type="button"
-              data-testid="topbar-publish-btn"
-              onClick={onOpenPublish}
-              aria-label="Share page with collaborators or zero-knowledge link"
-              title="Share Page & Collaborators (/publish)"
-              className="flex h-7 items-center gap-1 rounded-md border border-[#0F7B6C]/30 bg-[#0F7B6C]/[0.06] px-2 text-xs font-medium text-[#0F7B6C] whitespace-nowrap shrink-0 transition-colors hover:bg-[#0F7B6C]/[0.12] dark:text-[#4DAA95]"
+              data-testid="topbar-split-btn"
+              onClick={onToggleSplit}
+              aria-label="Toggle side-by-side split view"
+              title="Side-by-Side Split View"
+              className={`flex h-7 w-7 items-center justify-center rounded-[5px] transition-colors ${
+                splitActive
+                  ? 'bg-[#2383E2]/15 text-[#2383E2]'
+                  : 'text-[#787774] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white'
+              }`}
             >
-              <GlobeLock className="h-3.5 w-3.5" />
-              <span className="hidden md:inline">Share</span>
+              <Columns2 className="h-3.5 w-3.5" />
             </button>
 
             {onOpenComments && (
@@ -466,33 +467,22 @@ export function TopBar({
                 data-testid="topbar-comments-btn"
                 onClick={onOpenComments}
                 aria-label="Open inline page comments and decisions"
-                title="Decision Comments & Resolved Threads"
-                className="flex h-7 items-center gap-1 rounded-md border border-black/[0.09] px-2 text-xs font-medium text-[#5A5852] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:border-white/[0.12] dark:text-[#B4B3AE] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]"
+                title="Comments"
+                className="flex h-7 w-7 items-center justify-center rounded-[5px] text-[#787774] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white"
               >
                 <MessageSquare className="h-3.5 w-3.5" />
-                <span className="hidden xl:inline">Comments</span>
               </button>
             )}
-
-            <button
-              type="button"
-              onClick={onOpenAiAssist}
-              className="flex h-7 items-center gap-1 rounded-md border border-black/[0.09] px-2.5 text-xs font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] dark:border-white/[0.12] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-            >
-              <Sparkles className="h-3.5 w-3.5 text-[#2383E2]" />
-              <span className="hidden sm:inline">Ask AI</span>
-            </button>
 
             <button
               type="button"
               data-testid="topbar-history-btn"
               onClick={onOpenHistory}
               aria-label="Page version history"
-              title="Page Version History & Diffs"
-              className="flex h-7 items-center gap-1 rounded-md border border-black/[0.09] px-2 text-xs font-medium text-[#5A5852] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:border-white/[0.12] dark:text-[#B4B3AE] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]"
+              title="Version History"
+              className="flex h-7 w-7 items-center justify-center rounded-[5px] text-[#787774] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white"
             >
               <History className="h-3.5 w-3.5" />
-              <span className="hidden xl:inline">History</span>
             </button>
 
             {onToggleReadOnly && (
@@ -502,31 +492,21 @@ export function TopBar({
                 onClick={onToggleReadOnly}
                 aria-pressed={Boolean(page.isReadOnly)}
                 aria-label={page.isReadOnly ? 'Unlock page for editing' : 'Switch to read-only view'}
-                title={page.isReadOnly ? 'Unlock page for editing (/lock)' : 'Read-only view mode (/lock)'}
-                className={`flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                title={page.isReadOnly ? 'Unlock page' : 'Lock page'}
+                className={`flex h-7 w-7 items-center justify-center rounded-[5px] transition-colors ${
                   page.isReadOnly
-                    ? 'border-amber-600/35 bg-amber-500/12 text-amber-800 hover:bg-amber-500/18 dark:border-amber-400/35 dark:bg-amber-500/15 dark:text-amber-300'
-                    : 'border-black/[0.09] text-[#5A5852] hover:bg-black/[0.05] hover:text-[#37352F] dark:border-white/[0.12] dark:text-[#B4B3AE] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]'
+                    ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                    : 'text-[#787774] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white'
                 }`}
               >
-                {page.isReadOnly ? (
-                  <>
-                    <Lock className="h-3.5 w-3.5" />
-                    <span className="hidden md:inline">Read-Only</span>
-                  </>
-                ) : (
-                  <>
-                    <Unlock className="h-3.5 w-3.5" />
-                    <span className="hidden xl:inline">Lock</span>
-                  </>
-                )}
+                {page.isReadOnly ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
               </button>
             )}
 
             <div
               role="tablist"
               aria-label="Editor view mode"
-              className="flex items-center rounded-md bg-black/[0.045] p-0.5 dark:bg-white/[0.06]"
+              className="hidden items-center rounded-[5px] bg-black/[0.04] p-0.5 2xl:flex dark:bg-white/[0.055]"
             >
               <button
                 type="button"
@@ -537,13 +517,12 @@ export function TopBar({
                   onSetCanvasMode?.('document');
                   onSetEditorMode('blocks');
                 }}
-                className={`flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                className={`flex items-center gap-1 rounded px-2 py-0.5 text-[11.5px] font-medium whitespace-nowrap shrink-0 transition-colors ${
                   !isCanvasMode && editorMode === 'blocks'
-                    ? 'bg-white text-[#37352F] shadow-xs dark:bg-[#2E2E2E] dark:text-white'
+                    ? 'bg-white text-[#37352F] shadow-2xs dark:bg-[#2E2E2E] dark:text-white'
                     : 'text-[#787774] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white'
                 }`}
               >
-                {page.database ? <Table2 className="h-3.5 w-3.5" /> : null}
                 {page.database ? 'Table' : 'Blocks'}
               </button>
               <button
@@ -552,13 +531,12 @@ export function TopBar({
                 data-testid="topbar-mode-canvas"
                 aria-selected={isCanvasMode}
                 onClick={() => onSetCanvasMode?.('canvas')}
-                className={`flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                className={`flex items-center gap-1 rounded px-2 py-0.5 text-[11.5px] font-medium whitespace-nowrap shrink-0 transition-colors ${
                   isCanvasMode
-                    ? 'bg-white text-[#2383E2] shadow-xs dark:bg-[#2E2E2E] dark:text-[#7EB9F0]'
+                    ? 'bg-white text-[#2383E2] shadow-2xs dark:bg-[#2E2E2E] dark:text-[#7EB9F0]'
                     : 'text-[#787774] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white'
                 }`}
               >
-                <LayoutGrid className="h-3.5 w-3.5" />
                 Canvas
               </button>
               <button
@@ -570,14 +548,13 @@ export function TopBar({
                   onSetCanvasMode?.('document');
                   onSetEditorMode('markdown');
                 }}
-                className={`flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                className={`flex items-center gap-1 rounded px-2 py-0.5 text-[11.5px] font-medium whitespace-nowrap shrink-0 transition-colors ${
                   !isCanvasMode && editorMode === 'markdown'
-                    ? 'bg-white text-[#37352F] shadow-xs dark:bg-[#2E2E2E] dark:text-white'
+                    ? 'bg-white text-[#37352F] shadow-2xs dark:bg-[#2E2E2E] dark:text-white'
                     : 'text-[#787774] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:text-white'
                 }`}
               >
-                <FileCode2 className="h-3.5 w-3.5" />
-                Markdown
+                MD
               </button>
             </div>
 
@@ -585,7 +562,7 @@ export function TopBar({
               type="button"
               onClick={onToggleFavorite}
               aria-label={page.isFavorite ? 'Remove page from favorites' : 'Add page to favorites'}
-              className="flex h-7 w-7 items-center justify-center rounded-md text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+              className="flex h-7 w-7 items-center justify-center rounded-[5px] text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
             >
               <Star
                 className={`h-4 w-4 ${page.isFavorite ? 'fill-amber-400 text-amber-500' : ''}`}
@@ -612,15 +589,14 @@ export function TopBar({
                 setCollabOpen(false);
               }}
               aria-label={`Account menu for ${authUser.displayName}`}
-              className="flex h-7 items-center gap-1.5 rounded-md border border-black/[0.09] px-2 text-xs font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] dark:border-white/[0.12] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              className="flex h-7 items-center gap-1.5 rounded-[5px] px-1.5 text-xs font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <span
-                className="flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-semibold text-white"
+                className="flex h-4.5 w-4.5 items-center justify-center rounded-full text-[10px] font-semibold text-white"
                 style={{ backgroundColor: authUser.avatarColor }}
               >
                 {authUser.displayName.slice(0, 1).toUpperCase()}
               </span>
-              <span className="hidden max-w-[110px] truncate xl:inline">{authUser.displayName}</span>
             </button>
           ) : (
             onOpenAuth && (
@@ -628,10 +604,10 @@ export function TopBar({
                 type="button"
                 data-testid="topbar-signin-btn"
                 onClick={onOpenAuth}
-                className="flex h-7 items-center gap-1 rounded-md border border-black/[0.1] px-2 text-xs font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] dark:border-white/[0.12] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+                className="flex h-7 items-center gap-1 rounded-[5px] px-2 text-xs font-medium text-[#5A5852] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] dark:text-[#C8C7C3] dark:hover:bg-white/[0.07]"
               >
-                <LogIn className="h-3.5 w-3.5 text-[#2383E2]" />
-                <span className="hidden sm:inline">Sign In</span>
+                <LogIn className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Sign in</span>
               </button>
             )
           )}
