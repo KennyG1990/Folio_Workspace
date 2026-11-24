@@ -239,6 +239,7 @@ export async function exportEncryptedDatabaseBundle(
     crdtOperations,
     agentDocs,
     agentIndexConsents,
+    agentIndexContentClocks,
     pageVersionSnapshots,
     postAttachments,
     channels,
@@ -268,6 +269,7 @@ export async function exportEncryptedDatabaseBundle(
     }),
     prisma.agentDocumentIndex.findMany({ where: { workspaceId: 'default' } }),
     prisma.agentIndexConsent.findMany({ where: { workspaceId: 'default' } }),
+    prisma.agentIndexContentClock.findMany({ where: { workspaceId: 'default' } }),
     prisma.pageVersionSnapshot.findMany({ orderBy: { createdAt: 'desc' }, take: 500 }),
     prisma.postAttachment.findMany({ orderBy: { createdAt: 'desc' }, take: 250 }),
     prisma.agentChannel.findMany(),
@@ -326,6 +328,7 @@ export async function exportEncryptedDatabaseBundle(
     crdtOperations: crdtOperations.reverse(),
     agentDocs,
     agentIndexConsents,
+    agentIndexContentClocks,
     pageVersionSnapshots,
     postAttachments,
     channels,
@@ -646,7 +649,6 @@ export async function importEncryptedDatabaseBundle(
         update: {
           mcpExposed: Boolean(c.mcpExposed),
           lastHlc: typeof c.lastHlc === 'string' ? c.lastHlc : null,
-          lastContentHlc: typeof c.lastContentHlc === 'string' ? c.lastContentHlc : null,
           revokedAt: asNullableDate(c.revokedAt),
         },
         create: {
@@ -654,11 +656,36 @@ export async function importEncryptedDatabaseBundle(
           workspaceId: String(c.workspaceId || 'default'),
           mcpExposed: Boolean(c.mcpExposed),
           lastHlc: typeof c.lastHlc === 'string' ? c.lastHlc : null,
-          lastContentHlc: typeof c.lastContentHlc === 'string' ? c.lastContentHlc : null,
           revokedAt: asNullableDate(c.revokedAt),
         },
       });
+      if (typeof c.lastContentHlc === 'string' && c.lastContentHlc.trim()) {
+        await tx.agentIndexContentClock.upsert({
+          where: { pageId },
+          update: { lastContentHlc: c.lastContentHlc },
+          create: {
+            pageId,
+            workspaceId: String(c.workspaceId || 'default'),
+            lastContentHlc: c.lastContentHlc,
+          },
+        });
+      }
       counts.agentIndexConsents += 1;
+    }
+
+    for (const cc of (parsed.agentIndexContentClocks as Array<Record<string, unknown>>) || []) {
+      const pageId = String(cc.pageId || '');
+      const lastContentHlc = typeof cc.lastContentHlc === 'string' ? cc.lastContentHlc.trim() : '';
+      if (!pageId || !lastContentHlc) continue;
+      await tx.agentIndexContentClock.upsert({
+        where: { pageId },
+        update: { lastContentHlc },
+        create: {
+          pageId,
+          workspaceId: String(cc.workspaceId || 'default'),
+          lastContentHlc,
+        },
+      });
     }
 
     // 5. Full-Page Version History Snapshots

@@ -69,13 +69,21 @@ model AgentDocumentIndex {
 }
 
 model AgentIndexConsent {
-  pageId         String    @id
-  workspaceId    String    @default("default")
-  mcpExposed     Boolean   @default(false)
-  lastHlc        String?
-  lastContentHlc String?
-  revokedAt      DateTime?
-  updatedAt      DateTime  @updatedAt
+  pageId      String    @id
+  workspaceId String    @default("default")
+  mcpExposed  Boolean   @default(false)
+  lastHlc     String?
+  revokedAt   DateTime?
+  updatedAt   DateTime  @updatedAt
+
+  @@index([workspaceId, updatedAt])
+}
+
+model AgentIndexContentClock {
+  pageId         String   @id
+  workspaceId    String   @default("default")
+  lastContentHlc String
+  updatedAt      DateTime @updatedAt
 
   @@index([workspaceId, updatedAt])
 }

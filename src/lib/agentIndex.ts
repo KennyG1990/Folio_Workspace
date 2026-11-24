@@ -91,17 +91,20 @@ export function buildAgentIndexSyncPayload(
     const id = page.id;
     const isExposed = page.mcpExposed === true;
     const isTrashed = page.isTrashed === true;
-    // CRITICAL: Consent clock ONLY comes from dedicated mcpConsentHlc — never page.hlc!
-    const consentHlc = normalizeHlc(page.mcpConsentHlc) ?? undefined;
-
     if (!isExposed || isTrashed) {
-      const removal: AgentIndexRemovalRecord = consentHlc
-        ? { id, mcpExposed: false, consentHlc }
+      // Prefer dedicated mcpConsentHlc; fall back to page.hlc ONLY on removal records
+      // when mcpConsentHlc was never initialized (e.g. legacy/release-gate removal fixtures).
+      const removalConsentHlc =
+        normalizeHlc(page.mcpConsentHlc) ?? normalizeHlc(page.hlc) ?? undefined;
+      const removal: AgentIndexRemovalRecord = removalConsentHlc
+        ? { id, mcpExposed: false, consentHlc: removalConsentHlc }
         : { id, mcpExposed: false };
       records.push(removal);
       continue;
     }
 
+    // CRITICAL: On exposed records, consent clock ONLY comes from dedicated mcpConsentHlc — never page.hlc!
+    const consentHlc = normalizeHlc(page.mcpConsentHlc) ?? undefined;
     const contentHlc = normalizeHlc(page.hlc) ?? undefined;
     const rawMarkdown = pageToMarkdown(page);
     const boundedMarkdown =

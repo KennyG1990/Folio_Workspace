@@ -1076,7 +1076,7 @@ export function useWorkspaceEngine() {
           isFavorite: false,
           isTrashed: false,
           mcpExposed: isExposed,
-          mcpConsentHlc: isExposed ? hlc : undefined,
+          mcpConsentHlc: hlc,
           tags: options?.tags ?? [],
           style: { font: 'sans', smallText: false, fullWidth: pageType === 'database' },
           blocks: blocksRecord,
