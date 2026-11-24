@@ -94,6 +94,14 @@ import {
   syncAllPendingAttachments,
 } from '../lib/attachmentStore';
 import { applyVerifiedProposalMutation } from '../lib/workspaceSwitchContinuity';
+import {
+  applyPerPageUndoDelta,
+  buildInitialDatabaseRowPage,
+  capturePerPageUndoDelta,
+  mergeBlocksContent,
+  splitBlockContentAtCursor,
+  type PerPageUndoDeltaEntry,
+} from '../lib/betterThanNotion';
 
 const CONTINUITY_SEED_IDS = [
   'page_proj_folio_rollout',
@@ -102,6 +110,8 @@ const CONTINUITY_SEED_IDS = [
   'page_dec_live_gate',
   'page_proj_kotor_switch',
   'page_dec_kotor_round',
+  'rowpage_page_decision_ledger_dl_1',
+  'rowpage_page_decision_ledger_dl_3',
 ] as const;
 
 function mergeUpgradedContinuitySeedPages(
@@ -120,6 +130,42 @@ function mergeUpgradedContinuitySeedPages(
     if (seedPage && !nextPages[id]) {
       nextPages[id] = seedPage;
       addedPages.push(seedPage);
+    }
+  }
+
+  // Backfill savedViews & seeded row pageId links onto Decision Ledger and Product Roadmap if absent
+  for (const dbPageId of ['page_decision_ledger', 'page_roadmap'] as const) {
+    const existingDbPage = nextPages[dbPageId];
+    const seedDbPage = freshSeed.pages[dbPageId];
+    if (existingDbPage?.database && seedDbPage?.database) {
+      let dbMutated = false;
+      let nextDb = existingDbPage.database;
+      if (!nextDb.savedViews || nextDb.savedViews.length === 0) {
+        nextDb = {
+          ...nextDb,
+          savedViews: seedDbPage.database.savedViews,
+          activeViewId: seedDbPage.database.activeViewId,
+        };
+        dbMutated = true;
+      }
+      if (dbPageId === 'page_decision_ledger') {
+        const nextRows = { ...nextDb.rows };
+        for (const rId of ['dl_1', 'dl_3'] as const) {
+          const seedRow = seedDbPage.database.rows[rId];
+          if (nextRows[rId] && seedRow?.pageId && !nextRows[rId].pageId) {
+            nextRows[rId] = { ...nextRows[rId], pageId: seedRow.pageId };
+            dbMutated = true;
+          }
+        }
+        if (dbMutated) {
+          nextDb = { ...nextDb, rows: nextRows };
+        }
+      }
+      if (dbMutated) {
+        const upgradedPage: NotionPage = { ...existingDbPage, database: nextDb };
+        nextPages[dbPageId] = upgradedPage;
+        addedPages.push(upgradedPage);
+      }
     }
   }
 
@@ -222,9 +268,9 @@ export function useWorkspaceEngine() {
   const [isOfflineSimulated, setIsOfflineSimulated] = useState<boolean>(false);
   const [lastSyncMs, setLastSyncMs] = useState<number | null>(null);
 
-  // Multi-step Undo/Redo history stack (up to 40 snapshots, coalesced on rapid typing)
-  const undoStackRef = useRef<Array<{ pages: Record<string, NotionPage>; label: string }>>([]);
-  const redoStackRef = useRef<Array<{ pages: Record<string, NotionPage>; label: string }>>([]);
+  // Multi-step O(1) Per-Page Delta Undo/Redo history stack (up to 40 entries, coalesced on rapid typing)
+  const undoStackRef = useRef<PerPageUndoDeltaEntry[]>([]);
+  const redoStackRef = useRef<PerPageUndoDeltaEntry[]>([]);
   const lastUndoPushRef = useRef<{ pageId: string; ts: number }>({ pageId: '', ts: 0 });
   const [historyMeta, setHistoryMeta] = useState<{ canUndo: boolean; canRedo: boolean; undoCount: number; redoCount: number }>({
     canUndo: false,
@@ -483,15 +529,19 @@ export function useWorkspaceEngine() {
 
           if (decryptedPages.length > 0 || data.latestSeq > sinceSeq) {
             setWorkspace((prev) => {
-              let nextPages = { ...prev.pages };
+              const nextPages = { ...prev.pages };
               for (const remotePage of decryptedPages) {
                 nextPages[remotePage.id] = mergePage(nextPages[remotePage.id], remotePage);
               }
-              const updated: WorkspaceState = {
+              const baseUpdated: WorkspaceState = {
                 ...prev,
                 pages: nextPages,
                 lastServerSeq: Math.max(prev.lastServerSeq, data.latestSeq),
               };
+              const { updated } = mergeUpgradedContinuitySeedPages(
+                baseUpdated,
+                deviceIdRef.current
+              );
               void saveLocalWorkspace(updated);
               return updated;
             });
@@ -993,21 +1043,32 @@ export function useWorkspaceEngine() {
   }, []);
 
   const pushUndoSnapshot = useCallback(
-    (pagesSnapshot: Record<string, NotionPage>, pageId: string, label: string, coalesce = false) => {
+    (
+      pagesSnapshot: Record<string, NotionPage>,
+      touchedIdsOrPrimaryId: string | readonly string[],
+      label: string,
+      coalesce = false
+    ) => {
+      const touchedIds =
+        typeof touchedIdsOrPrimaryId === 'string'
+          ? [touchedIdsOrPrimaryId]
+          : touchedIdsOrPrimaryId;
+      const primaryId = touchedIds[0] ?? '';
       const now = Date.now();
       if (
         coalesce &&
-        lastUndoPushRef.current.pageId === pageId &&
+        touchedIds.length === 1 &&
+        lastUndoPushRef.current.pageId === primaryId &&
         now - lastUndoPushRef.current.ts < 850 &&
         undoStackRef.current.length > 0
       ) {
         lastUndoPushRef.current.ts = now;
         return;
       }
-      const cloned = structuredClone(pagesSnapshot);
-      undoStackRef.current = [...undoStackRef.current.slice(-39), { pages: cloned, label }];
+      const deltaEntry = capturePerPageUndoDelta(pagesSnapshot, touchedIds, label);
+      undoStackRef.current = [...undoStackRef.current.slice(-39), deltaEntry];
       redoStackRef.current = [];
-      lastUndoPushRef.current = { pageId, ts: now };
+      lastUndoPushRef.current = { pageId: primaryId, ts: now };
       syncHistoryMeta();
     },
     [syncHistoryMeta]
@@ -1026,13 +1087,65 @@ export function useWorkspaceEngine() {
         if (!target) return prev;
         const updatedPage = updater(target, hlc);
         if (updatedPage === target) return prev;
+
+        // If this is a database row page and its title/icon changed, mirror onto parent database row
+        let syncedParentDbPage: NotionPage | null = null;
+        if (
+          updatedPage.isDatabaseRowPage &&
+          updatedPage.sourceDatabasePageId &&
+          updatedPage.sourceRowId &&
+          (updatedPage.title !== target.title || updatedPage.icon !== target.icon)
+        ) {
+          const parentDbPage = prev.pages[updatedPage.sourceDatabasePageId];
+          const parentRow = parentDbPage?.database?.rows[updatedPage.sourceRowId];
+          const titleProp =
+            parentDbPage?.database?.properties.find((p) => p.type === 'title') ??
+            parentDbPage?.database?.properties[0];
+          if (parentDbPage?.database && parentRow && titleProp) {
+            syncedParentDbPage = {
+              ...parentDbPage,
+              database: {
+                ...parentDbPage.database,
+                rows: {
+                  ...parentDbPage.database.rows,
+                  [parentRow.id]: {
+                    ...parentRow,
+                    icon: updatedPage.icon,
+                    properties: {
+                      ...parentRow.properties,
+                      [titleProp.id]: updatedPage.title,
+                    },
+                    propertyHlcs: {
+                      ...(parentRow.propertyHlcs ?? {}),
+                      [titleProp.id]: hlc,
+                    },
+                    updatedAt: Date.now(),
+                    hlc,
+                  },
+                },
+                hlc,
+              },
+              updatedAt: Date.now(),
+              hlc,
+            };
+          }
+        }
+
+        const touchedIds = syncedParentDbPage
+          ? [pageId, syncedParentDbPage.id]
+          : [pageId];
         pushUndoSnapshot(
           prev.pages,
-          pageId,
+          touchedIds,
           options?.label ?? 'Edit page',
           Boolean(options?.coalesceUndo)
         );
-        const nextPages = { ...prev.pages, [pageId]: updatedPage };
+        const nextPages = {
+          ...prev.pages,
+          [pageId]: updatedPage,
+          ...(syncedParentDbPage ? { [syncedParentDbPage.id]: syncedParentDbPage } : {}),
+        };
+        workspacePagesRef.current = nextPages;
         const nextWs: WorkspaceState = {
           ...prev,
           pages: nextPages,
@@ -1046,6 +1159,9 @@ export function useWorkspaceEngine() {
           state: nextWs,
         });
         void enqueueEncryptedPage(updatedPage, nextPages);
+        if (syncedParentDbPage) {
+          void enqueueEncryptedPage(syncedParentDbPage, nextPages);
+        }
         scheduleAutoSnapshot(updatedPage);
         return nextWs;
       });
@@ -1057,38 +1173,18 @@ export function useWorkspaceEngine() {
     const entry = undoStackRef.current.pop();
     if (!entry) return false;
     const hlc = nextHlc();
-    const currentPagesSnapshot = structuredClone(workspacePagesRef.current);
-    redoStackRef.current = [
-      ...redoStackRef.current.slice(-39),
-      { pages: currentPagesSnapshot, label: entry.label },
-    ];
     lastUndoPushRef.current = { pageId: '', ts: 0 };
-    syncHistoryMeta();
 
     setWorkspace((prev) => {
-      // Re-stamp changed pages with fresh HLC so CRDT sync converges cleanly
-      const restoredPages: Record<string, NotionPage> = {};
-      const changedPages: NotionPage[] = [];
-      for (const [id, page] of Object.entries(entry.pages)) {
-        const prevPage = prev.pages[id];
-        if (!prevPage || prevPage.updatedAt !== page.updatedAt || prevPage.hlc !== page.hlc) {
-          const consentChanged = prevPage
-            ? prevPage.mcpExposed !== page.mcpExposed
-            : Boolean(page.mcpExposed);
-          const stamped: NotionPage = {
-            ...page,
-            mcpConsentHlc: consentChanged ? hlc : (prevPage?.mcpConsentHlc ?? page.mcpConsentHlc),
-            updatedAt: Date.now(),
-            hlc,
-          };
-          restoredPages[id] = stamped;
-          changedPages.push(stamped);
-        } else {
-          restoredPages[id] = page;
-        }
-      }
-      workspacePagesRef.current = restoredPages;
-      const nextWs: WorkspaceState = { ...prev, pages: restoredPages, lastHlc: hlc };
+      const { nextPages, inverseEntry, changedPages } = applyPerPageUndoDelta({
+        currentPages: prev.pages,
+        entry,
+        hlc,
+      });
+      redoStackRef.current = [...redoStackRef.current.slice(-39), inverseEntry];
+      syncHistoryMeta();
+      workspacePagesRef.current = nextPages;
+      const nextWs: WorkspaceState = { ...prev, pages: nextPages, lastHlc: hlc };
       void saveLocalWorkspace(nextWs);
       syncChannelRef.current?.post({
         type: 'CRDT_WORKSPACE_UPDATE',
@@ -1097,7 +1193,7 @@ export function useWorkspaceEngine() {
         state: nextWs,
       });
       for (const p of changedPages) {
-        void enqueueEncryptedPage(p, restoredPages);
+        void enqueueEncryptedPage(p, nextPages);
       }
       return nextWs;
     });
@@ -1108,37 +1204,18 @@ export function useWorkspaceEngine() {
     const entry = redoStackRef.current.pop();
     if (!entry) return false;
     const hlc = nextHlc();
-    const currentPagesSnapshot = structuredClone(workspacePagesRef.current);
-    undoStackRef.current = [
-      ...undoStackRef.current.slice(-39),
-      { pages: currentPagesSnapshot, label: entry.label },
-    ];
     lastUndoPushRef.current = { pageId: '', ts: 0 };
-    syncHistoryMeta();
 
     setWorkspace((prev) => {
-      const restoredPages: Record<string, NotionPage> = {};
-      const changedPages: NotionPage[] = [];
-      for (const [id, page] of Object.entries(entry.pages)) {
-        const prevPage = prev.pages[id];
-        if (!prevPage || prevPage.updatedAt !== page.updatedAt || prevPage.hlc !== page.hlc) {
-          const consentChanged = prevPage
-            ? prevPage.mcpExposed !== page.mcpExposed
-            : Boolean(page.mcpExposed);
-          const stamped: NotionPage = {
-            ...page,
-            mcpConsentHlc: consentChanged ? hlc : (prevPage?.mcpConsentHlc ?? page.mcpConsentHlc),
-            updatedAt: Date.now(),
-            hlc,
-          };
-          restoredPages[id] = stamped;
-          changedPages.push(stamped);
-        } else {
-          restoredPages[id] = page;
-        }
-      }
-      workspacePagesRef.current = restoredPages;
-      const nextWs: WorkspaceState = { ...prev, pages: restoredPages, lastHlc: hlc };
+      const { nextPages, inverseEntry, changedPages } = applyPerPageUndoDelta({
+        currentPages: prev.pages,
+        entry,
+        hlc,
+      });
+      undoStackRef.current = [...undoStackRef.current.slice(-39), inverseEntry];
+      syncHistoryMeta();
+      workspacePagesRef.current = nextPages;
+      const nextWs: WorkspaceState = { ...prev, pages: nextPages, lastHlc: hlc };
       void saveLocalWorkspace(nextWs);
       syncChannelRef.current?.post({
         type: 'CRDT_WORKSPACE_UPDATE',
@@ -1147,7 +1224,7 @@ export function useWorkspaceEngine() {
         state: nextWs,
       });
       for (const p of changedPages) {
-        void enqueueEncryptedPage(p, restoredPages);
+        void enqueueEncryptedPage(p, nextPages);
       }
       return nextWs;
     });
@@ -1168,6 +1245,11 @@ export function useWorkspaceEngine() {
       objectType?: ObjectTypeId;
       objectProperties?: Record<string, PropertyValue>;
       dailyDate?: string;
+      skillEnabled?: boolean;
+      skillUses?: number;
+      skillDescription?: string;
+      skillDatabaseId?: string;
+      viewCount?: number;
     }) => {
       const hlc = nextHlc();
       const id = `page_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -1276,6 +1358,11 @@ export function useWorkspaceEngine() {
           isTrashed: false,
           mcpExposed: isExposed,
           mcpConsentHlc: hlc,
+          skillEnabled: options?.skillEnabled ?? (options?.objectType === 'skill' ? true : undefined),
+          skillUses: options?.skillUses ?? (options?.objectType === 'skill' ? 0 : undefined),
+          skillDescription: options?.skillDescription,
+          skillDatabaseId: options?.skillDatabaseId,
+          viewCount: options?.viewCount ?? 1,
           tags: options?.tags ?? [],
           style: { font: 'sans', smallText: false, fullWidth: pageType === 'database' },
           blocks: blocksRecord,
@@ -1362,6 +1449,11 @@ export function useWorkspaceEngine() {
           | 'objectProperties'
           | 'dailyDate'
           | 'lastVisitedAt'
+          | 'skillEnabled'
+          | 'skillUses'
+          | 'skillDescription'
+          | 'skillDatabaseId'
+          | 'viewCount'
         >
       >
     ) => {
@@ -1534,9 +1626,16 @@ export function useWorkspaceEngine() {
 
       if (touchesSyncedContent && syncGroup) {
         const hlc = nextHlc();
+        const syncedPageIds = Object.entries(workspacePagesRef.current)
+          .filter(
+            ([, pg]) =>
+              !pg.isTrashed &&
+              Object.values(pg.blocks).some((b) => !b.deleted && b.syncGroupId === syncGroup)
+          )
+          .map(([pId]) => pId);
         pushUndoSnapshot(
           workspacePagesRef.current,
-          pageId,
+          syncedPageIds.length > 0 ? syncedPageIds : [pageId],
           'Edit synced block',
           'content' in patch && Object.keys(patch).length === 1
         );
@@ -1617,6 +1716,121 @@ export function useWorkspaceEngine() {
       );
     },
     [enqueueEncryptedPage, mutatePage, nextHlc, pushUndoSnapshot]
+  );
+
+  const splitBlockAtOffset = useCallback(
+    (
+      pageId: string,
+      blockId: string,
+      selectionStart: number,
+      selectionEnd = selectionStart
+    ): { nextBlockId: string; convertedOnly: boolean } | null => {
+      const currentPage = workspacePagesRef.current[pageId];
+      const existing = currentPage?.blocks[blockId];
+      if (!currentPage || !existing || existing.deleted) return null;
+
+      const plan = splitBlockContentAtCursor(existing, selectionStart, selectionEnd);
+      if (plan.convertCurrentToParagraphOnly) {
+        mutatePage(
+          pageId,
+          (page, hlc) => {
+            const blk = page.blocks[blockId];
+            if (!blk) return page;
+            return {
+              ...page,
+              blocks: {
+                ...page.blocks,
+                [blockId]: { ...blk, type: 'paragraph', content: '', checked: undefined, hlc },
+              },
+              updatedAt: Date.now(),
+              hlc,
+            };
+          },
+          { label: 'Convert list block to paragraph' }
+        );
+        return { nextBlockId: blockId, convertedOnly: true };
+      }
+
+      const newBlockId = `blk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      mutatePage(
+        pageId,
+        (page, hlc) => {
+          const blk = page.blocks[blockId];
+          if (!blk) return page;
+          const ordered = getOrderedBlocks(page);
+          const idx = ordered.findIndex((b) => b.id === blockId);
+          const prevOrder = blk.order;
+          const nextOrder = idx !== -1 && idx + 1 < ordered.length ? ordered[idx + 1].order : null;
+          const newBlock: NotionBlock = {
+            id: newBlockId,
+            type: plan.nextBlockType,
+            content: plan.afterContent,
+            checked: plan.nextBlockType === 'todo' ? false : undefined,
+            indent: blk.indent ?? 0,
+            order: generateOrderKey(prevOrder, nextOrder),
+            hlc,
+          };
+          return {
+            ...page,
+            blocks: {
+              ...page.blocks,
+              [blockId]: { ...blk, content: plan.beforeContent, hlc },
+              [newBlockId]: newBlock,
+            },
+            updatedAt: Date.now(),
+            hlc,
+          };
+        },
+        { label: 'Split block' }
+      );
+      return { nextBlockId: newBlockId, convertedOnly: false };
+    },
+    [mutatePage]
+  );
+
+  const mergeBlockIntoPrevious = useCallback(
+    (pageId: string, blockId: string): { prevBlockId: string; cursorOffset: number } | null => {
+      const currentPage = workspacePagesRef.current[pageId];
+      if (!currentPage) return null;
+      const ordered = getOrderedBlocks(currentPage);
+      const idx = ordered.findIndex((b) => b.id === blockId);
+      if (idx <= 0) return null;
+      const prevBlock = ordered[idx - 1];
+      const curBlock = ordered[idx];
+      if (
+        prevBlock.type === 'divider' ||
+        prevBlock.type === 'image' ||
+        prevBlock.type === 'sketch' ||
+        prevBlock.type === 'linked_database' ||
+        prevBlock.type === 'database' ||
+        prevBlock.type === 'button' ||
+        prevBlock.type === 'columns'
+      ) {
+        return null;
+      }
+      const { mergedContent, cursorOffset } = mergeBlocksContent(prevBlock, curBlock);
+      mutatePage(
+        pageId,
+        (page, hlc) => {
+          const pBlk = page.blocks[prevBlock.id];
+          const cBlk = page.blocks[curBlock.id];
+          if (!pBlk || !cBlk) return page;
+          return {
+            ...page,
+            blocks: {
+              ...page.blocks,
+              [prevBlock.id]: { ...pBlk, content: mergedContent, hlc },
+              [curBlock.id]: { ...cBlk, deleted: true, hlc },
+            },
+            updatedAt: Date.now(),
+            hlc,
+          };
+        },
+        { label: 'Merge block into previous' }
+      );
+      return { prevBlockId: prevBlock.id, cursorOffset };
+    },
+    [mutatePage]
   );
 
   const deleteBlock = useCallback(
@@ -1923,6 +2137,13 @@ export function useWorkspaceEngine() {
           propId
         );
         notificationsToEmit = autoRes.inboxNotifications;
+        const nextPropertyHlcs: Record<string, string> = {
+          ...(row.propertyHlcs ?? {}),
+          [propId]: hlc,
+        };
+        for (const autoPropId of Object.keys(autoRes.propertyPatch)) {
+          nextPropertyHlcs[autoPropId] = hlc;
+        }
         return {
           ...page,
           database: {
@@ -1935,6 +2156,8 @@ export function useWorkspaceEngine() {
                   ...candidateProps,
                   ...autoRes.propertyPatch,
                 },
+                propertyHlcs: nextPropertyHlcs,
+                updatedAt: Date.now(),
                 hlc,
               },
             },
@@ -1944,6 +2167,38 @@ export function useWorkspaceEngine() {
           hlc,
         };
       });
+
+      // Mirror title edits onto linked database row page if one exists
+      const latestDbPage = workspacePagesRef.current[pageId];
+      const latestRow = latestDbPage?.database?.rows[rowId];
+      const titleProp =
+        latestDbPage?.database?.properties.find((p) => p.type === 'title') ??
+        latestDbPage?.database?.properties[0];
+      if (
+        latestRow?.pageId &&
+        titleProp?.id === propId &&
+        typeof value === 'string' &&
+        workspacePagesRef.current[latestRow.pageId]
+      ) {
+        const rowPageId = latestRow.pageId;
+        const mirrorHlc = nextHlc();
+        setWorkspace((prev) => {
+          const rp = prev.pages[rowPageId];
+          if (!rp || rp.title === value) return prev;
+          const updatedRp: NotionPage = {
+            ...rp,
+            title: value,
+            updatedAt: Date.now(),
+            hlc: mirrorHlc,
+          };
+          const nextPages = { ...prev.pages, [rowPageId]: updatedRp };
+          workspacePagesRef.current = nextPages;
+          const nextWs: WorkspaceState = { ...prev, pages: nextPages, lastHlc: mirrorHlc };
+          void saveLocalWorkspace(nextWs);
+          void enqueueEncryptedPage(updatedRp, nextPages);
+          return nextWs;
+        });
+      }
 
       if (notificationsToEmit.length > 0 && !offlineSimRef.current) {
         for (const n of notificationsToEmit) {
@@ -2037,7 +2292,15 @@ export function useWorkspaceEngine() {
       patch: Partial<
         Pick<
           NotionDatabase,
-          'defaultView' | 'canvasConfig' | 'snapshots' | 'title' | 'description' | 'automations'
+          | 'defaultView'
+          | 'groupByPropertyId'
+          | 'canvasConfig'
+          | 'snapshots'
+          | 'title'
+          | 'description'
+          | 'automations'
+          | 'savedViews'
+          | 'activeViewId'
         >
       >
     ) => {
@@ -2048,6 +2311,254 @@ export function useWorkspaceEngine() {
           database: {
             ...page.database,
             ...patch,
+            hlc,
+          },
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const ensureDatabaseRowPage = useCallback(
+    (databasePageId: string, rowId: string): string | null => {
+      const dbPage = workspacePagesRef.current[databasePageId];
+      const row = dbPage?.database?.rows[rowId];
+      if (!dbPage || !dbPage.database || !row || row.deleted) return null;
+
+      if (row.pageId && workspacePagesRef.current[row.pageId] && !workspacePagesRef.current[row.pageId].isTrashed) {
+        return row.pageId;
+      }
+
+      const rowPageId = row.pageId || `rowpage_${databasePageId}_${rowId}`;
+      const hlc = nextHlc();
+
+      setWorkspace((prev) => {
+        const curDbPage = prev.pages[databasePageId];
+        const curRow = curDbPage?.database?.rows[rowId];
+        if (!curDbPage?.database || !curRow) return prev;
+        if (curRow.pageId && prev.pages[curRow.pageId] && !prev.pages[curRow.pageId].isTrashed) {
+          return prev;
+        }
+
+        const newRowPage = buildInitialDatabaseRowPage({
+          databasePage: curDbPage,
+          row: curRow,
+          rowPageId,
+          hlc,
+        });
+
+        const updatedDbPage: NotionPage = {
+          ...curDbPage,
+          database: {
+            ...curDbPage.database,
+            rows: {
+              ...curDbPage.database.rows,
+              [rowId]: {
+                ...curRow,
+                pageId: rowPageId,
+                hlc,
+              },
+            },
+            hlc,
+          },
+          updatedAt: Date.now(),
+          hlc,
+        };
+
+        const nextPages: Record<string, NotionPage> = {
+          ...prev.pages,
+          [databasePageId]: updatedDbPage,
+          [rowPageId]: newRowPage,
+        };
+        workspacePagesRef.current = nextPages;
+        const nextWs: WorkspaceState = {
+          ...prev,
+          pages: nextPages,
+          lastHlc: hlc,
+        };
+        void saveLocalWorkspace(nextWs);
+        syncChannelRef.current?.post({
+          type: 'CRDT_WORKSPACE_UPDATE',
+          deviceId: deviceIdRef.current,
+          senderTabId: tabIdRef.current,
+          state: nextWs,
+        });
+        void enqueueEncryptedPage(updatedDbPage, nextPages);
+        void enqueueEncryptedPage(newRowPage, nextPages);
+        return nextWs;
+      });
+
+      return rowPageId;
+    },
+    [enqueueEncryptedPage, nextHlc]
+  );
+
+  const duplicateDatabaseRow = useCallback(
+    (pageId: string, sourceRowId: string) => {
+      const newRowId = `row_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+      mutatePage(pageId, (page, hlc) => {
+        if (!page.database) return page;
+        const source = page.database.rows[sourceRowId];
+        if (!source) return page;
+        const ordered = getOrderedRows(page.database);
+        const idx = ordered.findIndex((r) => r.id === sourceRowId);
+        const nextOrder =
+          idx >= 0 && idx + 1 < ordered.length ? ordered[idx + 1].order : null;
+        const titleProp = page.database.properties.find((p) => p.type === 'title');
+        const clonedProps: Record<string, PropertyValue> = { ...source.properties };
+        if (titleProp) {
+          clonedProps[titleProp.id] = `${String(source.properties[titleProp.id] || 'Untitled')} (Copy)`;
+        }
+        const copyRow: DatabaseRow = {
+          ...source,
+          id: newRowId,
+          properties: clonedProps,
+          order: generateOrderKey(source.order, nextOrder),
+          updatedAt: Date.now(),
+          hlc,
+        };
+        return {
+          ...page,
+          database: {
+            ...page.database,
+            rows: { ...page.database.rows, [newRowId]: copyRow },
+            hlc,
+          },
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+      return newRowId;
+    },
+    [mutatePage]
+  );
+
+  const updateDatabaseRowMeta = useCallback(
+    (
+      pageId: string,
+      rowId: string,
+      patch: Partial<Pick<DatabaseRow, 'isFavorite' | 'icon' | 'notes' | 'comments' | 'cover'>>
+    ) => {
+      mutatePage(pageId, (page, hlc) => {
+        if (!page.database) return page;
+        const row = page.database.rows[rowId];
+        if (!row) return page;
+        return {
+          ...page,
+          database: {
+            ...page.database,
+            rows: {
+              ...page.database.rows,
+              [rowId]: {
+                ...row,
+                ...patch,
+                updatedAt: Date.now(),
+                hlc,
+              },
+            },
+            hlc,
+          },
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const deleteDatabaseProperty = useCallback(
+    (pageId: string, propId: string) => {
+      mutatePage(pageId, (page, hlc) => {
+        if (!page.database) return page;
+        const target = page.database.properties.find((p) => p.id === propId);
+        if (!target || target.type === 'title') return page;
+        return {
+          ...page,
+          database: {
+            ...page.database,
+            properties: page.database.properties.filter((p) => p.id !== propId),
+            hlc,
+          },
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const duplicateDatabaseProperty = useCallback(
+    (pageId: string, propId: string) => {
+      mutatePage(pageId, (page, hlc) => {
+        if (!page.database) return page;
+        const idx = page.database.properties.findIndex((p) => p.id === propId);
+        if (idx < 0) return page;
+        const src = page.database.properties[idx];
+        if (src.type === 'title') return page;
+        const newId = `prop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+        const clonedProp: DatabaseProperty = {
+          ...src,
+          id: newId,
+          name: `${src.name} (copy)`,
+        };
+        const nextProps = [...page.database.properties];
+        nextProps.splice(idx + 1, 0, clonedProp);
+        const nextRows: Record<string, DatabaseRow> = {};
+        for (const [rId, row] of Object.entries(page.database.rows)) {
+          nextRows[rId] = {
+            ...row,
+            properties: {
+              ...row.properties,
+              [newId]: row.properties[propId] ?? '',
+            },
+          };
+        }
+        return {
+          ...page,
+          database: {
+            ...page.database,
+            properties: nextProps,
+            rows: nextRows,
+            hlc,
+          },
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const insertDatabasePropertyRelative = useCallback(
+    (
+      pageId: string,
+      anchorPropId: string,
+      direction: 'left' | 'right',
+      propSpec?: Partial<Omit<DatabaseProperty, 'id'>>
+    ) => {
+      mutatePage(pageId, (page, hlc) => {
+        if (!page.database) return page;
+        const idx = page.database.properties.findIndex((p) => p.id === anchorPropId);
+        if (idx < 0) return page;
+        const newId = `prop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+        const newProp: DatabaseProperty = {
+          id: newId,
+          name: propSpec?.name || 'New property',
+          type: propSpec?.type || 'person',
+          options: propSpec?.options,
+          optionColors: propSpec?.optionColors,
+          width: propSpec?.width ?? 150,
+        };
+        const insertAt = direction === 'left' ? Math.max(1, idx) : idx + 1;
+        const nextProps = [...page.database.properties];
+        nextProps.splice(insertAt, 0, newProp);
+        return {
+          ...page,
+          database: {
+            ...page.database,
+            properties: nextProps,
             hlc,
           },
           updatedAt: Date.now(),
@@ -3020,8 +3531,12 @@ export function useWorkspaceEngine() {
       const createdIds: string[] = [];
       const hlc = nextHlc();
 
+      const preallocatedIds = docs.map(
+        (_, idx) => `page_imp_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 5)}`
+      );
+
       setWorkspace((prev) => {
-        pushUndoSnapshot(prev.pages, activePageIdRef.current, `Import ${docs.length} document(s)`, false);
+        pushUndoSnapshot(prev.pages, preallocatedIds, `Import ${docs.length} document(s)`, false);
         const nextPages: Record<string, NotionPage> = { ...prev.pages };
         const rootSiblings = Object.values(nextPages)
           .filter((p) => p.parentId === null && !p.isTrashed)
@@ -3030,7 +3545,7 @@ export function useWorkspaceEngine() {
         const newlyCreated: NotionPage[] = [];
 
         docs.forEach((doc, idx) => {
-          const id = `page_imp_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
+          const id = preallocatedIds[idx];
           const order = generateOrderKey(lastOrder, null);
           lastOrder = order;
 
@@ -3122,7 +3637,7 @@ export function useWorkspaceEngine() {
       setWorkspace((prev) => {
         pushUndoSnapshot(
           prev.pages,
-          activePageIdRef.current,
+          targetIds,
           `Migrate ${report.projectName}`,
           false
         );
@@ -3512,7 +4027,10 @@ export function useWorkspaceEngine() {
     }
     const hlc = nextHlc();
     setWorkspace((prev) => {
-      pushUndoSnapshot(prev.pages, activePageIdRef.current, 'Switch to empty workspace', false);
+      const projectIdsToTrash = Object.values(prev.pages)
+        .filter((p) => p.objectType === 'project' && !p.isTrashed)
+        .map((p) => p.id);
+      pushUndoSnapshot(prev.pages, projectIdsToTrash, 'Switch to empty workspace', false);
       const nextPages: Record<string, NotionPage> = {};
       const touched: NotionPage[] = [];
       for (const [id, p] of Object.entries(prev.pages)) {
@@ -3598,6 +4116,8 @@ export function useWorkspaceEngine() {
     restorePage,
     addBlock,
     updateBlock,
+    splitBlockAtOffset,
+    mergeBlockIntoPrevious,
     deleteBlock,
     moveBlock,
     batchDeleteBlocks,
@@ -3611,8 +4131,14 @@ export function useWorkspaceEngine() {
     addDatabaseRow,
     updateDatabaseRow,
     deleteDatabaseRow,
+    duplicateDatabaseRow,
+    updateDatabaseRowMeta,
+    ensureDatabaseRowPage,
     addDatabaseProperty,
     updateDatabaseProperty,
+    deleteDatabaseProperty,
+    duplicateDatabaseProperty,
+    insertDatabasePropertyRelative,
     updateDatabaseMeta,
     importCsvIntoDatabase,
     setPageCanvasMode,

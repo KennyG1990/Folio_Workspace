@@ -4,6 +4,7 @@ import {
   AlignLeft,
   AlignRight,
   ArrowDown,
+  ArrowDownLeft,
   ArrowUp,
   Bold,
   Check,
@@ -14,6 +15,7 @@ import {
   Columns2,
   Copy,
   Database,
+  FileCode2,
   GripVertical,
   Heading1,
   Heading2,
@@ -28,9 +30,11 @@ import {
   MessageSquare,
   MessageSquareQuote,
   Minus,
+  Paperclip,
   PenTool,
   Plus,
   RefreshCw,
+  SlidersHorizontal,
   Smile,
   Sparkles,
   Strikethrough,
@@ -107,6 +111,7 @@ import {
   getObjectTypeDefinition,
 } from '../lib/beyondNotion';
 import { parseClipboardToStructuredBlocks } from '../lib/workspaceSwitchContinuity';
+import { serializeSelectedBlocksToPlainText } from '../lib/betterThanNotion';
 import type { ChangeProposalItem } from '../types/notion';
 import type { ProposalReviewOutcome } from './HomeContinuityView';
 import { ProjectContinuityPanel } from './ProjectContinuityPanel';
@@ -134,6 +139,17 @@ interface BlockEditorProps {
     patch: Partial<Omit<import('../types/notion').DatabaseProperty, 'id'>>
   ) => void;
   compactSidePeek?: boolean;
+  embeddedInRowSheet?: boolean;
+  onSplitBlock?: (
+    blockId: string,
+    selectionStart: number,
+    selectionEnd?: number
+  ) => { nextBlockId: string; convertedOnly: boolean } | null;
+  onMergeBlockIntoPrevious?: (
+    blockId: string
+  ) => { prevBlockId: string; cursorOffset: number } | null;
+  onRunSkill?: () => Promise<{ ok: boolean; banner: string }> | { ok: boolean; banner: string };
+  onNavigateToHomeWaiting?: () => void;
   onUpdatePageMeta: (
     patch: Partial<
       Pick<
@@ -148,6 +164,11 @@ interface BlockEditorProps {
         | 'objectType'
         | 'objectProperties'
         | 'dailyDate'
+        | 'skillEnabled'
+        | 'skillUses'
+        | 'skillDescription'
+        | 'skillDatabaseId'
+        | 'viewCount'
       >
     >
   ) => void;
@@ -229,6 +250,11 @@ export function BlockEditor({
   onAddSourceDbRow,
   onUpdateSourceDbProperty,
   compactSidePeek = false,
+  embeddedInRowSheet = false,
+  onSplitBlock,
+  onMergeBlockIntoPrevious,
+  onRunSkill,
+  onNavigateToHomeWaiting,
   onUpdatePageMeta,
   onAddBlock,
   onUpdateBlock,
@@ -270,6 +296,16 @@ export function BlockEditor({
   const [marqueeRect, setMarqueeRect] = useState<RectBox | null>(null);
   const [batchNotice, setBatchNotice] = useState<string | null>(null);
   const [showSchemaDetails, setShowSchemaDetails] = useState<boolean>(false);
+  const [showBacklinksPopover, setShowBacklinksPopover] = useState<boolean>(false);
+  const [showSkillFiles, setShowSkillFiles] = useState<boolean>(false);
+  const [skillRunNotice, setSkillRunNotice] = useState<string | null>(null);
+  const [skillRunProposalOk, setSkillRunProposalOk] = useState<boolean>(false);
+  const [skillRunning, setSkillRunning] = useState<boolean>(false);
+  const [selectionRange, setSelectionRange] = useState<{
+    blockId: string;
+    start: number;
+    end: number;
+  } | null>(null);
   const [slashState, setSlashState] = useState<{
     blockId: string;
     query: string;
@@ -440,6 +476,29 @@ export function BlockEditor({
         return;
       }
 
+      if ((e.metaKey || e.ctrlKey) && !isEditingText) {
+        const keyLower = e.key.toLowerCase();
+        if (keyLower === 'c' || keyLower === 'x') {
+          const selectedOrdered = orderedBlocks.filter((b) => selectedBlockSet.has(b.id));
+          if (selectedOrdered.length > 0) {
+            e.preventDefault();
+            const serialized = serializeSelectedBlocksToPlainText(selectedOrdered);
+            try {
+              void navigator.clipboard.writeText(serialized);
+            } catch {
+              // ignore clipboard errors in restricted contexts
+            }
+            if (keyLower === 'x' && !isReadOnly) {
+              handleBatchDelete();
+              showTemporaryNotice(`Cut ${selectedOrdered.length} selected blocks`);
+            } else {
+              showTemporaryNotice(`Copied ${selectedOrdered.length} selected blocks`);
+            }
+            return;
+          }
+        }
+      }
+
       if ((e.key === 'Backspace' || e.key === 'Delete') && !isEditingText) {
         e.preventDefault();
         handleBatchDelete();
@@ -459,7 +518,7 @@ export function BlockEditor({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedBlockIds, onBatchDeleteBlocks, onBatchMoveBlocks]);
+  }, [selectedBlockIds, selectedBlockSet, orderedBlocks, isReadOnly, onBatchDeleteBlocks, onBatchMoveBlocks]);
 
   // Cmd+Drag / Ctrl+Drag marquee box selection + Cmd+Click toggle
   const startMarqueeOrToggle = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -555,16 +614,21 @@ export function BlockEditor({
     );
   }, [slashState]);
 
-  const focusBlock = (blockId: string) => {
+  const focusBlock = (blockId: string, cursorOffset?: number) => {
     if (isReadOnly) return;
     setSelectedBlockIds([]);
     setSelectionAnchorId(blockId);
     setFocusedBlockId(blockId);
+    setSelectionRange(null);
     requestAnimationFrame(() => {
       const el = inputRefs.current[blockId];
       if (el) {
         el.focus();
-        el.setSelectionRange(el.value.length, el.value.length);
+        const pos =
+          typeof cursorOffset === 'number'
+            ? Math.max(0, Math.min(el.value.length, cursorOffset))
+            : el.value.length;
+        el.setSelectionRange(pos, pos);
       }
     });
   };
@@ -943,9 +1007,21 @@ export function BlockEditor({
       }
     }
 
-    // Enter creates next block (Shift+Enter inserts newline inside code/paragraph)
+    // Enter splits block at cursor or creates next block (Shift+Enter inserts newline inside code/paragraph)
     if (e.key === 'Enter' && !e.shiftKey && block.type !== 'code') {
       e.preventDefault();
+      if (onSplitBlock) {
+        const splitRes = onSplitBlock(
+          block.id,
+          e.currentTarget.selectionStart,
+          e.currentTarget.selectionEnd
+        );
+        if (splitRes) {
+          focusBlock(splitRes.nextBlockId, 0);
+          return;
+        }
+      }
+
       const nextType: BlockType =
         block.type === 'bulleted_list' || block.type === 'numbered_list' || block.type === 'todo'
           ? block.content.trim() === ''
@@ -966,18 +1042,30 @@ export function BlockEditor({
         checked: nextType === 'todo' ? false : undefined,
         indent: block.indent ?? 0,
       });
-      focusBlock(createdId);
+      focusBlock(createdId, 0);
       return;
     }
 
-    // Backspace on empty block deletes block or reverts to paragraph
-    if (e.key === 'Backspace' && block.content === '') {
+    // Backspace at caret 0 converts non-paragraph to paragraph, or merges into previous block preserving cursor offset
+    if (
+      e.key === 'Backspace' &&
+      e.currentTarget.selectionStart === 0 &&
+      e.currentTarget.selectionEnd === 0
+    ) {
       if (block.type !== 'paragraph') {
         e.preventDefault();
         onUpdateBlock(block.id, { type: 'paragraph', checked: undefined, indent: 0 });
         return;
       }
-      if (orderedBlocks.length > 1) {
+      if (index > 0 && onMergeBlockIntoPrevious) {
+        const merged = onMergeBlockIntoPrevious(block.id);
+        if (merged) {
+          e.preventDefault();
+          focusBlock(merged.prevBlockId, merged.cursorOffset);
+          return;
+        }
+      }
+      if (block.content === '' && orderedBlocks.length > 1) {
         e.preventDefault();
         const prevBlock = orderedBlocks[Math.max(0, index - 1)];
         onDeleteBlock(block.id);
@@ -1112,9 +1200,13 @@ export function BlockEditor({
   let numberedCounter = 0;
 
   return (
-    <div className={`min-h-full pb-28 ${fontClass}`} data-readonly={isReadOnly ? 'true' : 'false'}>
+    <div
+      className={`${embeddedInRowSheet ? 'pb-6' : 'min-h-full pb-28'} ${fontClass}`}
+      data-readonly={isReadOnly ? 'true' : 'false'}
+      data-embedded-row-sheet={embeddedInRowSheet ? 'true' : undefined}
+    >
       {/* Subtle Read-Only View Mode Banner */}
-      {isReadOnly && (
+      {isReadOnly && !embeddedInRowSheet && (
         <div
           data-testid="readonly-banner"
           role="status"
@@ -1137,7 +1229,7 @@ export function BlockEditor({
       )}
 
       {/* Page Cover Banner */}
-      {page.cover && (
+      {!embeddedInRowSheet && page.cover && (
         <div className="group relative h-[210px] w-full overflow-hidden bg-[#F1F1EF] dark:bg-[#252525]">
           {!coverFailed ? (
             <img
@@ -1175,16 +1267,21 @@ export function BlockEditor({
       {/* Main Content Canvas */}
       <div
         className={`mx-auto w-full ${
-          isDatabaseCanvas || compactSidePeek ? 'px-5 sm:px-8' : 'px-6 sm:px-14'
+          embeddedInRowSheet
+            ? 'px-0'
+            : isDatabaseCanvas || compactSidePeek
+              ? 'px-5 sm:px-8'
+              : 'px-6 sm:px-14'
         } ${containerWidthClass}`}
       >
         {/* Cover & Icon Controls */}
-        <div className={`relative ${page.cover ? '-mt-8' : isDatabaseCanvas || compactSidePeek ? 'pt-5' : 'pt-8'}`}>
+        {!embeddedInRowSheet && (
+        <div className={`relative ${page.cover ? '-mt-8' : isDatabaseCanvas || compactSidePeek ? 'pt-5' : 'pt-9'}`}>
           <div className="group/header">
-            <div className="flex items-center gap-2">
-              {!isDatabaseCanvas &&
-                (isReadOnly ? (
-                  <div className="flex h-11 w-11 items-center justify-center rounded-lg bg-white/80 text-[32px] leading-none dark:bg-[#191919]/80">
+            {!isDatabaseCanvas && (
+              <div className="flex items-center gap-2">
+                {isReadOnly ? (
+                  <div className="flex h-13 w-13 items-center justify-center rounded-lg bg-white/80 text-[42px] leading-none dark:bg-[#191919]/80">
                     {page.icon}
                   </div>
                 ) : (
@@ -1192,38 +1289,223 @@ export function BlockEditor({
                     type="button"
                     onClick={() => setShowIconPicker((v) => !v)}
                     aria-label="Change page icon"
-                    className="flex h-11 w-11 items-center justify-center rounded-lg bg-white/80 text-[32px] leading-none transition-colors hover:bg-black/[0.05] dark:bg-[#191919]/80 dark:hover:bg-white/[0.07]"
+                    className="flex h-13 w-13 items-center justify-center rounded-lg bg-white/80 text-[42px] leading-none transition-colors hover:bg-black/[0.05] dark:bg-[#191919]/80 dark:hover:bg-white/[0.07]"
                   >
                     {page.icon}
                   </button>
-                ))}
+                )}
+              </div>
+            )}
 
-              {!isReadOnly && (
-                <div className="flex items-center gap-1.5 opacity-0 transition-opacity group-hover/header:opacity-100 focus-within:opacity-100">
-                  <button
-                    type="button"
-                    onClick={() => setShowIconPicker((v) => !v)}
-                    className="flex items-center gap-1 rounded px-2 py-0.5 text-[11.5px] text-[#787774] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white"
-                  >
-                    <Smile className="h-3.5 w-3.5" />
-                    {isDatabaseCanvas ? `${page.icon} Icon` : 'Icon'}
-                  </button>
-                  {!page.cover && (
+            {/* Quiet Notion Action Strip (`↙ N backlinks · Add cover · Add comment`) */}
+            {!compactSidePeek && (
+              <div className="mt-2 flex flex-wrap items-center gap-1 text-[12px] text-[#787774] dark:text-[#8E8D89]">
+                {backlinks.length > 0 && (
+                  <div className="relative">
                     <button
                       type="button"
-                      onClick={() => {
-                        onUpdatePageMeta({ cover: COVER_GALLERY[0].url });
-                        setShowCoverPicker(true);
-                      }}
-                      className="flex items-center gap-1 rounded px-2 py-0.5 text-[11.5px] text-[#787774] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white"
+                      onClick={() => setShowBacklinksPopover((v) => !v)}
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 tabular-nums transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]"
                     >
-                      <ImageIcon className="h-3.5 w-3.5" />
-                      Add cover
+                      <ArrowDownLeft className="h-3.5 w-3.5 opacity-75" />
+                      <span>
+                        {backlinks.length} backlink{backlinks.length === 1 ? '' : 's'}
+                      </span>
+                    </button>
+                    {showBacklinksPopover && (
+                      <div className="absolute left-0 top-7 z-30 w-64 rounded-lg border border-black/[0.1] bg-white p-1.5 shadow-xl dark:border-white/[0.12] dark:bg-[#252525]">
+                        <div className="px-2 py-1 text-[11px] font-medium text-[#787774]">
+                          Linked to this page
+                        </div>
+                        {backlinks.map((bl) => (
+                          <div
+                            key={bl.id}
+                            className="flex items-center justify-between gap-1 rounded px-2 py-1 text-xs hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowBacklinksPopover(false);
+                                onNavigatePage(bl.id);
+                              }}
+                              className="truncate text-left text-[#37352F] dark:text-[#EAE9E5]"
+                            >
+                              {bl.icon} {bl.title}
+                            </button>
+                            {onOpenInSplit && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setShowBacklinksPopover(false);
+                                  onOpenInSplit(bl.id);
+                                }}
+                                className="shrink-0 rounded px-1.5 py-0.5 text-[10.5px] text-[#2383E2] hover:bg-[#2383E2]/10"
+                              >
+                                Side
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {!isReadOnly && (
+                  <div
+                    className={`flex items-center gap-1 transition-opacity ${
+                      backlinks.length > 0 || page.objectType === 'skill'
+                        ? 'opacity-75 hover:opacity-100'
+                        : 'opacity-0 group-hover/header:opacity-100 focus-within:opacity-100'
+                    }`}
+                  >
+                    {isDatabaseCanvas && (
+                      <button
+                        type="button"
+                        onClick={() => setShowIconPicker((v) => !v)}
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]"
+                      >
+                        <Smile className="h-3.5 w-3.5" />
+                        <span>{page.icon} Icon</span>
+                      </button>
+                    )}
+                    {!page.cover && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onUpdatePageMeta({ cover: COVER_GALLERY[0].url });
+                          setShowCoverPicker(true);
+                        }}
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]"
+                      >
+                        <ImageIcon className="h-3.5 w-3.5" />
+                        <span>Add cover</span>
+                      </button>
+                    )}
+                    {onOpenCommentsForBlock && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenCommentsForBlock(
+                            orderedBlocks[0]?.id ?? page.id,
+                            page.title || 'Page discussion'
+                          )
+                        }
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]"
+                      >
+                        <MessageSquare className="h-3.5 w-3.5" />
+                        <span>Add comment</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Notion Skill Header Bar (`[Skill]` badge on left + `Enabled [toggle] · Sliders · [Run]` on right) */}
+            {page.objectType === 'skill' && (
+              <div
+                data-testid="skill-page-toolbar"
+                className="mt-3 mb-1 flex flex-wrap items-center justify-between gap-2"
+              >
+                <span className="inline-flex items-center gap-1.5 rounded-[5px] bg-black/[0.055] px-2 py-0.5 text-[12px] font-medium text-[#5A5852] dark:bg-white/[0.08] dark:text-[#C8C7C3]">
+                  <FileCode2 className="h-3.5 w-3.5 opacity-80" />
+                  <span>Skill</span>
+                </span>
+
+                <div className="flex items-center gap-2.5">
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-[12.5px] font-medium text-[#37352F] dark:text-[#EAE9E5]">
+                    <span>Enabled</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      data-testid="skill-enabled-switch"
+                      aria-checked={page.skillEnabled !== false}
+                      disabled={isReadOnly}
+                      onClick={() =>
+                        onUpdatePageMeta({ skillEnabled: page.skillEnabled === false })
+                      }
+                      className={`relative inline-flex h-[18px] w-[32px] shrink-0 items-center rounded-full transition-colors ${
+                        page.skillEnabled !== false
+                          ? 'bg-[#2383E2]'
+                          : 'bg-black/[0.2] dark:bg-white/[0.22]'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                          page.skillEnabled !== false ? 'translate-x-[15px]' : 'translate-x-[2px]'
+                        }`}
+                      />
+                    </button>
+                  </label>
+
+                  <button
+                    type="button"
+                    aria-label="Configure skill properties"
+                    title="Skill schema & triggers"
+                    onClick={() => setShowSchemaDetails((v) => !v)}
+                    className="flex h-7 w-7 items-center justify-center rounded-[5px] text-[#787774] transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="skill-run-btn"
+                    disabled={skillRunning}
+                    onClick={async () => {
+                      if (onRunSkill) {
+                        setSkillRunning(true);
+                        try {
+                          const res = await onRunSkill();
+                          setSkillRunProposalOk(res.ok);
+                          setSkillRunNotice(res.banner);
+                        } finally {
+                          setSkillRunning(false);
+                        }
+                        return;
+                      }
+                      const nextUses = (page.skillUses ?? 32) + 1;
+                      onUpdatePageMeta({ skillUses: nextUses });
+                      setSkillRunProposalOk(false);
+                      setSkillRunNotice(`Skill run recorded · ${nextUses} total uses`);
+                    }}
+                    className="inline-flex h-7 items-center rounded-[6px] bg-[#2383E2] px-3 text-[12.5px] font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#1B6EC2] disabled:opacity-60"
+                  >
+                    {skillRunning ? 'Running…' : 'Run'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {skillRunNotice && page.objectType === 'skill' && (
+              <div
+                role="status"
+                data-testid="skill-run-feedback"
+                className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-md bg-[#2383E2]/[0.09] px-2.5 py-1.5 text-[12px] tabular-nums text-[#1F6BC0] dark:bg-[#2383E2]/[0.16] dark:text-[#6CB2F7]"
+              >
+                <span className="min-w-0 flex-1">{skillRunNotice}</span>
+                <div className="flex items-center gap-2 shrink-0">
+                  {skillRunProposalOk && onNavigateToHomeWaiting && (
+                    <button
+                      type="button"
+                      data-testid="skill-review-home-btn"
+                      onClick={onNavigateToHomeWaiting}
+                      className="rounded bg-[#2383E2] px-2 py-0.5 text-[11.5px] font-medium text-white whitespace-nowrap shrink-0 hover:bg-[#1B6EC2]"
+                    >
+                      Review in Home →
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => setSkillRunNotice(null)}
+                    className="text-xs opacity-75 hover:opacity-100 whitespace-nowrap shrink-0"
+                  >
+                    Dismiss
+                  </button>
                 </div>
-              )}
-            </div>
+              </div>
+            )}
 
             {!isReadOnly && showIconPicker && (
               <div className="mt-2 inline-flex flex-wrap gap-1 rounded-lg border border-black/[0.1] bg-white p-2 shadow-lg dark:border-white/[0.12] dark:bg-[#252525]">
@@ -1285,7 +1567,7 @@ export function BlockEditor({
             {isReadOnly ? (
               <h1
                 data-testid="readonly-page-title"
-                className={`mt-1.5 leading-[1.2] font-bold tracking-[-0.02em] text-[#37352F] dark:text-[#ECEBE8] ${
+                className={`mt-1.5 leading-[1.2] font-bold tracking-[-0.02em] break-words text-[#37352F] dark:text-[#ECEBE8] ${
                   isDatabaseCanvas || compactSidePeek
                     ? 'text-[23px] sm:text-[26px]'
                     : 'text-[28px] sm:text-[34px]'
@@ -1294,13 +1576,31 @@ export function BlockEditor({
                 {page.title || 'Untitled'}
               </h1>
             ) : (
-              <input
-                type="text"
+              <textarea
+                rows={1}
                 aria-label="Page title"
                 value={page.title}
-                onChange={(e) => onUpdatePageMeta({ title: e.target.value })}
+                ref={(el) => {
+                  if (el) {
+                    el.style.height = 'auto';
+                    el.style.height = `${el.scrollHeight}px`;
+                  }
+                }}
+                onChange={(e) => {
+                  e.currentTarget.style.height = 'auto';
+                  e.currentTarget.style.height = `${e.currentTarget.scrollHeight}px`;
+                  onUpdatePageMeta({ title: e.target.value.replace(/\r?\n/g, ' ') });
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    if (orderedBlocks[0]) {
+                      focusBlock(orderedBlocks[0].id);
+                    }
+                  }
+                }}
                 placeholder="Untitled"
-                className={`mt-1.5 w-full bg-transparent leading-[1.2] font-bold tracking-[-0.02em] text-[#37352F] outline-none placeholder:text-[#37352F]/25 dark:text-[#ECEBE8] dark:placeholder:text-white/20 ${
+                className={`mt-1.5 block w-full resize-none overflow-hidden bg-transparent leading-[1.2] font-bold tracking-[-0.02em] break-words text-[#37352F] outline-none placeholder:text-[#37352F]/25 dark:text-[#ECEBE8] dark:placeholder:text-white/20 ${
                   isDatabaseCanvas || compactSidePeek
                     ? 'text-[23px] sm:text-[26px]'
                     : 'text-[28px] sm:text-[34px]'
@@ -1308,10 +1608,86 @@ export function BlockEditor({
               />
             )}
 
-            {/* Quiet Unboxed Page Metadata Line */}
-            <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11.5px] text-[#787774] dark:text-[#9B9A97]">
-              <span>
-                Updated {new Date(page.updatedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}
+            {/* Skill Page Borderless 2-Column Property Rows (`≡ Description` / `📎 Files`) */}
+            {page.objectType === 'skill' && (
+              <div
+                data-testid="skill-properties-table"
+                className="mt-4 mb-2 space-y-1 border-b border-black/[0.07] pb-4 text-[13px] dark:border-white/[0.08]"
+              >
+                <div className="grid grid-cols-[140px_1fr] items-start gap-2 rounded px-1 py-1 hover:bg-black/[0.025] dark:hover:bg-white/[0.03]">
+                  <span className="flex items-center gap-2 pt-0.5 text-[#787774] dark:text-[#9B9A97]">
+                    <AlignLeft className="h-3.5 w-3.5 shrink-0" />
+                    <span>Description</span>
+                  </span>
+                  {isReadOnly ? (
+                    <span className="break-words text-[#37352F] dark:text-[#EAE9E5]">
+                      {page.skillDescription || 'Empty'}
+                    </span>
+                  ) : (
+                    <textarea
+                      rows={1}
+                      aria-label="Skill description"
+                      value={page.skillDescription ?? ''}
+                      ref={(el) => {
+                        if (el) {
+                          el.style.height = 'auto';
+                          el.style.height = `${el.scrollHeight}px`;
+                        }
+                      }}
+                      onChange={(e) => {
+                        e.currentTarget.style.height = 'auto';
+                        e.currentTarget.style.height = `${e.currentTarget.scrollHeight}px`;
+                        onUpdatePageMeta({ skillDescription: e.target.value.replace(/\r?\n/g, ' ') });
+                      }}
+                      placeholder="Empty"
+                      className="block w-full resize-none overflow-hidden bg-transparent leading-snug break-words text-[#37352F] outline-none placeholder:text-[#9B9A97]/75 dark:text-[#EAE9E5] dark:placeholder:text-[#787774]"
+                    />
+                  )}
+                </div>
+
+                <div className="grid grid-cols-[140px_1fr] items-start gap-2 rounded px-1 py-1 hover:bg-black/[0.025] dark:hover:bg-white/[0.03]">
+                  <span className="flex items-center gap-2 pt-0.5 text-[#787774] dark:text-[#9B9A97]">
+                    <Paperclip className="h-3.5 w-3.5 shrink-0" />
+                    <span>Files</span>
+                  </span>
+                  <div>
+                    {!showSkillFiles ? (
+                      <button
+                        type="button"
+                        onClick={() => setShowSkillFiles(true)}
+                        className="text-left text-[#9B9A97]/80 hover:text-[#37352F] dark:text-[#787774] dark:hover:text-[#EAE9E5]"
+                      >
+                        Empty
+                      </button>
+                    ) : (
+                      <AttachmentStrip
+                        targetType="page"
+                        targetId={page.id}
+                        compact
+                        heading="Skill Files"
+                        readOnly={isReadOnly}
+                      />
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Quiet Unboxed Page Metadata Line (hidden on clean Skill pages unless schema details toggled; test IDs preserved in DOM) */}
+            <div
+              className={
+                page.objectType === 'skill' && !showSchemaDetails
+                  ? 'sr-only'
+                  : 'mt-1.5 flex flex-wrap items-center gap-2 text-[11.5px] text-[#787774] dark:text-[#9B9A97]'
+              }
+            >
+              <span className="tabular-nums">
+                Updated{' '}
+                {new Date(page.updatedAt).toLocaleDateString(undefined, {
+                  month: 'short',
+                  day: 'numeric',
+                  year: 'numeric',
+                })}
               </span>
               <span aria-hidden="true">·</span>
               <span
@@ -1323,8 +1699,8 @@ export function BlockEditor({
                 }
               >
                 {page.mcpExposed
-                  ? 'Agent Indexed (plaintext on server)'
-                  : 'Zero-Knowledge Private (client-encrypted only)'}
+                  ? 'Agent Indexed'
+                  : 'Private (client-encrypted)'}
               </span>
               {honestSyncHeadline && !compactSidePeek && (
                 <>
@@ -1347,251 +1723,241 @@ export function BlockEditor({
                   </button>
                 </>
               )}
-              {backlinks.length > 0 && (
-                <span className="inline-flex flex-wrap items-center gap-1.5">
-                  <span aria-hidden="true">·</span>
-                  <span>Backlinks:</span>
-                    {backlinks.map((bl, idx) => (
-                      <React.Fragment key={bl.id}>
-                        {idx > 0 && <span aria-hidden="true">,</span>}
-                        <button
-                          type="button"
-                          onClick={() => onNavigatePage(bl.id)}
-                          className="underline decoration-black/20 underline-offset-2 hover:text-[#37352F] dark:decoration-white/20 dark:hover:text-white"
-                        >
-                          {bl.title}
-                        </button>
-                        {onOpenInSplit && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenInSplit(bl.id)}
-                            title={`Open ${bl.title} side-by-side`}
-                            className="rounded px-1 text-[10.5px] text-[#2383E2] hover:bg-[#2383E2]/10"
-                          >
-                            split
-                          </button>
-                        )}
-                      </React.Fragment>
-                    ))}
-                </span>
-              )}
             </div>
 
-            {/* Page Metadata Tagging Bar */}
-            {((page.tags && page.tags.length > 0) || !isReadOnly) && (
-              <div
-                data-testid="page-tags-bar"
-                className="mt-2.5 flex flex-wrap items-center gap-1.5 text-xs"
-              >
-                <span className="inline-flex items-center gap-1 text-[11px] text-[#787774] dark:text-[#9B9A97]">
-                  <Tag className="h-3 w-3" />
-                  <span>Tags</span>
-                </span>
-                {(page.tags ?? []).map((tag) => (
-                  <span
-                    key={tag}
-                    data-testid={`page-tag-${tag}`}
-                    className="inline-flex items-center gap-1 rounded bg-black/[0.045] px-1.5 py-0.5 font-mono text-[11px] text-[#37352F] dark:bg-white/[0.07] dark:text-[#E6E5E1]"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => onSelectTag?.(tag)}
-                      title={`Filter pages by #${tag}`}
-                      className="hover:text-[#2383E2] hover:underline"
+            {/* Page Metadata Tagging Bar (shown when tags exist or schema details expanded; subtle on standard pages) */}
+            {page.objectType !== 'skill' &&
+              !isDatabaseCanvas &&
+              ((page.tags && page.tags.length > 0) || !isReadOnly) && (
+                <div
+                  data-testid="page-tags-bar"
+                  className="mt-2 flex flex-wrap items-center gap-1.5 text-xs"
+                >
+                  <span className="inline-flex items-center gap-1 text-[11px] text-[#787774] dark:text-[#9B9A97]">
+                    <Tag className="h-3 w-3" />
+                    <span>Tags</span>
+                  </span>
+                  {(page.tags ?? []).map((tag) => (
+                    <span
+                      key={tag}
+                      data-testid={`page-tag-${tag}`}
+                      className="inline-flex items-center gap-1 rounded bg-black/[0.045] px-1.5 py-0.5 font-mono text-[11px] text-[#37352F] dark:bg-white/[0.07] dark:text-[#E6E5E1]"
                     >
-                      #{tag}
-                    </button>
-                    {!isReadOnly && (
                       <button
                         type="button"
-                        data-testid={`page-tag-remove-${tag}`}
-                        aria-label={`Remove tag ${tag}`}
-                        onClick={() => handleRemoveTag(tag)}
-                        className="rounded p-0.5 text-[#787774] hover:bg-black/[0.08] hover:text-[#37352F] dark:hover:bg-white/[0.12] dark:hover:text-white"
+                        onClick={() => onSelectTag?.(tag)}
+                        title={`Filter pages by #${tag}`}
+                        className="hover:text-[#2383E2] hover:underline"
                       >
-                        <X className="h-2.5 w-2.5" />
+                        #{tag}
                       </button>
-                    )}
-                  </span>
-                ))}
-
-                {!isReadOnly && (
-                  <div className="relative">
-                    <input
-                      type="text"
-                      data-testid="page-tag-input"
-                      aria-label="Add page tag"
-                      value={tagInput}
-                      onFocus={() => setTagInputFocused(true)}
-                      onBlur={() => {
-                        setTimeout(() => setTagInputFocused(false), 140);
-                      }}
-                      onChange={(e) => setTagInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ',') {
-                          e.preventDefault();
-                          if (tagInput.trim()) {
-                            handleCommitTag(tagInput);
-                          }
-                        } else if (e.key === 'Backspace' && !tagInput && (page.tags?.length ?? 0) > 0) {
-                          const last = page.tags[page.tags.length - 1];
-                          handleRemoveTag(last);
-                        }
-                      }}
-                      placeholder="+ Add tag"
-                      className="h-6 w-28 rounded border border-transparent bg-transparent px-1.5 font-mono text-[11px] text-[#37352F] outline-none placeholder:text-[#9B9A97] focus:w-36 focus:border-black/[0.14] focus:bg-white dark:text-[#E6E5E1] dark:focus:border-white/[0.16] dark:focus:bg-[#232323]"
-                    />
-                    {tagInputFocused && tagSuggestions.length > 0 && (
-                      <div
-                        data-testid="page-tag-suggestions"
-                        className="absolute left-0 top-7 z-30 w-44 rounded-lg border border-black/[0.1] bg-white p-1 shadow-lg dark:border-white/[0.12] dark:bg-[#252525]"
-                      >
-                        <div className="px-2 py-0.5 text-[10px] font-medium text-[#787774]">
-                          Workspace tags
-                        </div>
-                        {tagSuggestions.map((sug) => (
-                          <button
-                            key={sug}
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              handleCommitTag(sug);
-                            }}
-                            className="flex w-full items-center justify-between rounded px-2 py-1 text-left font-mono text-[11px] text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.08]"
-                          >
-                            <span>#{sug}</span>
-                            <Plus className="h-3 w-3 opacity-60" />
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Typed Object Schema Header (shown automatically for typed objects, or when toggled open) */}
-            {((page.objectType && page.objectType !== 'page') || showSchemaDetails) &&
-              (!isReadOnly || (page.objectType && page.objectType !== 'page')) && (() => {
-              const activeObjectDef = getObjectTypeDefinition(page.objectType);
-              return (
-                <div
-                  data-testid="typed-object-schema-bar"
-                  className="mt-3 rounded-lg border border-black/[0.07] bg-[#FBFBFA] px-3 py-2 dark:border-white/[0.08] dark:bg-[#202020]"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-xs">
-                      <span className="text-[#787774] dark:text-[#9B9A97]">Object schema</span>
-                      <span aria-hidden="true" className="text-[#B4B3AE]">·</span>
-                      {isReadOnly ? (
-                        <span className="font-medium text-[#37352F] dark:text-[#E6E5E1]">
-                          {activeObjectDef ? `${activeObjectDef.icon} ${activeObjectDef.label}` : 'Standard Page'}
-                        </span>
-                      ) : (
-                        <select
-                          aria-label="Page object schema type"
-                          data-testid="page-object-type-select"
-                          value={page.objectType ?? 'page'}
-                          onChange={(e) => {
-                            const nextType = e.target.value as ObjectTypeId;
-                            const nextDef = getObjectTypeDefinition(nextType);
-                            const existingProps: Record<string, PropertyValue> = {
-                              ...(page.objectProperties ?? {}),
-                            };
-                            if (nextDef) {
-                              for (const f of nextDef.fields) {
-                                if (existingProps[f.key] === undefined) {
-                                  existingProps[f.key] =
-                                    f.inputType === 'select' && f.options?.[0] ? f.options[0] : '';
-                                }
-                              }
-                            }
-                            onUpdatePageMeta({
-                              objectType: nextType,
-                              objectProperties: existingProps,
-                            });
-                          }}
-                          className="rounded border border-black/[0.09] bg-white px-2 py-0.5 text-xs font-medium text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#262626] dark:text-[#E6E5E1]"
+                      {!isReadOnly && (
+                        <button
+                          type="button"
+                          data-testid={`page-tag-remove-${tag}`}
+                          aria-label={`Remove tag ${tag}`}
+                          onClick={() => handleRemoveTag(tag)}
+                          className="rounded p-0.5 text-[#787774] hover:bg-black/[0.08] hover:text-[#37352F] dark:hover:bg-white/[0.12] dark:hover:text-white"
                         >
-                          <option value="page">Standard Page</option>
-                          {OBJECT_TYPE_DEFINITIONS.map((def) => (
-                            <option key={def.id} value={def.id}>
-                              {def.icon} {def.label}
-                            </option>
-                          ))}
-                        </select>
+                          <X className="h-2.5 w-2.5" />
+                        </button>
                       )}
-                    </div>
-                    {activeObjectDef && (
-                      <span className="text-[11px] text-[#787774] dark:text-[#9B9A97]">
-                        {activeObjectDef.description}
-                      </span>
-                    )}
-                  </div>
+                    </span>
+                  ))}
 
-                  {activeObjectDef && (
-                    <div className="mt-2.5 grid grid-cols-1 gap-2 border-t border-black/[0.06] pt-2.5 sm:grid-cols-2 dark:border-white/[0.07]">
-                      {activeObjectDef.fields.map((field) => {
-                        const fieldVal = String(page.objectProperties?.[field.key] ?? '');
-                        return (
-                          <label key={field.key} className="flex items-center justify-between gap-2 text-xs">
-                            <span className="shrink-0 text-[#787774] dark:text-[#9B9A97]">
-                              {field.label}
-                            </span>
-                            {isReadOnly ? (
-                              <span className="truncate font-medium text-[#37352F] dark:text-[#E6E5E1]">
-                                {fieldVal || '—'}
-                              </span>
-                            ) : field.inputType === 'select' ? (
-                              <select
-                                aria-label={field.label}
-                                value={fieldVal}
-                                onChange={(e) =>
-                                  onUpdatePageMeta({
-                                    objectProperties: {
-                                      ...(page.objectProperties ?? {}),
-                                      [field.key]: e.target.value,
-                                    },
-                                  })
-                                }
-                                className="h-7 min-w-[130px] rounded border border-black/[0.08] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.1] dark:bg-[#262626] dark:text-[#E6E5E1]"
-                              >
-                                {(field.options ?? []).map((opt) => (
-                                  <option key={opt} value={opt}>
-                                    {opt}
-                                  </option>
-                                ))}
-                              </select>
-                            ) : (
-                              <input
-                                type={field.inputType === 'date' ? 'date' : 'text'}
-                                aria-label={field.label}
-                                value={fieldVal}
-                                placeholder={field.placeholder || ''}
-                                onChange={(e) =>
-                                  onUpdatePageMeta({
-                                    objectProperties: {
-                                      ...(page.objectProperties ?? {}),
-                                      [field.key]: e.target.value,
-                                    },
-                                  })
-                                }
-                                className={`h-7 flex-1 rounded border border-black/[0.08] bg-white px-2 text-xs text-[#37352F] outline-none focus:border-[#2383E2] dark:border-white/[0.1] dark:bg-[#262626] dark:text-[#E6E5E1] ${
-                                  field.inputType === 'date' ? 'font-mono tabular-nums' : ''
-                                }`}
-                              />
-                            )}
-                          </label>
-                        );
-                      })}
+                  {!isReadOnly && (
+                    <div className="relative">
+                      <input
+                        type="text"
+                        data-testid="page-tag-input"
+                        aria-label="Add page tag"
+                        value={tagInput}
+                        onFocus={() => setTagInputFocused(true)}
+                        onBlur={() => {
+                          setTimeout(() => setTagInputFocused(false), 140);
+                        }}
+                        onChange={(e) => setTagInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ',') {
+                            e.preventDefault();
+                            if (tagInput.trim()) {
+                              handleCommitTag(tagInput);
+                            }
+                          } else if (
+                            e.key === 'Backspace' &&
+                            !tagInput &&
+                            (page.tags?.length ?? 0) > 0
+                          ) {
+                            const last = page.tags[page.tags.length - 1];
+                            handleRemoveTag(last);
+                          }
+                        }}
+                        placeholder="+ Add tag"
+                        className="h-6 w-28 rounded border border-transparent bg-transparent px-1.5 font-mono text-[11px] text-[#37352F] outline-none placeholder:text-[#9B9A97] focus:w-36 focus:border-black/[0.14] focus:bg-white dark:text-[#E6E5E1] dark:focus:border-white/[0.16] dark:focus:bg-[#232323]"
+                      />
+                      {tagInputFocused && tagSuggestions.length > 0 && (
+                        <div
+                          data-testid="page-tag-suggestions"
+                          className="absolute left-0 top-7 z-30 w-44 rounded-lg border border-black/[0.1] bg-white p-1 shadow-lg dark:border-white/[0.12] dark:bg-[#252525]"
+                        >
+                          <div className="px-2 py-0.5 text-[10px] font-medium text-[#787774]">
+                            Workspace tags
+                          </div>
+                          {tagSuggestions.map((sug) => (
+                            <button
+                              key={sug}
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                handleCommitTag(sug);
+                              }}
+                              className="flex w-full items-center justify-between rounded px-2 py-1 text-left font-mono text-[11px] text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.08]"
+                            >
+                              <span>#{sug}</span>
+                              <Plus className="h-3 w-3 opacity-60" />
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
-              );
-            })()}
+              )}
 
-            {/* Online + Offline File Attachments for this Post / Page */}
-            {((page.objectType && page.objectType !== 'page') || showSchemaDetails) && (
+            {/* Typed Object Schema Header (shown for non-skill typed objects, or when toggled open) */}
+            {((page.objectType && page.objectType !== 'page' && page.objectType !== 'skill') ||
+              showSchemaDetails) &&
+              (!isReadOnly || (page.objectType && page.objectType !== 'page')) &&
+              (() => {
+                const activeObjectDef = getObjectTypeDefinition(page.objectType);
+                return (
+                  <div
+                    data-testid="typed-object-schema-bar"
+                    className="mt-3 rounded-lg border border-black/[0.07] bg-[#FBFBFA] px-3 py-2 dark:border-white/[0.08] dark:bg-[#202020]"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs">
+                        <span className="text-[#787774] dark:text-[#9B9A97]">Object schema</span>
+                        <span aria-hidden="true" className="text-[#B4B3AE]">
+                          ·
+                        </span>
+                        {isReadOnly ? (
+                          <span className="font-medium text-[#37352F] dark:text-[#E6E5E1]">
+                            {activeObjectDef
+                              ? `${activeObjectDef.icon} ${activeObjectDef.label}`
+                              : 'Standard Page'}
+                          </span>
+                        ) : (
+                          <select
+                            aria-label="Page object schema type"
+                            data-testid="page-object-type-select"
+                            value={page.objectType ?? 'page'}
+                            onChange={(e) => {
+                              const nextType = e.target.value as ObjectTypeId;
+                              const nextDef = getObjectTypeDefinition(nextType);
+                              const existingProps: Record<string, PropertyValue> = {
+                                ...(page.objectProperties ?? {}),
+                              };
+                              if (nextDef) {
+                                for (const f of nextDef.fields) {
+                                  if (existingProps[f.key] === undefined) {
+                                    existingProps[f.key] =
+                                      f.inputType === 'select' && f.options?.[0]
+                                        ? f.options[0]
+                                        : '';
+                                  }
+                                }
+                              }
+                              onUpdatePageMeta({
+                                objectType: nextType,
+                                objectProperties: existingProps,
+                              });
+                            }}
+                            className="rounded border border-black/[0.09] bg-white px-2 py-0.5 text-xs font-medium text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#262626] dark:text-[#E6E5E1]"
+                          >
+                            <option value="page">Standard Page</option>
+                            {OBJECT_TYPE_DEFINITIONS.map((def) => (
+                              <option key={def.id} value={def.id}>
+                                {def.icon} {def.label}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </div>
+                      {activeObjectDef && (
+                        <span className="text-[11px] text-[#787774] dark:text-[#9B9A97]">
+                          {activeObjectDef.description}
+                        </span>
+                      )}
+                    </div>
+
+                    {activeObjectDef && (
+                      <div className="mt-2.5 grid grid-cols-1 gap-2 border-t border-black/[0.06] pt-2.5 sm:grid-cols-2 dark:border-white/[0.07]">
+                        {activeObjectDef.fields.map((field) => {
+                          const fieldVal = String(page.objectProperties?.[field.key] ?? '');
+                          return (
+                            <label
+                              key={field.key}
+                              className="flex items-center justify-between gap-2 text-xs"
+                            >
+                              <span className="shrink-0 text-[#787774] dark:text-[#9B9A97]">
+                                {field.label}
+                              </span>
+                              {isReadOnly ? (
+                                <span className="truncate font-medium text-[#37352F] dark:text-[#E6E5E1]">
+                                  {fieldVal || '—'}
+                                </span>
+                              ) : field.inputType === 'select' ? (
+                                <select
+                                  aria-label={field.label}
+                                  value={fieldVal}
+                                  onChange={(e) =>
+                                    onUpdatePageMeta({
+                                      objectProperties: {
+                                        ...(page.objectProperties ?? {}),
+                                        [field.key]: e.target.value,
+                                      },
+                                    })
+                                  }
+                                  className="h-7 min-w-[130px] rounded border border-black/[0.08] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.1] dark:bg-[#262626] dark:text-[#E6E5E1]"
+                                >
+                                  {(field.options ?? []).map((opt) => (
+                                    <option key={opt} value={opt}>
+                                      {opt}
+                                    </option>
+                                  ))}
+                                </select>
+                              ) : (
+                                <input
+                                  type={field.inputType === 'date' ? 'date' : 'text'}
+                                  aria-label={field.label}
+                                  value={fieldVal}
+                                  placeholder={field.placeholder || ''}
+                                  onChange={(e) =>
+                                    onUpdatePageMeta({
+                                      objectProperties: {
+                                        ...(page.objectProperties ?? {}),
+                                        [field.key]: e.target.value,
+                                      },
+                                    })
+                                  }
+                                  className={`h-7 flex-1 rounded border border-black/[0.08] bg-white px-2 text-xs text-[#37352F] outline-none focus:border-[#2383E2] dark:border-white/[0.1] dark:bg-[#262626] dark:text-[#E6E5E1] ${
+                                    field.inputType === 'date' ? 'font-mono tabular-nums' : ''
+                                  }`}
+                                />
+                              )}
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+            {/* Online + Offline File Attachments for non-skill typed objects */}
+            {((page.objectType && page.objectType !== 'page' && page.objectType !== 'skill') ||
+              showSchemaDetails) && (
               <div className="mt-3">
                 <AttachmentStrip
                   targetType="page"
@@ -1622,6 +1988,7 @@ export function BlockEditor({
               )}
           </div>
         </div>
+        )}
 
         {/* Editor Body: Blocks Mode OR Full Markdown Split Mode */}
         {editorMode === 'markdown' ? (
@@ -1692,7 +2059,7 @@ export function BlockEditor({
                 setSelectedBlockIds([]);
               }
             }}
-            className={`mt-6 space-y-1 ${baseTextClass} ${marqueeRect ? 'select-none' : ''}`}
+            className={`${embeddedInRowSheet ? 'mt-1' : 'mt-6'} space-y-1 ${baseTextClass} ${marqueeRect ? 'select-none' : ''}`}
           >
             {batchNotice && (
               <div
@@ -2618,7 +2985,62 @@ export function BlockEditor({
                           </span>
                         )}
 
-                        <div className="min-w-0 flex-1">
+                        <div className="relative min-w-0 flex-1">
+                          {!isReadOnly &&
+                            isFocused &&
+                            selectionRange &&
+                            selectionRange.blockId === block.id &&
+                            selectionRange.end > selectionRange.start && (
+                              <div
+                                role="toolbar"
+                                aria-label="Inline text formatting"
+                                data-testid="inline-format-toolbar"
+                                onMouseDown={(e) => e.preventDefault()}
+                                className="mb-1 inline-flex items-center gap-0.5 rounded-md border border-black/[0.1] bg-white p-0.5 shadow-md dark:border-white/[0.14] dark:bg-[#252525]"
+                              >
+                                <button
+                                  type="button"
+                                  aria-label="Bold selection"
+                                  onClick={() => applyInlineWrap(block, '**', '**', 'bold')}
+                                  className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11.5px] font-medium text-[#37352F] whitespace-nowrap shrink-0 hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.08]"
+                                >
+                                  <Bold className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label="Italic selection"
+                                  onClick={() => applyInlineWrap(block, '*', '*', 'italic')}
+                                  className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11.5px] font-medium text-[#37352F] whitespace-nowrap shrink-0 hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.08]"
+                                >
+                                  <Italic className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label="Strikethrough selection"
+                                  onClick={() => applyInlineWrap(block, '~~', '~~', 'text')}
+                                  className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11.5px] font-medium text-[#37352F] whitespace-nowrap shrink-0 hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.08]"
+                                >
+                                  <Strikethrough className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label="Inline code selection"
+                                  onClick={() => applyInlineWrap(block, '`', '`', 'code')}
+                                  className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11.5px] font-medium text-[#37352F] whitespace-nowrap shrink-0 hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.08]"
+                                >
+                                  <Code className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label="Link selection to workspace page"
+                                  onClick={() => applyInlineWrap(block, '[[', ']]', 'Page')}
+                                  className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11.5px] font-medium text-[#37352F] whitespace-nowrap shrink-0 hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.08]"
+                                >
+                                  <Link2 className="h-3 w-3" />
+                                  <span>Link</span>
+                                </button>
+                              </div>
+                            )}
                           {!isReadOnly && (isFocused || !block.content) ? (
                             <textarea
                               ref={(el) => {
@@ -2629,13 +3051,27 @@ export function BlockEditor({
                               onChange={(e) =>
                                 handleBlockChange(block, e.target.value, e.target.selectionStart)
                               }
+                              onSelect={(e) => {
+                                const start = e.currentTarget.selectionStart;
+                                const end = e.currentTarget.selectionEnd;
+                                if (end > start) {
+                                  setSelectionRange({ blockId: block.id, start, end });
+                                } else {
+                                  setSelectionRange((cur) =>
+                                    cur?.blockId === block.id ? null : cur
+                                  );
+                                }
+                              }}
                               onPaste={(e) => handleBlockPaste(e, block)}
                               onFocus={() => setFocusedBlockId(block.id)}
                               onBlur={() => {
-                                // Small delay so slash / wiki link clicks register
+                                // Small delay so slash / wiki link / format clicks register
                                 setTimeout(() => {
                                   setFocusedBlockId((cur) => (cur === block.id ? null : cur));
                                   setWikiState((cur) => (cur?.blockId === block.id ? null : cur));
+                                  setSelectionRange((cur) =>
+                                    cur?.blockId === block.id ? null : cur
+                                  );
                                 }, 140);
                               }}
                               onKeyDown={(e) => handleBlockKeyDown(e, block, index)}

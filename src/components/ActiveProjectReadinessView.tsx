@@ -25,6 +25,10 @@ import {
 } from '../lib/activeProjectReadiness';
 import { bytesToBase64Pure } from '../lib/attachments';
 import { runProjectSearchBenchmark, type SearchBenchmarkReport } from '../lib/encryptedSearch';
+import {
+  runSwitchBarBenchmarkSuite,
+  type SwitchBarSuiteReport,
+} from '../lib/betterThanNotion';
 
 interface EphemeralServerCiphertextRestoreResponse {
   ok: boolean;
@@ -87,6 +91,7 @@ export const ActiveProjectReadinessView: React.FC<ActiveProjectReadinessViewProp
   );
 
   const [searchBench, setSearchBench] = React.useState<SearchBenchmarkReport | null>(null);
+  const [switchBarReport, setSwitchBarReport] = React.useState<SwitchBarSuiteReport | null>(null);
 
   const [preflight, setPreflight] = React.useState<{
     ok: boolean;
@@ -333,7 +338,7 @@ export const ActiveProjectReadinessView: React.FC<ActiveProjectReadinessViewProp
   };
 
   return (
-    <div className="flex-1 overflow-y-auto bg-white dark:bg-neutral-950">
+    <div className="@container flex-1 overflow-y-auto bg-white dark:bg-neutral-950">
       <div className="max-w-5xl mx-auto px-6 py-8 space-y-8">
         {/* Header */}
         <div className="flex flex-wrap items-start justify-between gap-4 pb-6 border-b border-neutral-200 dark:border-neutral-800">
@@ -530,7 +535,7 @@ export const ActiveProjectReadinessView: React.FC<ActiveProjectReadinessViewProp
         </section>
 
         {/* 3 & 8: Zero-Knowledge Ephemeral SQLite Restore & Two-Device Offline Convergence */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
+        <div className="grid grid-cols-1 @3xl:grid-cols-2 gap-6 items-stretch">
           <section className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-5 flex flex-col justify-between space-y-4">
             <div className="space-y-2">
               <div className="flex items-center gap-2">
@@ -622,7 +627,7 @@ export const ActiveProjectReadinessView: React.FC<ActiveProjectReadinessViewProp
         </div>
 
         {/* 9 & 5: Exact-Phrase Search Ranking Benchmark & Coexistence Preflight */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
+        <div className="grid grid-cols-1 @3xl:grid-cols-2 gap-6 items-stretch">
           <section className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-5 flex flex-col justify-between space-y-4">
             <div className="space-y-2">
               <div className="flex items-center gap-2">
@@ -726,6 +731,92 @@ export const ActiveProjectReadinessView: React.FC<ActiveProjectReadinessViewProp
             </div>
           </section>
         </div>
+
+        {/* 07. Five-Exercise Switch-Bar Verification Suite (Product Switch Spec §85-91) */}
+        <section
+          data-testid="switch-bar-benchmark-card"
+          className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-5 space-y-4"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="space-y-1.5 max-w-2xl">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-neutral-700 dark:text-neutral-300" />
+                <h2 className="text-base font-semibold text-neutral-900 dark:text-neutral-100">
+                  07. Five-Exercise Switch-Bar Verification Suite
+                </h2>
+              </div>
+              <p className="text-xs text-neutral-600 dark:text-neutral-400">
+                Executes all five matched continuity exercises against the live workspace: cold
+                project resume, evidence-stamped proof gating, per-cell offline CRDT row
+                convergence, revision-pinned stale proposal rejection, and 1,000-page O(1) delta
+                undo.
+              </p>
+            </div>
+
+            <button
+              type="button"
+              data-testid="run-switch-benchmark-btn"
+              onClick={() => setSwitchBarReport(runSwitchBarBenchmarkSuite(pages))}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900 hover:opacity-90 whitespace-nowrap shrink-0"
+            >
+              <Play className="w-3.5 h-3.5" />
+              Run 5-Exercise Switch Benchmark
+            </button>
+          </div>
+
+          {switchBarReport && (
+            <div
+              data-testid="switch-bar-benchmark-results"
+              className="space-y-2.5 border-t border-neutral-200 dark:border-neutral-800 pt-3.5 text-xs tabular-nums"
+            >
+              <div className="flex flex-wrap items-center gap-2 font-medium text-emerald-700 dark:text-emerald-400">
+                <span>
+                  Verdict: {switchBarReport.passedCount} / {switchBarReport.totalCount} passed
+                </span>
+                <span aria-hidden="true" className="text-neutral-400">
+                  ·
+                </span>
+                <span>{switchBarReport.staleProofCount} silent stale proofs</span>
+                <span aria-hidden="true" className="text-neutral-400">
+                  ·
+                </span>
+                <span className="text-neutral-600 dark:text-neutral-300">
+                  {switchBarReport.elapsedMs} ms total
+                </span>
+              </div>
+
+              <div className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                {switchBarReport.exercises.map((ex) => (
+                  <div
+                    key={ex.id}
+                    data-testid={`switch-exercise-${ex.id}`}
+                    className="py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-medium text-neutral-900 dark:text-neutral-100">
+                        {ex.name}
+                      </div>
+                      <div className="text-neutral-500 dark:text-neutral-400">{ex.detail}</div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 text-neutral-700 dark:text-neutral-300 font-mono">
+                      <span>{ex.metricLabel}</span>
+                      <span aria-hidden="true">·</span>
+                      <span
+                        className={
+                          ex.passed
+                            ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                            : 'text-red-600 dark:text-red-400 font-semibold'
+                        }
+                      >
+                        {ex.passed ? 'Passed' : 'Failed'}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
       </div>
     </div>
   );

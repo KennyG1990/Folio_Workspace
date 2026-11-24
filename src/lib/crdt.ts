@@ -188,13 +188,110 @@ export function mergeBlock(local: NotionBlock | undefined, remote: NotionBlock):
   return { ...remote };
 }
 
-export function mergeDatabaseRow(local: DatabaseRow | undefined, remote: DatabaseRow): DatabaseRow {
-  if (!local) return { ...remote, properties: { ...remote.properties } };
-  const cmp = compareHlc(local.hlc, remote.hlc);
-  if (cmp >= 0) {
-    return { ...local, properties: { ...local.properties } };
+function clonePropertyValue<T>(val: T): T {
+  return Array.isArray(val) ? ([...val] as unknown as T) : val;
+}
+
+function cloneDatabaseRow(row: DatabaseRow): DatabaseRow {
+  const properties: DatabaseRow['properties'] = {};
+  for (const [k, v] of Object.entries(row.properties)) {
+    properties[k] = clonePropertyValue(v);
   }
-  return { ...remote, properties: { ...remote.properties } };
+  return {
+    ...row,
+    properties,
+    ...(row.propertyHlcs ? { propertyHlcs: { ...row.propertyHlcs } } : {}),
+    ...(row.comments ? { comments: row.comments.map((c) => ({ ...c })) } : {}),
+  };
+}
+
+const BASELINE_CELL_HLC = '0000000000000-0000-0';
+
+function effectiveCellHlc(row: DatabaseRow, propId: string): string {
+  const explicit = row.propertyHlcs?.[propId];
+  if (explicit !== undefined) return explicit;
+  if (row.propertyHlcs !== undefined) return BASELINE_CELL_HLC;
+  return row.hlc;
+}
+
+export function mergeDatabaseRow(local: DatabaseRow | undefined, remote: DatabaseRow): DatabaseRow {
+  if (!local) return cloneDatabaseRow(remote);
+
+  const rowCmp = compareHlc(local.hlc, remote.hlc);
+  const rowWinner = rowCmp >= 0 ? local : remote;
+  const rowLoser = rowCmp >= 0 ? remote : local;
+
+  const allPropKeys = Array.from(
+    new Set([...Object.keys(local.properties), ...Object.keys(remote.properties)])
+  ).sort();
+
+  const mergedProps: DatabaseRow['properties'] = {};
+  const mergedPropHlcs: Record<string, string> = {};
+  const hasAnyPropHlcMap =
+    local.propertyHlcs !== undefined || remote.propertyHlcs !== undefined;
+
+  for (const propId of allPropKeys) {
+    const inLocal = Object.prototype.hasOwnProperty.call(local.properties, propId);
+    const inRemote = Object.prototype.hasOwnProperty.call(remote.properties, propId);
+
+    if (inLocal && inRemote) {
+      const lHlc = effectiveCellHlc(local, propId);
+      const rHlc = effectiveCellHlc(remote, propId);
+      const cellCmp = compareHlc(lHlc, rHlc);
+
+      let pickLocal: boolean;
+      if (cellCmp > 0) {
+        pickLocal = true;
+      } else if (cellCmp < 0) {
+        pickLocal = false;
+      } else {
+        pickLocal =
+          JSON.stringify(local.properties[propId]) >= JSON.stringify(remote.properties[propId]);
+      }
+
+      mergedProps[propId] = clonePropertyValue(
+        pickLocal ? local.properties[propId] : remote.properties[propId]
+      );
+      if (hasAnyPropHlcMap) {
+        mergedPropHlcs[propId] = pickLocal ? lHlc : rHlc;
+      }
+    } else if (inLocal) {
+      mergedProps[propId] = clonePropertyValue(local.properties[propId]);
+      if (hasAnyPropHlcMap) {
+        mergedPropHlcs[propId] = effectiveCellHlc(local, propId);
+      }
+    } else if (inRemote) {
+      mergedProps[propId] = clonePropertyValue(remote.properties[propId]);
+      if (hasAnyPropHlcMap) {
+        mergedPropHlcs[propId] = effectiveCellHlc(remote, propId);
+      }
+    }
+  }
+
+  // Merge row comments union by comment id (sorted chronologically) if present
+  let mergedComments: DatabaseRow['comments'] | undefined;
+  if (local.comments || remote.comments) {
+    const byId = new Map<string, NonNullable<DatabaseRow['comments']>[number]>();
+    for (const c of local.comments ?? []) byId.set(c.id, { ...c });
+    for (const c of remote.comments ?? []) {
+      const prev = byId.get(c.id);
+      if (!prev || c.createdAt >= prev.createdAt) {
+        byId.set(c.id, { ...c });
+      }
+    }
+    mergedComments = Array.from(byId.values()).sort((a, b) =>
+      a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id)
+    );
+  }
+
+  const resolvedPageId = rowWinner.pageId ?? rowLoser.pageId;
+  return {
+    ...rowWinner,
+    ...(resolvedPageId !== undefined ? { pageId: resolvedPageId } : {}),
+    properties: mergedProps,
+    ...(hasAnyPropHlcMap ? { propertyHlcs: mergedPropHlcs } : {}),
+    ...(mergedComments !== undefined ? { comments: mergedComments } : {}),
+  };
 }
 
 export function mergeDatabase(
@@ -206,6 +303,12 @@ export function mergeDatabase(
   if (!remote) return cloneDatabase(local);
 
   const metaWinner = compareHlc(local.hlc, remote.hlc) >= 0 ? local : remote;
+  const metaLoser = metaWinner === local ? remote : local;
+  const effectiveSavedViews =
+    metaWinner.savedViews && metaWinner.savedViews.length > 0
+      ? metaWinner.savedViews
+      : metaLoser.savedViews;
+  const effectiveActiveViewId = metaWinner.activeViewId ?? metaLoser.activeViewId;
   const mergedRows: Record<string, DatabaseRow> = {};
   const rowIds = new Set([...Object.keys(local.rows), ...Object.keys(remote.rows)]);
 
@@ -215,18 +318,28 @@ export function mergeDatabase(
     if (lRow && rRow) {
       mergedRows[rowId] = mergeDatabaseRow(lRow, rRow);
     } else if (lRow) {
-      mergedRows[rowId] = { ...lRow, properties: { ...lRow.properties } };
+      mergedRows[rowId] = cloneDatabaseRow(lRow);
     } else if (rRow) {
-      mergedRows[rowId] = { ...rRow, properties: { ...rRow.properties } };
+      mergedRows[rowId] = cloneDatabaseRow(rRow);
     }
   }
 
   return {
     ...metaWinner,
+    ...(effectiveActiveViewId !== undefined ? { activeViewId: effectiveActiveViewId } : {}),
     properties: metaWinner.properties.map((p) => ({
       ...p,
       options: p.options ? [...p.options] : undefined,
+      optionColors: p.optionColors ? { ...p.optionColors } : undefined,
     })),
+    savedViews: effectiveSavedViews
+      ? effectiveSavedViews.map((v) => ({
+          ...v,
+          filters: v.filters.map((f) => ({ ...f })),
+          sorts: v.sorts.map((s) => ({ ...s })),
+          hiddenPropertyIds: v.hiddenPropertyIds ? [...v.hiddenPropertyIds] : undefined,
+        }))
+      : undefined,
     rows: mergedRows,
   };
 }
@@ -234,14 +347,23 @@ export function mergeDatabase(
 function cloneDatabase(db: NotionDatabase): NotionDatabase {
   const rows: Record<string, DatabaseRow> = {};
   for (const [id, row] of Object.entries(db.rows)) {
-    rows[id] = { ...row, properties: { ...row.properties } };
+    rows[id] = cloneDatabaseRow(row);
   }
   return {
     ...db,
     properties: db.properties.map((p) => ({
       ...p,
       options: p.options ? [...p.options] : undefined,
+      optionColors: p.optionColors ? { ...p.optionColors } : undefined,
     })),
+    savedViews: db.savedViews
+      ? db.savedViews.map((v) => ({
+          ...v,
+          filters: v.filters.map((f) => ({ ...f })),
+          sorts: v.sorts.map((s) => ({ ...s })),
+          hiddenPropertyIds: v.hiddenPropertyIds ? [...v.hiddenPropertyIds] : undefined,
+        }))
+      : undefined,
     rows,
   };
 }

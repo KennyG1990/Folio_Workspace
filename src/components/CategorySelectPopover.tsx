@@ -225,7 +225,7 @@ export function CategorySelectPopover({
                     }
                   }
                 }}
-                placeholder={value ? 'Search or create...' : 'Type an option...'}
+                placeholder={value ? 'Search or create...' : 'Select an option or create one'}
                 className="min-w-[84px] flex-1 bg-transparent text-[12.5px] text-[#37352F] outline-none placeholder:text-[#9B9A97] dark:text-[#E6E5E1] dark:placeholder:text-[#7F7E7A]"
               />
             </div>
@@ -355,7 +355,7 @@ export function CategorySelectPopover({
         ref={triggerRef}
         type="button"
         data-testid={`${testIdPrefix}-trigger`}
-        aria-label={ariaLabel}
+        aria-label={`${ariaLabel}: ${value || placeholder}`}
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
