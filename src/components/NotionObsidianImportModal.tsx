@@ -11,10 +11,14 @@ import {
   FileJson,
   FileText,
   FolderGit2,
+  FolderOpen,
   Link2,
+  Plus,
   RefreshCw,
+  Search,
   ShieldCheck,
   Sparkles,
+  Trash2,
   Unplug,
   Upload,
   X,
@@ -27,15 +31,26 @@ import {
   type MigrationDryRunReport,
 } from '../lib/activeProjectReadiness';
 import {
-  buildSampleNotionWorkspaceSnapshot,
-  parseNotionSnapshotJson,
-  planNotionWorkspaceImport,
+  computeNotionWorkspaceKey,
+  parseMultiNotionSnapshotsJson,
+  planMultiNotionWorkspacesImport,
   type NotionConflictPolicy,
   type NotionWorkspaceSnapshot,
 } from '../lib/notionSyncEngine';
 
+interface NotionWorkspaceConnectionItemDto {
+  workspaceId: string;
+  workspaceName: string;
+  workspaceIcon: string | null;
+  ownerName: string | null;
+  botId: string | null;
+  connectedAt: string;
+  authMethod: 'oauth' | 'server_token';
+}
+
 interface NotionConnectionStatusDto {
   connected: boolean;
+  connectedCount?: number;
   authMethod: 'oauth' | 'server_token' | null;
   oauthConfigured: boolean;
   tokenConfigured: boolean;
@@ -44,6 +59,7 @@ interface NotionConnectionStatusDto {
   workspaceIcon: string | null;
   ownerName: string | null;
   connectedAt: string | null;
+  connections?: NotionWorkspaceConnectionItemDto[];
 }
 
 interface NotionObsidianImportModalProps {
@@ -81,6 +97,21 @@ Wire MCP agent handoff board,Backlog,3,2026-12-09,false`,
   },
 ];
 
+function mergeSnapshotLists(
+  existing: NotionWorkspaceSnapshot[],
+  incoming: NotionWorkspaceSnapshot[]
+): NotionWorkspaceSnapshot[] {
+  const byKey = new Map<string, NotionWorkspaceSnapshot>();
+  existing.forEach((snap, idx) => {
+    byKey.set(computeNotionWorkspaceKey(snap, idx), snap);
+  });
+  incoming.forEach((snap, idx) => {
+    const key = computeNotionWorkspaceKey(snap, existing.length + idx);
+    byKey.set(key, snap);
+  });
+  return Array.from(byKey.values());
+}
+
 export function NotionObsidianImportModal({
   isOpen,
   existingPages = {},
@@ -89,11 +120,12 @@ export function NotionObsidianImportModal({
   onApplyMigrationPlan,
 }: NotionObsidianImportModalProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
   const snapshotInputRef = useRef<HTMLInputElement | null>(null);
 
   const [activeTab, setActiveTab] = useState<'notion' | 'files'>('notion');
 
-  // Notion Connection & Snapshot state
+  // Notion Multi-Workspace Connection & Snapshot Fleet state
   const [notionStatus, setNotionStatus] = useState<NotionConnectionStatusDto | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(false);
   const [connectingOAuth, setConnectingOAuth] = useState(false);
@@ -101,10 +133,16 @@ export function NotionObsidianImportModal({
   const [notionError, setNotionError] = useState<string | null>(null);
   const [setupExpanded, setSetupExpanded] = useState(false);
   const [copiedCallback, setCopiedCallback] = useState(false);
+  const [selectedConnectionIds, setSelectedConnectionIds] = useState<string[] | null>(null);
 
-  const [activeSnapshot, setActiveSnapshot] = useState<NotionWorkspaceSnapshot | null>(null);
+  const [stagedSnapshots, setStagedSnapshots] = useState<NotionWorkspaceSnapshot[]>([]);
+  const [selectedWorkspaceKeys, setSelectedWorkspaceKeys] = useState<string[] | null>(null);
+  const [groupWorkspacesIntoFolders, setGroupWorkspacesIntoFolders] = useState<boolean | null>(
+    null
+  );
+  const [workspaceSearchQuery, setWorkspaceSearchQuery] = useState('');
   const [conflictPolicy, setConflictPolicy] = useState<NotionConflictPolicy>('update_existing');
-  const [selectedRootIds, setSelectedRootIds] = useState<string[] | null>(null); // null = entire workspace
+  const [selectedRootIds, setSelectedRootIds] = useState<string[] | null>(null);
   const [showGuardrailLedger, setShowGuardrailLedger] = useState(true);
   const [applyingImport, setApplyingImport] = useState(false);
 
@@ -129,7 +167,7 @@ export function NotionObsidianImportModal({
         }
       }
     } catch {
-      // Offline or unreachable; snapshot import still works locally
+      // Offline or unreachable; local multi-snapshot import remains available
     } finally {
       setLoadingStatus(false);
     }
@@ -141,31 +179,67 @@ export function NotionObsidianImportModal({
     void refreshNotionStatus();
   }, [isOpen, refreshNotionStatus]);
 
-  const handleScanConnectedNotion = useCallback(async () => {
-    setScanningWorkspace(true);
-    setNotionError(null);
-    try {
-      const res = await fetch('/api/notion/fetch-workspace', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ maxPages: 250, includeRowBodies: true }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        snapshot?: NotionWorkspaceSnapshot;
-        error?: string;
-      };
-      if (!res.ok || !data.snapshot) {
-        setNotionError(data.error || 'Could not fetch Notion workspace.');
-        return;
+  const connectionsList = useMemo(
+    () => notionStatus?.connections ?? [],
+    [notionStatus?.connections]
+  );
+
+  const handleScanConnectedNotion = useCallback(
+    async (explicitIds?: string[]) => {
+      setScanningWorkspace(true);
+      setNotionError(null);
+      try {
+        const workspaceIds =
+          explicitIds ??
+          (selectedConnectionIds !== null ? selectedConnectionIds : undefined);
+        const res = await fetch('/api/notion/fetch-workspace', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            workspaceIds,
+            maxPages: 2000,
+            includeRowBodies: true,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          snapshot?: NotionWorkspaceSnapshot;
+          snapshots?: NotionWorkspaceSnapshot[];
+          failedWorkspaces?: Array<{ workspaceId: string; workspaceName: string; error: string }>;
+          error?: string;
+        };
+        const incoming =
+          Array.isArray(data.snapshots) && data.snapshots.length > 0
+            ? data.snapshots
+            : data.snapshot
+              ? [data.snapshot]
+              : [];
+
+        if (!res.ok || incoming.length === 0) {
+          setNotionError(data.error || 'Could not fetch Notion workspaces.');
+          return;
+        }
+
+        if (data.failedWorkspaces && data.failedWorkspaces.length > 0) {
+          const summary = data.failedWorkspaces
+            .slice(0, 3)
+            .map((f) => `${f.workspaceName}: ${f.error}`)
+            .join(' · ');
+          setNotionError(
+            `Scanned ${incoming.length} workspace(s); ${data.failedWorkspaces.length} had errors (${summary}).`
+          );
+        }
+
+        setSelectedRootIds(null);
+        setSelectedWorkspaceKeys(null);
+        setStagedSnapshots((prev) => mergeSnapshotLists(prev, incoming));
+      } catch {
+        setNotionError('Network error while scanning Notion workspaces.');
+      } finally {
+        setScanningWorkspace(false);
       }
-      setSelectedRootIds(null);
-      setActiveSnapshot(data.snapshot);
-    } catch {
-      setNotionError('Network error while scanning Notion workspace.');
-    } finally {
-      setScanningWorkspace(false);
-    }
-  }, []);
+    },
+    [selectedConnectionIds]
+  );
 
   // Listen for Notion OAuth popup completion via postMessage
   useEffect(() => {
@@ -202,20 +276,50 @@ export function NotionObsidianImportModal({
     return () => window.removeEventListener('message', onMessage);
   }, [handleScanConnectedNotion, isOpen, refreshNotionStatus]);
 
-  const hlc = useMemo(() => `${Date.now()}-0000-imp`, [isOpen, activeSnapshot, conflictPolicy]);
+  const effectiveGroupIntoFolders =
+    groupWorkspacesIntoFolders !== null
+      ? groupWorkspacesIntoFolders
+      : stagedSnapshots.length > 1;
+
+  const hlc = useMemo(
+    () => `${Date.now()}-0000-imp`,
+    [isOpen, stagedSnapshots.length, conflictPolicy, effectiveGroupIntoFolders]
+  );
 
   const notionPlan = useMemo(() => {
-    if (!activeSnapshot) return null;
-    return planNotionWorkspaceImport(
+    if (stagedSnapshots.length === 0) return null;
+    return planMultiNotionWorkspacesImport(
       existingPages,
-      activeSnapshot,
+      stagedSnapshots,
       {
         conflictPolicy,
-        selectedSourceIds: selectedRootIds ?? undefined,
+        selectedWorkspaceKeys: selectedWorkspaceKeys ?? undefined,
+        groupWorkspacesIntoFolders: effectiveGroupIntoFolders,
+        selectedSourceIds:
+          stagedSnapshots.length === 1 ? (selectedRootIds ?? undefined) : undefined,
       },
       hlc
     );
-  }, [activeSnapshot, conflictPolicy, existingPages, hlc, selectedRootIds]);
+  }, [
+    conflictPolicy,
+    effectiveGroupIntoFolders,
+    existingPages,
+    hlc,
+    selectedRootIds,
+    selectedWorkspaceKeys,
+    stagedSnapshots,
+  ]);
+
+  const filteredWorkspaceSummaries = useMemo(() => {
+    if (!notionPlan) return [];
+    const q = workspaceSearchQuery.trim().toLowerCase();
+    if (!q) return notionPlan.workspaceSummaries;
+    return notionPlan.workspaceSummaries.filter(
+      (ws) =>
+        ws.workspaceName.toLowerCase().includes(q) ||
+        ws.workspaceId.toLowerCase().includes(q)
+    );
+  }, [notionPlan, workspaceSearchQuery]);
 
   if (!isOpen) return null;
 
@@ -236,7 +340,7 @@ export function NotionObsidianImportModal({
         setSetupExpanded(true);
         setNotionError(
           data.error ||
-            'Configure NOTION_CLIENT_ID and NOTION_CLIENT_SECRET in server secrets first, or use a Notion .json snapshot below.'
+            'Configure NOTION_CLIENT_ID and NOTION_CLIENT_SECRET in server secrets first, or load Notion .json snapshots below.'
         );
         return;
       }
@@ -255,13 +359,33 @@ export function NotionObsidianImportModal({
     }
   };
 
-  const handleDisconnectNotion = async () => {
+  const handleDisconnectNotion = async (workspaceId?: string) => {
     try {
-      await fetch('/api/notion/connection', { method: 'DELETE' });
-      setActiveSnapshot(null);
+      const query = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : '';
+      await fetch(`/api/notion/connection${query}`, { method: 'DELETE' });
+      if (!workspaceId) {
+        setSelectedConnectionIds(null);
+      } else if (selectedConnectionIds) {
+        setSelectedConnectionIds(selectedConnectionIds.filter((id) => id !== workspaceId));
+      }
       await refreshNotionStatus();
     } catch {
       setNotionError('Unable to disconnect Notion session right now.');
+    }
+  };
+
+  const toggleConnectionSelection = (workspaceId: string) => {
+    const allIds = connectionsList.map((c) => c.workspaceId);
+    const currentSet = new Set(selectedConnectionIds ?? allIds);
+    if (currentSet.has(workspaceId)) {
+      currentSet.delete(workspaceId);
+    } else {
+      currentSet.add(workspaceId);
+    }
+    if (currentSet.size === allIds.length) {
+      setSelectedConnectionIds(null);
+    } else {
+      setSelectedConnectionIds(Array.from(currentSet));
     }
   };
 
@@ -276,27 +400,50 @@ export function NotionObsidianImportModal({
   };
 
   const handleSnapshotFileUpload = async (files: FileList | null) => {
-    const file = files?.[0];
-    if (!file) return;
+    if (!files || files.length === 0) return;
     setNotionError(null);
-    if (file.size > 12_000_000) {
-      setNotionError('Snapshot file exceeds 12 MB safety limit.');
-      return;
+
+    const parsedBatch: NotionWorkspaceSnapshot[] = [];
+    const errors: string[] = [];
+
+    for (const file of Array.from(files)) {
+      if (file.size > 50_000_000) {
+        errors.push(`${file.name}: exceeds 50 MB file safety limit`);
+        continue;
+      }
+      const rawText = await file.text();
+      const fallbackName = file.name.replace(/\.json$/i, '').trim() || undefined;
+      const parsed = parseMultiNotionSnapshotsJson(rawText, fallbackName);
+      if (!parsed.ok) {
+        errors.push(`${file.name}: ${parsed.error}`);
+        continue;
+      }
+      parsedBatch.push(...parsed.snapshots);
     }
-    const rawText = await file.text();
-    const parsed = parseNotionSnapshotJson(rawText);
-    if (!parsed.ok) {
-      setNotionError(parsed.error);
-      return;
+
+    if (errors.length > 0) {
+      setNotionError(errors.slice(0, 3).join(' · '));
     }
-    setSelectedRootIds(null);
-    setActiveSnapshot(parsed.snapshot);
+
+    if (parsedBatch.length > 0) {
+      setSelectedRootIds(null);
+      setSelectedWorkspaceKeys(null);
+      setStagedSnapshots((prev) => mergeSnapshotLists(prev, parsedBatch));
+    }
   };
 
-  const handleLoadSampleNotionWorkspace = () => {
-    setNotionError(null);
-    setSelectedRootIds(null);
-    setActiveSnapshot(buildSampleNotionWorkspaceSnapshot());
+  const toggleWorkspaceSelection = (wsKey: string, allKeys: string[]) => {
+    const currentSet = new Set(selectedWorkspaceKeys ?? allKeys);
+    if (currentSet.has(wsKey)) {
+      currentSet.delete(wsKey);
+    } else {
+      currentSet.add(wsKey);
+    }
+    if (currentSet.size === allKeys.length) {
+      setSelectedWorkspaceKeys(null);
+    } else {
+      setSelectedWorkspaceKeys(Array.from(currentSet));
+    }
   };
 
   const toggleRootSelection = (sourceId: string, allRootIds: string[]) => {
@@ -314,26 +461,54 @@ export function NotionObsidianImportModal({
   };
 
   const ingestFiles = async (fileList: FileList | File[]) => {
-    const files = Array.from(fileList).slice(0, 20);
-    const parsed: ImportedPagePayload[] = [];
+    const files = Array.from(fileList).slice(0, 2500);
+    const parsedDocs: ImportedPagePayload[] = [];
+    const parsedSnapshots: NotionWorkspaceSnapshot[] = [];
+
     for (const file of files) {
-      if (file.name.toLowerCase().endsWith('.json')) {
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith('.json')) {
+        if (file.size > 50_000_000) continue;
         const rawText = await file.text();
-        const snap = parseNotionSnapshotJson(rawText);
-        if (snap.ok) {
-          setActiveTab('notion');
-          setSelectedRootIds(null);
-          setActiveSnapshot(snap.snapshot);
-          return;
+        const fallbackName = file.name.replace(/\.json$/i, '').trim() || undefined;
+        const multi = parseMultiNotionSnapshotsJson(rawText, fallbackName);
+        if (multi.ok) {
+          parsedSnapshots.push(...multi.snapshots);
         }
+        continue;
       }
-      if (file.size > 2_000_000) continue;
+      if (
+        !lower.endsWith('.md') &&
+        !lower.endsWith('.markdown') &&
+        !lower.endsWith('.csv') &&
+        !lower.endsWith('.txt')
+      ) {
+        continue;
+      }
+      if (file.size > 5_000_000) continue;
       const text = await file.text();
-      parsed.push(parseImportedDocument(file.name, text, hlc));
+      const relativeHint =
+        'webkitRelativePath' in file &&
+        typeof (file as File & { webkitRelativePath?: string }).webkitRelativePath === 'string' &&
+        (file as File & { webkitRelativePath?: string }).webkitRelativePath
+          ? (file as File & { webkitRelativePath: string }).webkitRelativePath
+          : file.name;
+      const cleanName = relativeHint.split('/').pop() || file.name;
+      parsedDocs.push(parseImportedDocument(cleanName, text, hlc));
     }
-    if (parsed.length > 0) {
+
+    if (parsedSnapshots.length > 0) {
+      setSelectedRootIds(null);
+      setSelectedWorkspaceKeys(null);
+      setStagedSnapshots((prev) => mergeSnapshotLists(prev, parsedSnapshots));
+      if (parsedDocs.length === 0) {
+        setActiveTab('notion');
+      }
+    }
+
+    if (parsedDocs.length > 0) {
       setStagedMigrationReport(null);
-      setStagedDocs((prev) => [...prev, ...parsed]);
+      setStagedDocs((prev) => [...prev, ...parsedDocs]);
     }
   };
 
@@ -370,7 +545,9 @@ export function NotionObsidianImportModal({
       setApplyingImport(true);
       try {
         await onApplyMigrationPlan(notionPlan);
-        setActiveSnapshot(null);
+        setStagedSnapshots([]);
+        setSelectedWorkspaceKeys(null);
+        setSelectedRootIds(null);
         onClose();
       } finally {
         setApplyingImport(false);
@@ -409,6 +586,9 @@ export function NotionObsidianImportModal({
         ? `Import Project Pack (${stagedMigrationReport.plannedPages.length})`
         : `Import ${stagedDocs.length > 0 ? `(${stagedDocs.length})` : ''} into Vault`;
 
+  const activeSelectedConnectionCount =
+    selectedConnectionIds === null ? connectionsList.length : selectedConnectionIds.length;
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 px-4 backdrop-blur-[2px]"
@@ -416,10 +596,10 @@ export function NotionObsidianImportModal({
     >
       <div
         role="dialog"
-        aria-label="Connect to Notion and Import Workspace"
+        aria-label="Connect to Notion and Import Workspaces"
         data-testid="notion-obsidian-import-modal"
         onClick={(e) => e.stopPropagation()}
-        className="folio-aero-popover flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-black/[0.1] bg-white shadow-2xl dark:border-white/[0.12] dark:bg-[#20201F]"
+        className="folio-aero-popover flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-black/[0.1] bg-white shadow-2xl dark:border-white/[0.12] dark:bg-[#20201F]"
       >
         {/* Header + Segmented Mode Switcher */}
         <div className="space-y-3 border-b border-black/[0.07] px-5 py-3.5 dark:border-white/[0.08]">
@@ -430,10 +610,10 @@ export function NotionObsidianImportModal({
               </span>
               <div className="min-w-0">
                 <h2 className="truncate text-sm font-semibold text-[#2C2B28] dark:text-[#F1F1EF]">
-                  Notion Workspace Connector &amp; Importer
+                  Notion Multi-Workspace Connector &amp; Importer
                 </h2>
                 <p className="text-[11.5px] text-[#757470] dark:text-[#9B9A97]">
-                  Connect directly to Notion or import workspace exports with structural guardrails
+                  Connect multiple Notion workspaces or batch-import 50+ workspace exports with structural guardrails
                 </p>
               </div>
             </div>
@@ -479,7 +659,7 @@ export function NotionObsidianImportModal({
                   : 'text-[#6B6963] hover:text-[#2C2B28] dark:text-[#A8A7A2] dark:hover:text-white'
               }`}
             >
-              Files &amp; Markdown
+              Files &amp; Folders
             </button>
           </div>
         </div>
@@ -488,7 +668,7 @@ export function NotionObsidianImportModal({
         <div className="flex-1 space-y-4 overflow-y-auto p-5">
           {activeTab === 'notion' ? (
             <>
-              {/* 1. Live Notion Connection Card */}
+              {/* 1. Live Multi-Workspace Notion Connection Card */}
               <div className="rounded-2xl border border-black/[0.08] bg-[#F8F8F6] p-4 dark:border-white/[0.09] dark:bg-[#191918]">
                 <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
                   <div className="min-w-0 space-y-1">
@@ -498,8 +678,8 @@ export function NotionObsidianImportModal({
                       </span>
                       <span className="truncate text-[13.5px] font-semibold text-[#2C2B28] dark:text-[#F1F1EF]">
                         {notionStatus?.connected
-                          ? notionStatus.workspaceName || 'Connected Notion Workspace'
-                          : 'Connect your Notion workspace'}
+                          ? notionStatus.workspaceName || 'Connected Notion Workspaces'
+                          : 'Connect your Notion workspaces'}
                       </span>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-[#6E6C66] dark:text-[#9E9D98]">
@@ -508,24 +688,16 @@ export function NotionObsidianImportModal({
                       ) : notionStatus?.connected ? (
                         <>
                           <span className="font-medium text-[#0F7B6C] dark:text-[#4DAB9A]">
-                            Connected
+                            {connectionsList.length || 1} connected
                           </span>
                           <span aria-hidden="true">·</span>
                           <span>
-                            {notionStatus.authMethod === 'oauth'
-                              ? 'Notion OAuth 2.0'
-                              : 'Server Integration Token'}
+                            Add as many Notion workspaces as needed and scan them together in one batch
                           </span>
-                          {notionStatus.ownerName && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span>{notionStatus.ownerName}</span>
-                            </>
-                          )}
                         </>
                       ) : (
                         <span>
-                          Sign in with Notion to pull pages, subpages, databases, relations, and row content directly into Folio.
+                          Authorize your Notion workspaces to pull pages, subpages, databases, and relations into Folio.
                         </span>
                       )}
                     </div>
@@ -537,7 +709,7 @@ export function NotionObsidianImportModal({
                         <button
                           type="button"
                           data-testid="notion-scan-workspace-btn"
-                          disabled={scanningWorkspace}
+                          disabled={scanningWorkspace || activeSelectedConnectionCount === 0}
                           onClick={() => void handleScanConnectedNotion()}
                           className="inline-flex h-8.5 items-center gap-1.5 rounded-xl bg-[#2383E2] px-3.5 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#1B6EC2] disabled:opacity-50"
                         >
@@ -545,10 +717,26 @@ export function NotionObsidianImportModal({
                             className={`h-3.5 w-3.5 ${scanningWorkspace ? 'animate-spin' : ''}`}
                           />
                           <span>
-                            {scanningWorkspace ? 'Scanning Notion…' : 'Scan Entire Workspace'}
+                            {scanningWorkspace
+                              ? 'Scanning Notion…'
+                              : connectionsList.length > 1
+                                ? `Scan Workspaces (${activeSelectedConnectionCount})`
+                                : 'Scan Workspace'}
                           </span>
                         </button>
-                        {notionStatus.authMethod === 'oauth' && (
+                        <button
+                          type="button"
+                          data-testid="notion-add-workspace-oauth-btn"
+                          disabled={connectingOAuth}
+                          onClick={() => void handleConnectNotionPopup()}
+                          className="inline-flex h-8.5 items-center gap-1.5 rounded-xl border border-black/[0.1] bg-white px-3 text-xs font-medium text-[#2C2B28] whitespace-nowrap shrink-0 hover:bg-black/[0.04] dark:border-white/[0.12] dark:bg-[#242423] dark:text-[#E6E5E1]"
+                        >
+                          <Plus className="h-3.5 w-3.5 text-[#2383E2]" />
+                          <span>
+                            {connectingOAuth ? 'Waiting…' : 'Add Workspace'}
+                          </span>
+                        </button>
+                        {connectionsList.some((c) => c.authMethod === 'oauth') && (
                           <button
                             type="button"
                             data-testid="notion-disconnect-btn"
@@ -556,7 +744,7 @@ export function NotionObsidianImportModal({
                             className="inline-flex h-8.5 items-center gap-1.5 rounded-xl border border-black/[0.1] bg-white px-3 text-xs font-medium text-[#5A5852] whitespace-nowrap shrink-0 hover:bg-black/[0.04] dark:border-white/[0.12] dark:bg-[#242423] dark:text-[#C8C7C3]"
                           >
                             <Unplug className="h-3.5 w-3.5" />
-                            <span>Disconnect</span>
+                            <span>Disconnect All</span>
                           </button>
                         )}
                       </>
@@ -577,7 +765,70 @@ export function NotionObsidianImportModal({
                   </div>
                 </div>
 
-                {/* Secondary Actions: Snapshot JSON Upload, Sample Workspace Preview, & Setup Instructions */}
+                {/* Connected Workspaces Selector List */}
+                {connectionsList.length > 0 && (
+                  <div
+                    data-testid="notion-connected-workspaces-list"
+                    className="mt-3 space-y-1.5 rounded-xl border border-black/[0.07] bg-white p-2.5 dark:border-white/[0.08] dark:bg-[#222221]"
+                  >
+                    <div className="flex items-center justify-between px-1 text-[11px] text-[#6E6C66] dark:text-[#9E9D98]">
+                      <span className="font-medium text-[#2C2B28] dark:text-[#E6E5E1]">
+                        Connected Workspaces ({activeSelectedConnectionCount} of {connectionsList.length} selected)
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedConnectionIds(null)}
+                          className="text-[11px] font-medium text-[#2383E2] whitespace-nowrap shrink-0 hover:underline dark:text-[#68B5F8]"
+                        >
+                          Select all
+                        </button>
+                      </div>
+                    </div>
+                    <div className="max-h-36 space-y-1 overflow-y-auto pr-1">
+                      {connectionsList.map((conn) => {
+                        const checked =
+                          selectedConnectionIds === null ||
+                          selectedConnectionIds.includes(conn.workspaceId);
+                        return (
+                          <div
+                            key={conn.workspaceId}
+                            className="flex items-center justify-between gap-2 rounded-lg px-2 py-1 text-xs hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
+                          >
+                            <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleConnectionSelection(conn.workspaceId)}
+                                className="h-3.5 w-3.5 accent-[#2383E2]"
+                              />
+                              <span className="truncate font-medium text-[#2C2B28] dark:text-[#F1F1EF]">
+                                {conn.workspaceIcon || '📓'} {conn.workspaceName}
+                              </span>
+                            </label>
+                            <div className="flex shrink-0 items-center gap-2 font-mono text-[10.5px] tabular-nums text-[#757470] dark:text-[#9B9A97]">
+                              <span>
+                                {conn.authMethod === 'oauth' ? 'OAuth' : 'Token'}
+                              </span>
+                              {conn.authMethod === 'oauth' && (
+                                <button
+                                  type="button"
+                                  aria-label={`Disconnect ${conn.workspaceName}`}
+                                  onClick={() => void handleDisconnectNotion(conn.workspaceId)}
+                                  className="rounded p-1 text-[#787774] hover:bg-black/[0.06] hover:text-[#2C2B28] dark:hover:bg-white/[0.08] dark:hover:text-white"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Secondary Actions: Multi-Snapshot JSON Upload & OAuth Setup */}
                 <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-black/[0.06] pt-3 dark:border-white/[0.07]">
                   <div className="flex flex-wrap items-center gap-2">
                     <button
@@ -587,22 +838,14 @@ export function NotionObsidianImportModal({
                       className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-black/[0.1] bg-white px-3 text-xs font-medium text-[#37352F] whitespace-nowrap shrink-0 hover:bg-black/[0.03] dark:border-white/[0.12] dark:bg-[#252524] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
                     >
                       <FileJson className="h-3.5 w-3.5 text-[#2383E2]" />
-                      <span>Load Notion .json Snapshot</span>
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="notion-load-sample-snapshot-btn"
-                      onClick={handleLoadSampleNotionWorkspace}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-[#0F7B6C]/30 bg-[#0F7B6C]/[0.08] px-3 text-xs font-medium text-[#0F7B6C] whitespace-nowrap shrink-0 hover:bg-[#0F7B6C]/[0.14] dark:text-[#4DAB9A]"
-                    >
-                      <ShieldCheck className="h-3.5 w-3.5" />
-                      <span>Preview Sample Notion Workspace</span>
+                      <span>Load Notion .json Snapshots</span>
                     </button>
                     <input
                       ref={snapshotInputRef}
                       data-testid="notion-upload-snapshot-input"
                       type="file"
                       accept=".json,application/json"
+                      multiple
                       className="hidden"
                       onChange={(e) => {
                         void handleSnapshotFileUpload(e.target.files);
@@ -623,7 +866,7 @@ export function NotionObsidianImportModal({
                     ) : (
                       <ChevronRight className="h-3.5 w-3.5" />
                     )}
-                    <span>OAuth &amp; Callback Setup</span>
+                    <span>OAuth &amp; Multi-Workspace Setup</span>
                   </button>
                 </div>
 
@@ -633,7 +876,7 @@ export function NotionObsidianImportModal({
                     className="mt-3 space-y-2 rounded-xl border border-black/[0.07] bg-white p-3.5 text-xs text-[#4A4843] dark:border-white/[0.08] dark:bg-[#222221] dark:text-[#C8C7C3]"
                   >
                     <div className="font-medium text-[#2C2B28] dark:text-[#F1F1EF]">
-                      Notion Integration Configuration (Server-Managed Credentials)
+                      Notion Multi-Workspace Configuration (Server-Managed Credentials)
                     </div>
                     <ol className="list-decimal space-y-1.5 pl-4 text-[11.5px] leading-relaxed">
                       <li>
@@ -641,7 +884,7 @@ export function NotionObsidianImportModal({
                         <span className="font-mono text-[#2383E2] dark:text-[#68B5F8]">
                           https://www.notion.so/profile/integrations
                         </span>{' '}
-                        and create a Public Integration (OAuth) or Internal Integration.
+                        and create a Public Integration (OAuth) or Internal Integration(s).
                       </li>
                       <li>
                         For OAuth, register this exact Redirect URI in your Notion integration settings:
@@ -670,9 +913,9 @@ export function NotionObsidianImportModal({
                       </li>
                       <li>
                         Add <code className="font-mono">NOTION_CLIENT_ID</code> and{' '}
-                        <code className="font-mono">NOTION_CLIENT_SECRET</code> (or{' '}
-                        <code className="font-mono">NOTION_API_TOKEN</code> for an Internal Integration) in your server environment secrets, then click{' '}
-                        <strong>Connect Notion Workspace</strong>.
+                        <code className="font-mono">NOTION_CLIENT_SECRET</code> in server secrets and click{' '}
+                        <strong>Connect Notion Workspace</strong> / <strong>Add Workspace</strong> for each workspace you want to link (or set comma-separated{' '}
+                        <code className="font-mono">NOTION_API_TOKENS</code> on the server to connect dozens of internal workspace tokens at once).
                       </li>
                     </ol>
                   </div>
@@ -690,8 +933,8 @@ export function NotionObsidianImportModal({
                 )}
               </div>
 
-              {/* 2. Interactive Guardrail & Compatibility Preflight Report */}
-              {notionPlan && activeSnapshot && (
+              {/* 2. Interactive Multi-Workspace Guardrail & Compatibility Preflight Report */}
+              {notionPlan && stagedSnapshots.length > 0 && (
                 <div
                   data-testid="notion-guardrail-preflight"
                   className="space-y-3.5 rounded-2xl border border-[#0F7B6C]/30 bg-[#0F7B6C]/[0.04] p-4 dark:border-[#4DAB9A]/25 dark:bg-[#0F7B6C]/[0.07]"
@@ -704,32 +947,47 @@ export function NotionObsidianImportModal({
                       </span>
                     </div>
 
-                    {/* Conflict Policy Selector */}
-                    <div className="flex items-center gap-1 rounded-xl border border-black/[0.08] bg-white p-0.5 text-[11.5px] dark:border-white/[0.1] dark:bg-[#222221]">
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        data-testid="conflict-policy-update-btn"
-                        onClick={() => setConflictPolicy('update_existing')}
-                        className={`rounded-lg px-2.5 py-1 font-medium whitespace-nowrap shrink-0 transition-colors ${
-                          conflictPolicy === 'update_existing'
-                            ? 'bg-[#2383E2] text-white'
-                            : 'text-[#6B6963] hover:text-[#2C2B28] dark:text-[#A8A7A2] dark:hover:text-white'
-                        }`}
+                        data-testid="notion-clear-staged-btn"
+                        onClick={() => {
+                          setStagedSnapshots([]);
+                          setSelectedWorkspaceKeys(null);
+                          setSelectedRootIds(null);
+                        }}
+                        className="rounded-lg px-2 py-1 text-[11px] font-medium text-[#757470] whitespace-nowrap shrink-0 hover:bg-black/[0.05] hover:text-[#2C2B28] dark:text-[#A8A7A2] dark:hover:bg-white/[0.07] dark:hover:text-white"
                       >
-                        Update existing
+                        Clear staged
                       </button>
-                      <button
-                        type="button"
-                        data-testid="conflict-policy-skip-btn"
-                        onClick={() => setConflictPolicy('skip_existing')}
-                        className={`rounded-lg px-2.5 py-1 font-medium whitespace-nowrap shrink-0 transition-colors ${
-                          conflictPolicy === 'skip_existing'
-                            ? 'bg-[#2383E2] text-white'
-                            : 'text-[#6B6963] hover:text-[#2C2B28] dark:text-[#A8A7A2] dark:hover:text-white'
-                        }`}
-                      >
-                        Skip imported
-                      </button>
+
+                      {/* Conflict Policy Selector */}
+                      <div className="flex items-center gap-1 rounded-xl border border-black/[0.08] bg-white p-0.5 text-[11.5px] dark:border-white/[0.1] dark:bg-[#222221]">
+                        <button
+                          type="button"
+                          data-testid="conflict-policy-update-btn"
+                          onClick={() => setConflictPolicy('update_existing')}
+                          className={`rounded-lg px-2.5 py-1 font-medium whitespace-nowrap shrink-0 transition-colors ${
+                            conflictPolicy === 'update_existing'
+                              ? 'bg-[#2383E2] text-white'
+                              : 'text-[#6B6963] hover:text-[#2C2B28] dark:text-[#A8A7A2] dark:hover:text-white'
+                          }`}
+                        >
+                          Update existing
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="conflict-policy-skip-btn"
+                          onClick={() => setConflictPolicy('skip_existing')}
+                          className={`rounded-lg px-2.5 py-1 font-medium whitespace-nowrap shrink-0 transition-colors ${
+                            conflictPolicy === 'skip_existing'
+                              ? 'bg-[#2383E2] text-white'
+                              : 'text-[#6B6963] hover:text-[#2C2B28] dark:text-[#A8A7A2] dark:hover:text-white'
+                          }`}
+                        >
+                          Skip imported
+                        </button>
+                      </div>
                     </div>
                   </div>
 
@@ -738,6 +996,10 @@ export function NotionObsidianImportModal({
                     data-testid="notion-preflight-metrics"
                     className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[11px] tabular-nums text-[#4E4C47] dark:text-[#C2C1BC]"
                   >
+                    <span>
+                      Workspaces: {notionPlan.selectedWorkspaceCount}/{notionPlan.workspaceCount}
+                    </span>
+                    <span aria-hidden="true">·</span>
                     <span>Create: {notionPlan.createCount}</span>
                     <span aria-hidden="true">·</span>
                     <span>Update: {notionPlan.updateCount}</span>
@@ -758,56 +1020,161 @@ export function NotionObsidianImportModal({
                     <span>Safely adapted: {notionPlan.adaptedCount}</span>
                   </div>
 
-                  {/* Scope Selection: Entire Workspace vs Individual Root Trees */}
-                  {notionPlan.rootItems.length > 0 && (
-                    <div className="space-y-1.5 rounded-xl border border-black/[0.07] bg-white p-3 dark:border-white/[0.08] dark:bg-[#232322]">
-                      <div className="flex items-center justify-between text-[11.5px]">
+                  {/* Workspace Folder Organization Toggle */}
+                  <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-black/[0.07] bg-white px-3 py-2 text-xs dark:border-white/[0.08] dark:bg-[#232322]">
+                    <span className="flex items-center gap-2 font-medium text-[#2C2B28] dark:text-[#E6E5E1]">
+                      <input
+                        type="checkbox"
+                        data-testid="toggle-group-workspaces-checkbox"
+                        checked={effectiveGroupIntoFolders}
+                        onChange={(e) => setGroupWorkspacesIntoFolders(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-[#2383E2]"
+                      />
+                      <span>
+                        Organize each Notion workspace inside its own top-level Folio folder page
+                      </span>
+                    </span>
+                    <span className="font-mono text-[10.5px] tabular-nums text-[#757470] dark:text-[#9B9A97]">
+                      {effectiveGroupIntoFolders ? 'Folder per workspace' : 'Flat root pages'}
+                    </span>
+                  </label>
+
+                  {/* Multi-Workspace Selector (>= 2 workspaces) OR Single-Workspace Root Selector */}
+                  {notionPlan.workspaceCount > 1 ? (
+                    <div
+                      data-testid="notion-multi-workspace-selector"
+                      className="space-y-2 rounded-xl border border-black/[0.07] bg-white p-3 dark:border-white/[0.08] dark:bg-[#232322]"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
                         <span className="font-medium text-[#37352F] dark:text-[#E6E5E1]">
-                          Workspace Scope ({selectedRootIds === null ? 'Entire workspace' : `${selectedRootIds.length} root section(s)`})
+                          Staged Notion Workspaces ({notionPlan.selectedWorkspaceCount} of{' '}
+                          {notionPlan.workspaceCount} included)
                         </span>
-                        {selectedRootIds !== null && (
+                        <div className="flex items-center gap-3">
                           <button
                             type="button"
-                            onClick={() => setSelectedRootIds(null)}
-                            className="text-[11px] font-medium text-[#2383E2] hover:underline dark:text-[#68B5F8]"
+                            onClick={() => setSelectedWorkspaceKeys(null)}
+                            className="text-[11px] font-medium text-[#2383E2] whitespace-nowrap shrink-0 hover:underline dark:text-[#68B5F8]"
                           >
-                            Select entire workspace
+                            Select all ({notionPlan.workspaceCount})
                           </button>
-                        )}
+                          <button
+                            type="button"
+                            onClick={() => setSelectedWorkspaceKeys([])}
+                            className="text-[11px] font-medium text-[#757470] whitespace-nowrap shrink-0 hover:underline dark:text-[#9B9A97]"
+                          >
+                            Deselect all
+                          </button>
+                        </div>
                       </div>
 
-                      <div className="max-h-40 space-y-1 overflow-y-auto pr-1">
-                        {notionPlan.rootItems.map((root) => {
-                          const allIds = notionPlan.rootItems.map((r) => r.sourceId);
-                          const isChecked =
-                            selectedRootIds === null || selectedRootIds.includes(root.sourceId);
+                      {notionPlan.workspaceCount > 6 && (
+                        <div className="relative">
+                          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#787774]" />
+                          <input
+                            type="search"
+                            value={workspaceSearchQuery}
+                            onChange={(e) => setWorkspaceSearchQuery(e.target.value)}
+                            aria-label="Filter staged Notion workspaces"
+                            placeholder={`Filter ${notionPlan.workspaceCount} Notion workspaces by name…`}
+                            className="h-8 w-full rounded-lg border border-black/[0.09] bg-[#F9F9F8] pl-8 pr-2.5 text-xs text-[#2C2B28] outline-none focus:border-[#2383E2] dark:border-white/[0.1] dark:bg-[#1B1B1A] dark:text-[#E6E5E1]"
+                          />
+                        </div>
+                      )}
+
+                      <div className="max-h-48 space-y-1 overflow-y-auto pr-1">
+                        {filteredWorkspaceSummaries.map((ws) => {
+                          const allKeys = notionPlan.workspaceSummaries.map(
+                            (item) => item.workspaceKey
+                          );
                           return (
                             <label
-                              key={root.sourceId}
+                              key={ws.workspaceKey}
                               className="flex cursor-pointer items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-xs hover:bg-black/[0.035] dark:hover:bg-white/[0.05]"
                             >
                               <span className="flex min-w-0 items-center gap-2">
                                 <input
                                   type="checkbox"
-                                  checked={isChecked}
-                                  onChange={() => toggleRootSelection(root.sourceId, allIds)}
+                                  checked={ws.selected}
+                                  onChange={() =>
+                                    toggleWorkspaceSelection(ws.workspaceKey, allKeys)
+                                  }
                                   className="h-3.5 w-3.5 accent-[#2383E2]"
                                 />
                                 <span className="truncate font-medium text-[#2C2B28] dark:text-[#F1F1EF]">
-                                  {root.icon} {root.title}
+                                  {ws.workspaceIcon} {ws.workspaceName}
                                 </span>
                               </span>
                               <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[#757470] dark:text-[#9B9A97]">
-                                {root.kind === 'database'
-                                  ? `${root.rowCount} rows`
-                                  : `${root.descendantCount} subpages`}
-                                {root.alreadyImported ? ' · imported' : ''}
+                                {ws.pageCount} pages · {ws.databaseCount} dbs · {ws.rowCount} rows
+                                {ws.alreadyImported ? ' · imported' : ''}
                               </span>
                             </label>
                           );
                         })}
+                        {filteredWorkspaceSummaries.length === 0 && (
+                          <div className="py-3 text-center text-xs text-[#787774]">
+                            No workspaces match &ldquo;{workspaceSearchQuery}&rdquo;.
+                          </div>
+                        )}
                       </div>
                     </div>
+                  ) : (
+                    notionPlan.rootItems.length > 0 && (
+                      <div className="space-y-1.5 rounded-xl border border-black/[0.07] bg-white p-3 dark:border-white/[0.08] dark:bg-[#232322]">
+                        <div className="flex items-center justify-between text-[11.5px]">
+                          <span className="font-medium text-[#37352F] dark:text-[#E6E5E1]">
+                            Workspace Scope (
+                            {selectedRootIds === null
+                              ? 'Entire workspace'
+                              : `${selectedRootIds.length} root section(s)`}
+                            )
+                          </span>
+                          {selectedRootIds !== null && (
+                            <button
+                              type="button"
+                              onClick={() => setSelectedRootIds(null)}
+                              className="text-[11px] font-medium text-[#2383E2] whitespace-nowrap shrink-0 hover:underline dark:text-[#68B5F8]"
+                            >
+                              Select entire workspace
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="max-h-40 space-y-1 overflow-y-auto pr-1">
+                          {notionPlan.rootItems.map((root) => {
+                            const allIds = notionPlan.rootItems.map((r) => r.sourceId);
+                            const isChecked =
+                              selectedRootIds === null ||
+                              selectedRootIds.includes(root.sourceId);
+                            return (
+                              <label
+                                key={root.sourceId}
+                                className="flex cursor-pointer items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-xs hover:bg-black/[0.035] dark:hover:bg-white/[0.05]"
+                              >
+                                <span className="flex min-w-0 items-center gap-2">
+                                  <input
+                                    type="checkbox"
+                                    checked={isChecked}
+                                    onChange={() => toggleRootSelection(root.sourceId, allIds)}
+                                    className="h-3.5 w-3.5 accent-[#2383E2]"
+                                  />
+                                  <span className="truncate font-medium text-[#2C2B28] dark:text-[#F1F1EF]">
+                                    {root.icon} {root.title}
+                                  </span>
+                                </span>
+                                <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[#757470] dark:text-[#9B9A97]">
+                                  {root.kind === 'database'
+                                    ? `${root.rowCount} rows`
+                                    : `${root.descendantCount} subpages`}
+                                  {root.alreadyImported ? ' · imported' : ''}
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )
                   )}
 
                   {/* Guardrail & Adaptation Ledger */}
@@ -835,7 +1202,7 @@ export function NotionObsidianImportModal({
                           data-testid="notion-guardrail-notices"
                           className="mt-2 max-h-36 space-y-1.5 overflow-y-auto text-[11.5px] text-[#5A5852] dark:text-[#B8B7B2]"
                         >
-                          {notionPlan.guardrailNotices.map((notice) => (
+                          {notionPlan.guardrailNotices.slice(0, 120).map((notice) => (
                             <li
                               key={notice.id}
                               className="flex items-start justify-between gap-2 rounded-lg bg-[#F7F7F5] px-2.5 py-1.5 dark:bg-[#1B1B1A]"
@@ -860,7 +1227,7 @@ export function NotionObsidianImportModal({
             </>
           ) : (
             <>
-              {/* Dropzone for .md / .csv / .json */}
+              {/* Dropzone for .md / .csv / .json & Folder Exports */}
               <div
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -882,7 +1249,9 @@ export function NotionObsidianImportModal({
               >
                 <Upload className="h-6 w-6 text-[#787774]" />
                 <p className="mt-2 text-xs font-medium text-[#37352F] dark:text-[#E6E5E1]">
-                  Drop Notion <code className="font-mono">.md</code> / <code className="font-mono">.csv</code> / <code className="font-mono">.json</code> exports or Obsidian vault notes here
+                  Drop up to 2,500 Notion <code className="font-mono">.md</code> /{' '}
+                  <code className="font-mono">.csv</code> / <code className="font-mono">.json</code>{' '}
+                  workspace exports or Obsidian vault folders
                 </p>
                 <p className="mt-0.5 text-[11px] text-[#787774]">
                   Strips Notion 32-char UUIDs, parses YAML frontmatter tags &amp; callouts, and converts CSVs into live encrypted Databases.
@@ -893,7 +1262,15 @@ export function NotionObsidianImportModal({
                     onClick={() => fileInputRef.current?.click()}
                     className="rounded-xl bg-[#37352F] px-3 py-1.5 text-xs font-medium text-white whitespace-nowrap shrink-0 hover:bg-[#262520] dark:bg-[#E6E5E1] dark:text-[#191919]"
                   >
-                    Choose .md / .csv Files
+                    Choose .md / .csv / .json Files
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => folderInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-black/[0.12] bg-white px-3 py-1.5 text-xs font-medium text-[#37352F] whitespace-nowrap shrink-0 hover:bg-black/[0.04] dark:border-white/[0.14] dark:bg-[#252524] dark:text-[#E6E5E1]"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5 text-[#2383E2]" />
+                    Choose Export Folder
                   </button>
                   <button
                     type="button"
@@ -921,6 +1298,17 @@ export function NotionObsidianImportModal({
                   type="file"
                   accept=".md,.markdown,.csv,.txt,.json"
                   multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files) void ingestFiles(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+                <input
+                  ref={folderInputRef}
+                  type="file"
+                  multiple
+                  {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
                   className="hidden"
                   onChange={(e) => {
                     if (e.target.files) void ingestFiles(e.target.files);
@@ -1035,7 +1423,7 @@ export function NotionObsidianImportModal({
                       Clear all
                     </button>
                   </div>
-                  <div className="space-y-1.5">
+                  <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
                     {stagedDocs.map((doc, idx) => (
                       <div
                         key={`${doc.title}-${idx}`}
@@ -1069,7 +1457,7 @@ export function NotionObsidianImportModal({
         {/* Footer */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-black/[0.08] bg-[#FBFBFA] px-5 py-3 dark:border-white/[0.08] dark:bg-[#1A1A19]">
           <span className="text-[11px] text-[#757470] dark:text-[#9B9A97]">
-            Single-step Undo checkpoint · AES-256-GCM encrypted before vault sync
+            Single-step Undo checkpoint · Batched AES-256-GCM vault sync
           </span>
           <div className="flex items-center gap-2">
             <button

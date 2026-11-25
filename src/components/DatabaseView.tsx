@@ -8,24 +8,32 @@ import {
   ArrowUpDown,
   BarChart3,
   Calculator,
+  Calendar,
   CalendarRange,
   ChevronDown,
+  ChevronRight,
   ChevronsRight,
   Columns2,
   Columns3,
   Copy,
   Eye,
   EyeOff,
+  FileSpreadsheet,
   Filter,
+  GitBranch,
   Globe,
   GripVertical,
   LayoutGrid,
   Link2,
   List as ListIcon,
+  Lock,
+  Mail,
   Maximize2,
   MessageSquare,
   MoreHorizontal,
   PanelRight,
+  Paperclip,
+  Phone,
   Pin,
   Plus,
   RefreshCw,
@@ -35,6 +43,7 @@ import {
   Star,
   Table2,
   Trash2,
+  Unlock,
   Upload,
   WrapText,
   Zap,
@@ -44,9 +53,11 @@ import type {
   ColumnCalculationType,
   DatabaseAutomationRule,
   DatabaseCanvasConfig,
+  DatabaseFormConfig,
   DatabaseProperty,
   DatabasePropertyType,
   DatabaseRow,
+  DatabaseRowTemplate,
   DatabaseSnapshotRecord,
   DatabaseViewType,
   NotionDatabase,
@@ -69,6 +80,16 @@ import {
 import { formatCanvasValue, generateDefaultCanvasConfig } from '../lib/dataCanvas';
 import { DatabaseCanvasView } from './DatabaseCanvasView';
 import { CategorySelectPopover } from './CategorySelectPopover';
+import {
+  DatabaseCalendarView,
+  DatabaseFormView,
+  DatabaseTemplatesMenu,
+} from './DatabaseCalendarAndFormViews';
+import {
+  computeTimelineDependencies,
+  flattenHierarchicalRows,
+  isSafeHttpUrl,
+} from '../lib/notionParity';
 import {
   CATEGORY_COLOR_THEMES,
   computeColumnCalculation,
@@ -93,13 +114,27 @@ interface DatabaseViewProps {
   allPages?: Record<string, NotionPage>;
   readOnly?: boolean;
   authorName?: string;
-  onAddRow: (initialProps?: Record<string, PropertyValue>) => string;
+  onAddRow: (
+    initialProps?: Record<string, PropertyValue>,
+    options?: { parentRowId?: string | null; template?: DatabaseRowTemplate }
+  ) => string;
   onUpdateRow: (rowId: string, propId: string, value: PropertyValue) => void;
   onDeleteRow: (rowId: string) => void;
   onDuplicateRow?: (rowId: string) => string | void;
   onUpdateRowMeta?: (
     rowId: string,
-    patch: Partial<Pick<DatabaseRow, 'isFavorite' | 'icon' | 'notes' | 'comments' | 'cover'>>
+    patch: Partial<
+      Pick<
+        DatabaseRow,
+        | 'isFavorite'
+        | 'icon'
+        | 'notes'
+        | 'comments'
+        | 'cover'
+        | 'parentRowId'
+        | 'blockedByRowIds'
+      >
+    >
   ) => void;
   onAddProperty: (prop: Omit<DatabaseProperty, 'id'>) => void;
   onUpdateProperty?: (propId: string, patch: Partial<Omit<DatabaseProperty, 'id'>>) => void;
@@ -121,6 +156,11 @@ interface DatabaseViewProps {
         | 'automations'
         | 'savedViews'
         | 'activeViewId'
+        | 'templates'
+        | 'formConfig'
+        | 'syncSource'
+        | 'schemaLocked'
+        | 'nextUniqueIdSeq'
       >
     >
   ) => void;
@@ -145,7 +185,7 @@ const STATUS_DOT_TEXT: Record<string, string> = {
 const ROW_ICON_CYCLE = ['📄', '📋', '⚡', '🧭', '🗂️', '📌', '🧪'];
 
 function getPropertyGlyph(type: DatabasePropertyType, name?: string): string {
-  if (name === 'Ref') return '№';
+  if (name === 'Ref' || type === 'unique_id') return '№';
   switch (type) {
     case 'title':
       return 'Aa';
@@ -153,15 +193,26 @@ function getPropertyGlyph(type: DatabasePropertyType, name?: string): string {
       return '☑';
     case 'select':
     case 'status':
+    case 'multi_select':
       return '▾';
     case 'date':
       return '📅';
+    case 'created_time':
+      return '🕒';
+    case 'last_edited_time':
+      return '⏱';
     case 'number':
     case 'rollup':
       return '#';
     case 'url':
     case 'relation':
       return '🔗';
+    case 'files':
+      return '📎';
+    case 'email':
+      return '@';
+    case 'phone':
+      return '☎';
     case 'formula':
       return 'Σ';
     default:
@@ -228,7 +279,10 @@ export function DatabaseView({
   const [newColType, setNewColType] = useState<DatabaseProperty['type']>('select');
   const [newColFormula, setNewColFormula] = useState('if(Done, 100, 0)');
   const [newColRelTarget, setNewColRelTarget] = useState<string>('');
+  const [newColTwoWay, setNewColTwoWay] = useState<boolean>(true);
+  const [newColPrefix, setNewColPrefix] = useState<string>('ID');
   const [newColRollupAgg, setNewColRollupAgg] = useState<RollupAggregationType>('sum');
+  const [collapsedParentIds, setCollapsedParentIds] = useState<Record<string, boolean>>({});
   const [tableScrollTop, setTableScrollTop] = useState(0);
   const [dragRowId, setDragRowId] = useState<string | null>(null);
   const [showAutomations, setShowAutomations] = useState(false);
@@ -240,6 +294,8 @@ export function DatabaseView({
   const [csvNotice, setCsvNotice] = useState<string | null>(null);
   const [showLayoutMenu, setShowLayoutMenu] = useState(false);
   const [showToolsMenu, setShowToolsMenu] = useState(false);
+
+  const schemaLocked = readOnly || Boolean(database.schemaLocked);
 
   // Column header property menu state
   const [colMenuState, setColMenuState] = useState<{
@@ -434,6 +490,26 @@ export function DatabaseView({
     ]
   );
 
+  const collapsedSet = useMemo(
+    () =>
+      new Set(
+        Object.entries(collapsedParentIds)
+          .filter(([, isCol]) => isCol)
+          .map(([id]) => id)
+      ),
+    [collapsedParentIds]
+  );
+
+  const hierarchicalTableItems = useMemo(
+    () => flattenHierarchicalRows(filteredRows, collapsedSet),
+    [collapsedSet, filteredRows]
+  );
+
+  const subItemMetaById = useMemo(
+    () => new Map(hierarchicalTableItems.map((item) => [item.row.id, item])),
+    [hierarchicalTableItems]
+  );
+
   const dateProp = useMemo(
     () => database.properties.find((p) => p.type === 'date') ?? null,
     [database.properties]
@@ -497,7 +573,7 @@ export function DatabaseView({
 
   const handleCreateProperty = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newColName.trim()) return;
+    if (schemaLocked || !newColName.trim()) return;
     const defaultRelPageId =
       newColRelTarget ||
       databasePages.find((p) => p.database?.id !== database.id)?.id ||
@@ -516,6 +592,9 @@ export function DatabaseView({
       type: newColType,
       formula: newColType === 'formula' ? newColFormula.trim() || '0' : undefined,
       relationDatabasePageId: newColType === 'relation' ? defaultRelPageId : undefined,
+      twoWayRelation: newColType === 'relation' ? newColTwoWay : undefined,
+      uniqueIdPrefix:
+        newColType === 'unique_id' ? newColPrefix.trim().toUpperCase() || 'ID' : undefined,
       rollupRelationPropId: newColType === 'rollup' ? firstRelCol?.id : undefined,
       rollupTargetPropId: newColType === 'rollup' ? defaultRollupTargetProp?.id : undefined,
       rollupAggregation: newColType === 'rollup' ? newColRollupAgg : undefined,
@@ -536,13 +615,15 @@ export function DatabaseView({
             }
           : undefined,
       options:
-        newColType === 'select' || newColType === 'status'
+        newColType === 'select' || newColType === 'status' || newColType === 'multi_select'
           ? ['Option A', 'Option B', 'Option C']
           : undefined,
       width:
         newColType === 'formula' || newColType === 'relation' || newColType === 'button'
           ? 160
-          : 130,
+          : newColType === 'unique_id'
+            ? 110
+            : 130,
     });
     setNewColName('');
     setNewColFormula('if(Done, 100, 0)');
@@ -778,6 +859,159 @@ export function DatabaseView({
       );
     }
 
+    if (prop.type === 'unique_id') {
+      const idStr = String(val ?? '').trim();
+      return (
+        <span
+          data-testid={`db-unique-id-${row.id}-${prop.id}`}
+          className="font-mono text-[12px] font-medium tabular-nums text-[#5A5852] dark:text-[#C8C7C3]"
+        >
+          {idStr || '—'}
+        </span>
+      );
+    }
+
+    if (prop.type === 'created_time' || prop.type === 'last_edited_time') {
+      const fallbackTs = prop.type === 'created_time' ? row.createdAt : row.updatedAt;
+      const isoFallback = fallbackTs ? new Date(fallbackTs).toISOString().slice(0, 10) : '';
+      const rawTime = String(val ?? '').trim() || isoFallback;
+      return (
+        <span className="font-mono text-[12px] tabular-nums text-[#787774] dark:text-[#9B9A97]">
+          {formatReadableDate(rawTime) || rawTime || '—'}
+        </span>
+      );
+    }
+
+    if (prop.type === 'email') {
+      const emailStr = String(val ?? '').trim();
+      if (readOnly) {
+        return emailStr ? (
+          <a
+            href={`mailto:${emailStr}`}
+            className="inline-flex items-center gap-1 text-[12.5px] text-[#2383E2] hover:underline dark:text-[#7EB9F0]"
+          >
+            <Mail className="h-3 w-3 shrink-0 opacity-75" />
+            <span className="truncate">{emailStr}</span>
+          </a>
+        ) : (
+          <span className="text-[#9B9A97]">{inSidePeek ? 'Empty' : '—'}</span>
+        );
+      }
+      return (
+        <div className="flex items-center gap-1.5">
+          {emailStr && (
+            <a
+              href={`mailto:${emailStr}`}
+              aria-label={`Email ${emailStr}`}
+              className="shrink-0 text-[#2383E2] hover:opacity-80 dark:text-[#7EB9F0]"
+            >
+              <Mail className="h-3 w-3" />
+            </a>
+          )}
+          <input
+            type="email"
+            aria-label={`${prop.name} for ${String(row.properties[titleProp?.id] ?? row.id)}`}
+            value={String(val ?? '')}
+            placeholder={inSidePeek ? 'name@company.com' : ''}
+            onChange={(e) => onUpdateRow(row.id, prop.id, e.target.value)}
+            className="w-full bg-transparent text-[12.5px] text-[#37352F] outline-none placeholder:text-[#9B9A97] dark:text-[#E6E5E1]"
+          />
+        </div>
+      );
+    }
+
+    if (prop.type === 'phone') {
+      const phoneStr = String(val ?? '').trim();
+      if (readOnly) {
+        return phoneStr ? (
+          <a
+            href={`tel:${phoneStr}`}
+            className="inline-flex items-center gap-1 font-mono text-[12px] tabular-nums text-[#2383E2] hover:underline dark:text-[#7EB9F0]"
+          >
+            <Phone className="h-3 w-3 shrink-0 opacity-75" />
+            <span>{phoneStr}</span>
+          </a>
+        ) : (
+          <span className="text-[#9B9A97]">{inSidePeek ? 'Empty' : '—'}</span>
+        );
+      }
+      return (
+        <div className="flex items-center gap-1.5">
+          {phoneStr && (
+            <a
+              href={`tel:${phoneStr}`}
+              aria-label={`Call ${phoneStr}`}
+              className="shrink-0 text-[#2383E2] hover:opacity-80 dark:text-[#7EB9F0]"
+            >
+              <Phone className="h-3 w-3" />
+            </a>
+          )}
+          <input
+            type="tel"
+            aria-label={`${prop.name} for ${String(row.properties[titleProp?.id] ?? row.id)}`}
+            value={String(val ?? '')}
+            placeholder={inSidePeek ? '+1 (555) 010-0100' : ''}
+            onChange={(e) => onUpdateRow(row.id, prop.id, e.target.value)}
+            className="w-full bg-transparent font-mono text-[12px] tabular-nums text-[#37352F] outline-none placeholder:text-[#9B9A97] dark:text-[#E6E5E1]"
+          />
+        </div>
+      );
+    }
+
+    if (prop.type === 'files') {
+      const fileUrls = Array.isArray(val)
+        ? val.map((item) => String(item).trim()).filter(Boolean)
+        : String(val ?? '')
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+      return (
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          {fileUrls.map((u, idx) => {
+            const label = u.split('/').pop() || u;
+            const safe = isSafeHttpUrl(u);
+            return (
+              <React.Fragment key={`${u}-${idx}`}>
+                {idx > 0 && <span aria-hidden="true" className="text-[#9B9A97]">·</span>}
+                {safe ? (
+                  <a
+                    href={u}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-[#2383E2] hover:underline dark:text-[#7EB9F0]"
+                  >
+                    <Paperclip className="h-3 w-3 shrink-0 opacity-75" />
+                    <span className="max-w-[120px] truncate">{label}</span>
+                  </a>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-[#5A5852] dark:text-[#C8C7C3]">
+                    <Paperclip className="h-3 w-3 shrink-0 opacity-65" />
+                    <span className="max-w-[120px] truncate">{label}</span>
+                  </span>
+                )}
+              </React.Fragment>
+            );
+          })}
+          {!readOnly && (
+            <input
+              type="text"
+              aria-label={`${prop.name} URLs for ${String(row.properties[titleProp?.id] ?? row.id)}`}
+              value={fileUrls.join(', ')}
+              placeholder={fileUrls.length === 0 ? (inSidePeek ? 'https://... file URL' : '') : ''}
+              onChange={(e) => {
+                const nextList = e.target.value
+                  .split(',')
+                  .map((s) => s.trim())
+                  .filter(Boolean);
+                onUpdateRow(row.id, prop.id, nextList);
+              }}
+              className="min-w-[80px] flex-1 bg-transparent text-[12px] text-[#5A5852] outline-none placeholder:text-[#9B9A97] dark:text-[#C8C7C3]"
+            />
+          )}
+        </div>
+      );
+    }
+
     const strVal = String(val ?? '');
 
     if (inSidePeek) {
@@ -804,10 +1038,39 @@ export function DatabaseView({
     if (prop.type === 'title') {
       const isRowOpen = peekRowId === row.id;
       const isChecked = Boolean(selectedRowIds[row.id]);
+      const subMeta = subItemMetaById.get(row.id);
+      const depth = subMeta?.depth ?? 0;
+      const hasChildren = Boolean(subMeta?.hasChildren);
+      const isCollapsed = Boolean(subMeta?.isCollapsed);
       return (
-        <div className="flex items-center gap-1.5">
+        <div
+          className="flex items-center gap-1.5"
+          style={depth > 0 ? { paddingLeft: `${depth * 18}px` } : undefined}
+        >
+          {hasChildren && (
+            <button
+              type="button"
+              data-testid={`db-subitem-toggle-${row.id}`}
+              aria-expanded={!isCollapsed}
+              aria-label={`${isCollapsed ? 'Expand' : 'Collapse'} sub-items for ${strVal || 'item'}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                setCollapsedParentIds((prev) => ({
+                  ...prev,
+                  [row.id]: !prev[row.id],
+                }));
+              }}
+              className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+            >
+              {isCollapsed ? (
+                <ChevronRight className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" />
+              )}
+            </button>
+          )}
           {!readOnly && (
-            <div className="hidden shrink-0 items-center gap-0.5 text-[#9B9A97] group-hover:flex">
+            <div className="flex shrink-0 items-center gap-0.5 text-[#9B9A97] opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
               <button
                 type="button"
                 aria-label={`Insert row below ${strVal || 'item'}`}
@@ -865,6 +1128,12 @@ export function DatabaseView({
                 prop.wrap ? '' : 'truncate'
               }`}
             />
+          )}
+
+          {hasChildren && (
+            <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[#787774] dark:text-[#9B9A97]">
+              {subMeta?.childCount}
+            </span>
           )}
 
           <button
@@ -934,16 +1203,16 @@ export function DatabaseView({
                 type="text"
                 aria-label="Property name"
                 data-testid="db-col-rename-input"
-                disabled={readOnly}
+                disabled={schemaLocked}
                 value={activeColProp.name}
                 onChange={(e) =>
                   onUpdateProperty?.(activeColProp.id, { name: e.target.value })
                 }
-                className="h-6 min-w-0 flex-1 rounded border border-black/[0.1] bg-[#F7F7F5] px-2 text-[12px] font-medium text-[#37352F] outline-none focus:border-[#2383E2] dark:border-white/[0.12] dark:bg-[#1F1F1F] dark:text-[#F1F1EF]"
+                className="h-6 min-w-0 flex-1 rounded border border-black/[0.1] bg-[#F7F7F5] px-2 text-[12px] font-medium text-[#37352F] outline-none focus:border-[#2383E2] disabled:opacity-60 dark:border-white/[0.12] dark:bg-[#1F1F1F] dark:text-[#F1F1EF]"
               />
             </div>
 
-            {activeColProp.type !== 'title' && !readOnly && (
+            {activeColProp.type !== 'title' && !schemaLocked && (
               <>
                 <button
                   type="button"
@@ -974,6 +1243,10 @@ export function DatabaseView({
                         { id: 'number', label: 'Number' },
                         { id: 'date', label: 'Date' },
                         { id: 'checkbox', label: 'Checkbox' },
+                        { id: 'email', label: 'Email' },
+                        { id: 'phone', label: 'Phone' },
+                        { id: 'files', label: 'Files & Media' },
+                        { id: 'unique_id', label: 'Unique ID' },
                       ] as const
                     ).map((t) => (
                       <button
@@ -1151,7 +1424,7 @@ export function DatabaseView({
               {activeColProp.wrap && <span className="text-[#2383E2]">✓</span>}
             </button>
 
-            {!readOnly && (
+            {!schemaLocked && (
               <>
                 <div className="my-1 border-t border-black/[0.07] dark:border-white/[0.08]" />
 
@@ -1293,6 +1566,24 @@ export function DatabaseView({
               ? []
               : [
                   {
+                    id: 'subitem',
+                    label: 'Add sub-item',
+                    icon: <GitBranch className="h-3.5 w-3.5" />,
+                    danger: false,
+                    onSelect: () => {
+                      const subId = onAddRow(
+                        titleProp ? { [titleProp.id]: 'New sub-item' } : undefined,
+                        { parentRowId: activeMenuRow.id }
+                      );
+                      setCollapsedParentIds((prev) => ({
+                        ...prev,
+                        [activeMenuRow.id]: false,
+                      }));
+                      setPeekRowId(subId);
+                      setRowMenuState(null);
+                    },
+                  },
+                  {
                     id: 'dup',
                     label: 'Duplicate',
                     icon: <Copy className="h-3.5 w-3.5" />,
@@ -1417,6 +1708,10 @@ export function DatabaseView({
                       <ListIcon className="h-3.5 w-3.5" />
                     ) : sv.layout === 'gallery' ? (
                       <LayoutGrid className="h-3.5 w-3.5" />
+                    ) : sv.layout === 'calendar' ? (
+                      <Calendar className="h-3.5 w-3.5" />
+                    ) : sv.layout === 'form' ? (
+                      <FileSpreadsheet className="h-3.5 w-3.5" />
                     ) : sv.layout === 'timeline' ? (
                       <CalendarRange className="h-3.5 w-3.5" />
                     ) : sv.layout === 'canvas' ? (
@@ -1451,7 +1746,7 @@ export function DatabaseView({
                   );
                 })}
 
-                {!readOnly && onUpdateDatabaseMeta && (
+                {!schemaLocked && onUpdateDatabaseMeta && (
                   <button
                     type="button"
                     data-testid="db-add-saved-view-btn"
@@ -1466,6 +1761,28 @@ export function DatabaseView({
                   </button>
                 )}
               </div>
+
+              {(database.syncSource || database.schemaLocked) && (
+                <div className="flex items-center gap-1.5 pl-1 text-[11.5px] text-[#787774] dark:text-[#9B9A97]">
+                  {database.syncSource && (
+                    <span data-testid="db-sync-source-label" className="whitespace-nowrap">
+                      Synced · {database.syncSource.sourceLabel}
+                    </span>
+                  )}
+                  {database.syncSource && database.schemaLocked && (
+                    <span aria-hidden="true">·</span>
+                  )}
+                  {database.schemaLocked && (
+                    <span
+                      data-testid="db-schema-locked-indicator"
+                      className="inline-flex items-center gap-1 whitespace-nowrap text-amber-700 dark:text-amber-400"
+                    >
+                      <Lock className="h-3 w-3" />
+                      <span>Schema locked</span>
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* RIGHT SIDE: Layout Switcher + Grouped Search·Filter·Sort Island + ··· Tools Menu + Soft New CTA */}
@@ -1489,6 +1806,10 @@ export function DatabaseView({
                     <ListIcon className="h-3.5 w-3.5 opacity-80" />
                   ) : view === 'gallery' ? (
                     <LayoutGrid className="h-3.5 w-3.5 opacity-80" />
+                  ) : view === 'calendar' ? (
+                    <Calendar className="h-3.5 w-3.5 opacity-80" />
+                  ) : view === 'form' ? (
+                    <FileSpreadsheet className="h-3.5 w-3.5 opacity-80" />
                   ) : view === 'timeline' ? (
                     <CalendarRange className="h-3.5 w-3.5 opacity-80" />
                   ) : view === 'canvas' ? (
@@ -1521,6 +1842,10 @@ export function DatabaseView({
                           <ListIcon className="h-4 w-4 shrink-0 opacity-80" />
                         ) : opt.id === 'gallery' ? (
                           <LayoutGrid className="h-4 w-4 shrink-0 opacity-80" />
+                        ) : opt.id === 'calendar' ? (
+                          <Calendar className="h-4 w-4 shrink-0 opacity-80" />
+                        ) : opt.id === 'form' ? (
+                          <FileSpreadsheet className="h-4 w-4 shrink-0 opacity-80" />
                         ) : opt.id === 'timeline' ? (
                           <CalendarRange className="h-4 w-4 shrink-0 opacity-80" />
                         ) : opt.id === 'canvas' ? (
@@ -1755,6 +2080,28 @@ export function DatabaseView({
                         </button>
                       )}
 
+                      {!readOnly && onUpdateDatabaseMeta && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          data-testid="db-toggle-schema-lock-btn"
+                          onClick={() => {
+                            const nextLocked = !database.schemaLocked;
+                            onUpdateDatabaseMeta({ schemaLocked: nextLocked });
+                            if (nextLocked) setShowAddCol(false);
+                            setShowToolsMenu(false);
+                          }}
+                          className="flex h-8.5 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+                        >
+                          {database.schemaLocked ? (
+                            <Unlock className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                          ) : (
+                            <Lock className="h-3.5 w-3.5 text-[#787774]" />
+                          )}
+                          <span>{database.schemaLocked ? 'Unlock schema' : 'Lock schema'}</span>
+                        </button>
+                      )}
+
                       {!readOnly && onBulkGenerateRows && (
                         <>
                           <div className="my-1 border-t border-black/[0.06] dark:border-white/[0.08]" />
@@ -1781,19 +2128,35 @@ export function DatabaseView({
                 </div>
               )}
 
-              {/* GROUP 4: Primary Soft New Button */}
+              {/* GROUP 4: Primary Split New | ▾ Templates Menu */}
               {!readOnly && (
-                <button
-                  type="button"
-                  onClick={() => {
+                <DatabaseTemplatesMenu
+                  database={database}
+                  onAddBlankRow={() => {
                     const id = onAddRow();
                     setPeekRowId(id);
                   }}
-                  className="inline-flex h-8 items-center gap-1 rounded-xl bg-[#2383E2] px-3 text-[12.5px] font-medium text-white whitespace-nowrap shrink-0 shadow-2xs transition-colors hover:bg-[#1B70C5]"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>New</span>
-                </button>
+                  onAddFromTemplate={(tpl) => {
+                    const initProps: Record<string, PropertyValue> = {
+                      ...(tpl.defaultProperties ?? {}),
+                    };
+                    if (titleProp && initProps.title && !initProps[titleProp.id]) {
+                      initProps[titleProp.id] = initProps.title;
+                    } else if (titleProp && !initProps[titleProp.id] && tpl.name) {
+                      initProps[titleProp.id] = tpl.name;
+                    }
+                    const id = onAddRow(initProps, { template: tpl });
+                    setPeekRowId(id);
+                  }}
+                  onSaveNewTemplate={
+                    !schemaLocked && onUpdateDatabaseMeta
+                      ? (tpl) =>
+                          onUpdateDatabaseMeta({
+                            templates: [...(database.templates ?? []), tpl],
+                          })
+                      : undefined
+                  }
+                />
               )}
             </div>
           </div>
@@ -2396,10 +2759,11 @@ export function DatabaseView({
 
           {/* VIEW 1 & SPLIT: TABLE + OPTIONAL LIVE DATA CANVAS */}
           {(view === 'table' || view === 'split') && (() => {
+            const orderedTableRows = hierarchicalTableItems.map((item) => item.row);
             const virtualWin =
-              filteredRows.length > 80
+              orderedTableRows.length > 80
                 ? computeVirtualWindow({
-                    totalCount: filteredRows.length,
+                    totalCount: orderedTableRows.length,
                     scrollTop: tableScrollTop,
                     viewportHeight: 600,
                     rowHeight: 40,
@@ -2407,8 +2771,8 @@ export function DatabaseView({
                   })
                 : null;
             const visibleRows = virtualWin
-              ? filteredRows.slice(virtualWin.startIndex, virtualWin.endIndex)
-              : filteredRows;
+              ? orderedTableRows.slice(virtualWin.startIndex, virtualWin.endIndex)
+              : orderedTableRows;
 
             return (
               <div className={view === 'split' ? 'grid grid-cols-1 gap-5 xl:grid-cols-12' : ''}>
@@ -2459,9 +2823,10 @@ export function DatabaseView({
                               );
                             })}
                             <th className="w-12 px-2 py-1.5 text-right">
-                              {!readOnly && (
+                              {!schemaLocked && (
                                 <button
                                   type="button"
+                                  data-testid="db-add-column-btn"
                                   onClick={() => setShowAddCol((v) => !v)}
                                   aria-label="Add property column"
                                   className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-xs text-[#787774] hover:bg-black/[0.06] hover:text-[#37352F] dark:hover:bg-white/[0.08] dark:hover:text-white"
@@ -2591,7 +2956,7 @@ export function DatabaseView({
                       </table>
                     </div>
 
-                    {showAddCol && (
+                    {showAddCol && !schemaLocked && (
                       <form
                         onSubmit={handleCreateProperty}
                         className="flex flex-wrap items-center gap-2 border-t border-black/[0.07] bg-[#FBFBFA] px-3 py-2 dark:border-white/[0.08] dark:bg-[#202020]"
@@ -2612,29 +2977,58 @@ export function DatabaseView({
                           className="h-7 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#252525] dark:text-white"
                         >
                           <option value="select">Select</option>
+                          <option value="status">Status</option>
                           <option value="person">Text / Person</option>
                           <option value="number">Number</option>
                           <option value="date">Date</option>
                           <option value="checkbox">Checkbox</option>
+                          <option value="unique_id">Unique ID (Auto #)</option>
+                          <option value="email">Email</option>
+                          <option value="phone">Phone</option>
+                          <option value="files">Files & Media</option>
+                          <option value="created_time">Created Time</option>
+                          <option value="last_edited_time">Last Edited Time</option>
                           <option value="relation">Relation (Cross-DB)</option>
                           <option value="rollup">Rollup</option>
                           <option value="button">Action Button</option>
                           <option value="formula">Formula (fx)</option>
                         </select>
+                        {newColType === 'unique_id' && (
+                          <input
+                            type="text"
+                            aria-label="Unique ID prefix"
+                            data-testid="new-column-prefix-input"
+                            value={newColPrefix}
+                            onChange={(e) => setNewColPrefix(e.target.value)}
+                            placeholder="Prefix (e.g. RFC)"
+                            className="h-7 w-28 rounded border border-black/[0.12] bg-white px-2 font-mono text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#252525] dark:text-white"
+                          />
+                        )}
                         {newColType === 'relation' && databasePages.length > 0 && (
-                          <select
-                            aria-label="Target database for relation"
-                            value={newColRelTarget}
-                            onChange={(e) => setNewColRelTarget(e.target.value)}
-                            className="h-7 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#252525] dark:text-white"
-                          >
-                            <option value="">Auto target DB</option>
-                            {databasePages.map((dp) => (
-                              <option key={dp.id} value={dp.id}>
-                                {dp.icon} {dp.title}
-                              </option>
-                            ))}
-                          </select>
+                          <>
+                            <select
+                              aria-label="Target database for relation"
+                              value={newColRelTarget}
+                              onChange={(e) => setNewColRelTarget(e.target.value)}
+                              className="h-7 rounded border border-black/[0.12] bg-white px-2 text-xs text-[#37352F] outline-none dark:border-white/[0.12] dark:bg-[#252525] dark:text-white"
+                            >
+                              <option value="">Auto target DB</option>
+                              {databasePages.map((dp) => (
+                                <option key={dp.id} value={dp.id}>
+                                  {dp.icon} {dp.title}
+                                </option>
+                              ))}
+                            </select>
+                            <label className="inline-flex items-center gap-1.5 text-xs text-[#5A5852] whitespace-nowrap dark:text-[#C8C7C3]">
+                              <input
+                                type="checkbox"
+                                checked={newColTwoWay}
+                                onChange={(e) => setNewColTwoWay(e.target.checked)}
+                                className="h-3.5 w-3.5 rounded accent-[#2383E2]"
+                              />
+                              <span>Two-way sync</span>
+                            </label>
+                          </>
                         )}
                         {newColType === 'rollup' && (
                           <select
@@ -2656,21 +3050,21 @@ export function DatabaseView({
                             data-testid="new-column-formula-input"
                             value={newColFormula}
                             onChange={(e) => setNewColFormula(e.target.value)}
-                            placeholder="e.g. if(Done, Points * 10, Points * 2) or daysUntil(Due Date)"
+                            placeholder="e.g. if(Done, Points * 10, Points * 2) or dateBetween(Due Date, today(), 'days')"
                             className="h-7 min-w-[230px] flex-1 rounded border border-black/[0.12] bg-white px-2 font-mono text-xs text-[#0F7B6C] outline-none dark:border-white/[0.12] dark:bg-[#252525] dark:text-[#4DAA95]"
                           />
                         )}
                         <button
                           type="submit"
                           data-testid="submit-add-column-btn"
-                          className="h-7 rounded bg-[#37352F] px-2.5 text-xs font-medium text-white dark:bg-[#E6E5E1] dark:text-[#191919]"
+                          className="h-7 rounded bg-[#37352F] px-2.5 text-xs font-medium text-white whitespace-nowrap shrink-0 dark:bg-[#E6E5E1] dark:text-[#191919]"
                         >
                           Add Column
                         </button>
                         <button
                           type="button"
                           onClick={() => setShowAddCol(false)}
-                          className="h-7 px-2 text-xs text-[#787774]"
+                          className="h-7 px-2 text-xs text-[#787774] whitespace-nowrap shrink-0"
                         >
                           Cancel
                         </button>
@@ -2895,6 +3289,17 @@ export function DatabaseView({
               className="overflow-hidden rounded-lg border border-black/[0.08] bg-white dark:border-white/[0.09] dark:bg-[#1E1E1E]"
             >
               {(() => {
+                const depEdges = computeTimelineDependencies(filteredRows);
+                const blockersByDependent = new Map<string, string[]>();
+                for (const edge of depEdges) {
+                  const blockerRow = database.rows[edge.blockerRowId];
+                  if (!blockerRow || blockerRow.deleted) continue;
+                  const blockerTitle = getRowDisplayTitle(blockerRow, database);
+                  const list = blockersByDependent.get(edge.dependentRowId) ?? [];
+                  list.push(blockerTitle);
+                  blockersByDependent.set(edge.dependentRowId, list);
+                }
+
                 const parsedItems = filteredRows.map((row, idx) => {
                   const rawDate = dateProp ? String(row.properties[dateProp.id] ?? '') : '';
                   const ts = rawDate ? Date.parse(rawDate) : Number.NaN;
@@ -2920,6 +3325,7 @@ export function DatabaseView({
                     <div className="flex items-center justify-between border-b border-black/[0.07] bg-[#FBFBFA] px-4 py-2 text-xs text-[#787774] dark:border-white/[0.08] dark:bg-[#232323]">
                       <span className="font-medium text-[#37352F] dark:text-[#E6E5E1]">
                         Schedule Timeline {dateProp ? `· by ${dateProp.name}` : '· auto-spaced'}
+                        {depEdges.length > 0 ? ` · ${depEdges.length} dependencies` : ''}
                       </span>
                       <span className="font-mono text-[11px] tabular-nums">
                         {new Date(minTs).toISOString().slice(0, 10)} → {new Date(maxTs).toISOString().slice(0, 10)}
@@ -2940,6 +3346,7 @@ export function DatabaseView({
                           const leftPct = Math.max(1, Math.min(78, ((ts - minTs) / span) * 100));
                           const statusText = statusProp ? String(row.properties[statusProp.id] ?? '') : '';
                           const isDone = statusText === 'Shipped' || statusText === 'Done';
+                          const blockerTitles = blockersByDependent.get(row.id) ?? [];
                           return (
                             <div key={row.id} className="flex items-center">
                               <button
@@ -2954,17 +3361,24 @@ export function DatabaseView({
                                   type="button"
                                   onClick={() => setPeekRowId(row.id)}
                                   style={{ left: `${leftPct}%` }}
-                                  className={`absolute top-1.5 flex h-7 max-w-[240px] items-center gap-2 rounded-md border px-2.5 text-xs font-medium shadow-2xs transition-colors ${
+                                  className={`absolute top-1.5 flex h-7 max-w-[300px] items-center gap-2 rounded-md border px-2.5 text-xs font-medium shadow-2xs transition-colors ${
                                     isDone
                                       ? 'border-emerald-600/30 bg-emerald-500/12 text-emerald-800 dark:text-emerald-300'
-                                      : hasExplicitDate
-                                        ? 'border-[#2383E2]/35 bg-[#2383E2]/12 text-[#1A5FA8] dark:text-[#7EB9F0]'
-                                        : 'border-black/[0.12] bg-[#F7F6F3] text-[#5C5A54] dark:border-white/[0.14] dark:bg-[#2A2A2A] dark:text-[#C5C4C0]'
+                                      : blockerTitles.length > 0
+                                        ? 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                                        : hasExplicitDate
+                                          ? 'border-[#2383E2]/35 bg-[#2383E2]/12 text-[#1A5FA8] dark:text-[#7EB9F0]'
+                                          : 'border-black/[0.12] bg-[#F7F6F3] text-[#5C5A54] dark:border-white/[0.14] dark:bg-[#2A2A2A] dark:text-[#C5C4C0]'
                                   }`}
                                 >
                                   <span className="truncate">
                                     {String(row.properties[titleProp?.id] ?? 'Item')}
                                   </span>
+                                  {blockerTitles.length > 0 && (
+                                    <span className="shrink-0 text-[10px] opacity-85">
+                                      · Blocked by {blockerTitles[0]}
+                                    </span>
+                                  )}
                                   <span className="shrink-0 font-mono text-[10px] opacity-75 tabular-nums">
                                     {dateLabel}
                                   </span>
@@ -2979,6 +3393,45 @@ export function DatabaseView({
                 );
               })()}
             </div>
+          )}
+
+          {/* VIEW 6: MONTH / WEEK CALENDAR VIEW */}
+          {view === 'calendar' && (
+            <DatabaseCalendarView
+              database={database}
+              rows={filteredRows}
+              readOnly={readOnly}
+              onOpenRow={(rowId) => setPeekRowId(rowId)}
+              onAddRowOnDate={
+                !readOnly
+                  ? (isoDate, targetDatePropId) => {
+                      const id = onAddRow({ [targetDatePropId]: isoDate });
+                      setPeekRowId(id);
+                    }
+                  : undefined
+              }
+              onUpdateRowDate={
+                !readOnly
+                  ? (rowId, targetDatePropId, nextIsoDate) =>
+                      onUpdateRow(rowId, targetDatePropId, nextIsoDate)
+                  : undefined
+              }
+            />
+          )}
+
+          {/* VIEW 7: NATIVE INTAKE FORM VIEW */}
+          {view === 'form' && (
+            <DatabaseFormView
+              database={database}
+              readOnly={readOnly}
+              onSubmitRow={(initialProps) => onAddRow(initialProps)}
+              onUpdateFormConfig={
+                !schemaLocked && onUpdateDatabaseMeta
+                  ? (nextCfg: DatabaseFormConfig) =>
+                      onUpdateDatabaseMeta({ formConfig: nextCfg })
+                  : undefined
+              }
+            />
           )}
         </div>
 
@@ -3136,7 +3589,75 @@ export function DatabaseView({
                     </div>
                   ))}
 
-                {!readOnly && (
+                {/* Timeline Dependency (`Blocked by`) Row Metadata */}
+                {allRows.length > 1 && (
+                  <div className="grid grid-cols-[148px_1fr] items-start gap-3 rounded px-1.5 py-1.5 transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]">
+                    <div className="flex items-center gap-2 pt-0.5 text-[12.5px] text-[#787774] dark:text-[#9B9A97]">
+                      <GitBranch className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                      <span className="truncate">Blocked by</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      {(renderedPeekRow.blockedByRowIds ?? []).length === 0 ? (
+                        <span className="text-[#9B9A97]">None</span>
+                      ) : (
+                        (renderedPeekRow.blockedByRowIds ?? []).map((bId, idx) => {
+                          const bRow = database.rows[bId];
+                          if (!bRow || bRow.deleted) return null;
+                          return (
+                            <React.Fragment key={bId}>
+                              {idx > 0 && <span aria-hidden="true" className="text-[#9B9A97]">·</span>}
+                              <button
+                                type="button"
+                                onClick={() => setPeekRowId(bRow.id)}
+                                className="font-medium text-amber-700 hover:underline dark:text-amber-400"
+                              >
+                                {getRowDisplayTitle(bRow, database)}
+                              </button>
+                            </React.Fragment>
+                          );
+                        })
+                      )}
+                      {!readOnly && onUpdateRowMeta && (
+                        <select
+                          aria-label="Toggle blocking item"
+                          data-testid="side-peek-blocked-by-select"
+                          value=""
+                          onChange={(e) => {
+                            const chosenId = e.target.value;
+                            if (!chosenId || chosenId === renderedPeekRow.id) return;
+                            const cur = renderedPeekRow.blockedByRowIds ?? [];
+                            const next = cur.includes(chosenId)
+                              ? cur.filter((id) => id !== chosenId)
+                              : [...cur, chosenId];
+                            onUpdateRowMeta(renderedPeekRow.id, { blockedByRowIds: next });
+                          }}
+                          className="ml-auto h-6 max-w-[110px] cursor-pointer rounded border border-black/[0.08] bg-transparent px-1.5 text-[11px] text-[#787774] outline-none hover:border-[#2383E2] dark:border-white/[0.1] dark:text-[#9B9A97]"
+                        >
+                          <option value="">+ Blocker</option>
+                          {allRows
+                            .filter((r) => r.id !== renderedPeekRow.id)
+                            .map((r) => {
+                              const isLinked = (renderedPeekRow.blockedByRowIds ?? []).includes(
+                                r.id
+                              );
+                              const label = getRowDisplayTitle(r, database);
+                              return (
+                                <option
+                                  key={r.id}
+                                  value={r.id}
+                                  className="bg-white text-[#37352F] dark:bg-[#252525] dark:text-[#E6E5E1]"
+                                >
+                                  {isLinked ? `✓ ${label}` : label}
+                                </option>
+                              );
+                            })}
+                        </select>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {!schemaLocked && (
                   <button
                     type="button"
                     data-testid="side-peek-add-property-btn"

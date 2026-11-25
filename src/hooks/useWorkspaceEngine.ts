@@ -8,6 +8,7 @@ import type {
   CollaboratorPresence,
   DatabaseProperty,
   DatabaseRow,
+  DatabaseRowTemplate,
   EncryptedEnvelope,
   McpPendingPageWriteRecord,
   NotionBlock,
@@ -54,8 +55,14 @@ import {
   formatDailyNoteTitle,
   getObjectTypeDefinition,
   interpolateButtonTemplate,
+  normalizeRelationIds,
   planButtonExecution,
 } from '../lib/beyondNotion';
+import {
+  allocateNextUniqueId,
+  collectDescendantBlockIds,
+  computeBidirectionalRelationPatch,
+} from '../lib/notionParity';
 import { autoLinkTermInText, parseCsvToDatabase } from '../lib/notionFeatures';
 import {
   planBatchMoveOrders,
@@ -481,18 +488,23 @@ export function useWorkspaceEngine() {
       setSyncStatus('syncing');
 
       try {
-        // 1. Push any queued encrypted CRDT envelopes
+        // 1. Push any queued encrypted CRDT envelopes in bounded chunks (<= 150 per request)
         if (outboxRef.current.length > 0) {
-          const batch = [...outboxRef.current];
-          const pushRes = await fetch('/api/sync/push', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              workspaceId: 'default',
-              envelopes: batch,
-            }),
-          });
-          if (pushRes.ok) {
+          const pendingAll = [...outboxRef.current];
+          const CHUNK_SIZE = 150;
+          for (let offset = 0; offset < pendingAll.length; offset += CHUNK_SIZE) {
+            const batch = pendingAll.slice(offset, offset + CHUNK_SIZE);
+            const pushRes = await fetch('/api/sync/push', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                workspaceId: 'default',
+                envelopes: batch,
+              }),
+            });
+            if (!pushRes.ok) {
+              break;
+            }
             const pushedIds = new Set(batch.map((e) => e.opId ?? e.id));
             outboxRef.current = outboxRef.current.filter(
               (e) => !pushedIds.has(e.opId ?? e.id)
@@ -691,6 +703,67 @@ export function useWorkspaceEngine() {
           wsRef.current.send(JSON.stringify({ type: 'crdt:envelope', envelope }));
         } catch {
           // Will still sync via HTTP outbox push below
+        }
+      }
+
+      void flushOutboxAndPull();
+      void syncAgentIndex(fullPagesMap);
+    },
+    [flushOutboxAndPull, syncAgentIndex, vaultState.keyVersion]
+  );
+
+  const enqueueEncryptedPagesBatch = useCallback(
+    async (pages: NotionPage[], fullPagesMap: Record<string, NotionPage>) => {
+      if (pages.length === 0) return;
+      const key = vaultKeyRef.current;
+      if (!key) return;
+
+      const envelopes: EncryptedEnvelope[] = [];
+      const touchedIds = new Set<string>();
+      for (const page of pages) {
+        const { iv, ciphertext } = await encryptJson(key, page);
+        touchedIds.add(page.id);
+        envelopes.push({
+          id: `rec_${page.id}`,
+          opId: `${page.id}:${page.hlc}`,
+          entityType: 'page',
+          entityId: page.id,
+          hlc: page.hlc,
+          deviceId: deviceIdRef.current,
+          keyVersion: vaultState.keyVersion,
+          iv,
+          ciphertext,
+          deleted: page.isTrashed,
+        });
+      }
+
+      const filtered = outboxRef.current.filter((e) => !touchedIds.has(e.entityId));
+      filtered.push(...envelopes);
+      outboxRef.current = filtered;
+      setPendingCount(filtered.length);
+      await savePendingOutbox(filtered);
+
+      if (offlineSimRef.current || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        setSyncStatus('offline');
+        return;
+      }
+
+      for (const envelope of envelopes) {
+        if (envelope.opId) {
+          seenWsOpIdsRef.current.add(envelope.opId);
+        }
+      }
+      if (
+        envelopes.length <= 40 &&
+        wsRef.current &&
+        wsRef.current.readyState === WebSocket.OPEN
+      ) {
+        for (const envelope of envelopes) {
+          try {
+            wsRef.current.send(JSON.stringify({ type: 'crdt:envelope', envelope }));
+          } catch {
+            break;
+          }
         }
       }
 
@@ -1587,6 +1660,10 @@ export function useWorkspaceEngine() {
           imageUrl: initial?.imageUrl,
           bgColor: initial?.bgColor,
           textAlign: initial?.textAlign,
+          parentBlockId: initial?.parentBlockId,
+          columnId: initial?.columnId,
+          tableData: initial?.tableData,
+          embedMeta: initial?.embedMeta,
           columns: initial?.columns,
           syncGroupId: initial?.syncGroupId,
           buttonConfig: initial?.buttonConfig,
@@ -1622,6 +1699,8 @@ export function useWorkspaceEngine() {
           'checked' in patch ||
           'toggleBody' in patch ||
           'columns' in patch ||
+          'tableData' in patch ||
+          'embedMeta' in patch ||
           'textAlign' in patch);
 
       if (touchesSyncedContent && syncGroup) {
@@ -1660,6 +1739,8 @@ export function useWorkspaceEngine() {
                   ...('checked' in patch ? { checked: patch.checked } : {}),
                   ...('toggleBody' in patch ? { toggleBody: patch.toggleBody } : {}),
                   ...('columns' in patch ? { columns: patch.columns } : {}),
+                  ...('tableData' in patch ? { tableData: patch.tableData } : {}),
+                  ...('embedMeta' in patch ? { embedMeta: patch.embedMeta } : {}),
                   ...('textAlign' in patch ? { textAlign: patch.textAlign } : {}),
                   hlc,
                 };
@@ -1838,12 +1919,20 @@ export function useWorkspaceEngine() {
       mutatePage(pageId, (page, hlc) => {
         const existing = page.blocks[blockId];
         if (!existing) return page;
+        const descendants = collectDescendantBlockIds(page.blocks, blockId);
+        const nextBlocks: Record<string, NotionBlock> = {
+          ...page.blocks,
+          [blockId]: { ...existing, deleted: true, hlc },
+        };
+        for (const childId of descendants) {
+          const childBlk = nextBlocks[childId];
+          if (childBlk) {
+            nextBlocks[childId] = { ...childBlk, deleted: true, hlc };
+          }
+        }
         return {
           ...page,
-          blocks: {
-            ...page.blocks,
-            [blockId]: { ...existing, deleted: true, hlc },
-          },
+          blocks: nextBlocks,
           updatedAt: Date.now(),
           hlc,
         };
@@ -1888,6 +1977,12 @@ export function useWorkspaceEngine() {
           const existing = nextBlocks[id];
           if (existing) {
             nextBlocks[id] = { ...existing, deleted: true, hlc };
+            for (const childId of collectDescendantBlockIds(page.blocks, id)) {
+              const childBlk = nextBlocks[childId];
+              if (childBlk) {
+                nextBlocks[childId] = { ...childBlk, deleted: true, hlc };
+              }
+            }
           }
         }
         // Never leave a page with zero editable blocks
@@ -2079,34 +2174,65 @@ export function useWorkspaceEngine() {
 
   // Database mutations
   const addDatabaseRow = useCallback(
-    (pageId: string, initialProps?: Record<string, PropertyValue>) => {
+    (
+      pageId: string,
+      initialProps?: Record<string, PropertyValue>,
+      options?: { parentRowId?: string | null; template?: DatabaseRowTemplate }
+    ) => {
       const rowId = `row_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+      const templateBody = options?.template?.bodyMarkdown?.trim() || '';
+      const rowPageId = templateBody ? `rowpage_${pageId}_${rowId}` : undefined;
+
       mutatePage(pageId, (page, hlc) => {
         if (!page.database) return page;
         const rows = getOrderedRows(page.database);
         const lastOrder = rows.length > 0 ? rows[rows.length - 1].order : null;
+        const nowIso = new Date().toISOString().slice(0, 10);
         const defaults: Record<string, PropertyValue> = {};
+        let nextSeq = page.database.nextUniqueIdSeq;
+
         for (const prop of page.database.properties) {
           if (prop.type === 'title') defaults[prop.id] = 'New Item';
           else if (prop.type === 'status' || prop.type === 'select') {
             defaults[prop.id] = prop.options?.[0] ?? '';
           } else if (prop.type === 'checkbox') defaults[prop.id] = false;
           else if (prop.type === 'number') defaults[prop.id] = 1;
-          else if (prop.type === 'date') defaults[prop.id] = new Date().toISOString().slice(0, 10);
-          else defaults[prop.id] = '';
+          else if (prop.type === 'date' || prop.type === 'created_time' || prop.type === 'last_edited_time') {
+            defaults[prop.id] = nowIso;
+          } else if (prop.type === 'unique_id') {
+            const alloc = allocateNextUniqueId({ ...page.database, nextUniqueIdSeq: nextSeq }, prop);
+            defaults[prop.id] = alloc.formattedId;
+            nextSeq = alloc.nextSeq;
+          } else if (prop.type === 'files' || prop.type === 'multi_select') {
+            defaults[prop.id] = [];
+          } else {
+            defaults[prop.id] = '';
+          }
         }
+
+        const mergedProps: Record<string, PropertyValue> = {
+          ...defaults,
+          ...(options?.template?.defaultProperties ?? {}),
+          ...(initialProps ?? {}),
+        };
 
         const newRow: DatabaseRow = {
           id: rowId,
+          pageId: rowPageId,
+          parentRowId: options?.parentRowId ?? undefined,
+          icon: options?.template?.icon,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
           order: generateOrderKey(lastOrder, null),
           hlc,
-          properties: { ...defaults, ...(initialProps ?? {}) },
+          properties: mergedProps,
         };
 
         return {
           ...page,
           database: {
             ...page.database,
+            nextUniqueIdSeq: nextSeq,
             rows: { ...page.database.rows, [rowId]: newRow },
             hlc,
           },
@@ -2114,18 +2240,59 @@ export function useWorkspaceEngine() {
           hlc,
         };
       });
+
+      // Materialize starter page blocks immediately when created from a Row Template
+      if (rowPageId && templateBody) {
+        const tplHlc = nextHlc();
+        setWorkspace((prev) => {
+          const curDbPage = prev.pages[pageId];
+          const curRow = curDbPage?.database?.rows[rowId];
+          if (!curDbPage?.database || !curRow) return prev;
+          const baseRowPage = buildInitialDatabaseRowPage({
+            databasePage: curDbPage,
+            row: curRow,
+            rowPageId,
+            hlc: tplHlc,
+          });
+          const parsedBlocks = markdownToBlocks(templateBody, () => nextHlc());
+          const blocksMap: Record<string, NotionBlock> = {};
+          for (const b of parsedBlocks) {
+            blocksMap[b.id] = b;
+          }
+          const hydratedRowPage: NotionPage = {
+            ...baseRowPage,
+            icon: options?.template?.icon || baseRowPage.icon,
+            blocks: Object.keys(blocksMap).length > 0 ? blocksMap : baseRowPage.blocks,
+          };
+          const nextPages = { ...prev.pages, [rowPageId]: hydratedRowPage };
+          workspacePagesRef.current = nextPages;
+          const nextWs: WorkspaceState = { ...prev, pages: nextPages, lastHlc: tplHlc };
+          void saveLocalWorkspace(nextWs);
+          void enqueueEncryptedPage(hydratedRowPage, nextPages);
+          return nextWs;
+        });
+      }
+
       return rowId;
     },
-    [mutatePage]
+    [enqueueEncryptedPage, mutatePage, nextHlc]
   );
 
   const updateDatabaseRow = useCallback(
     (pageId: string, rowId: string, propId: string, value: PropertyValue) => {
       let notificationsToEmit: Array<{ recipient: string; title: string; body: string }> = [];
+      let prevRelationValue: PropertyValue | undefined;
+      let relationPropSpec: DatabaseProperty | undefined;
+
       mutatePage(pageId, (page, hlc) => {
         if (!page.database) return page;
         const row = page.database.rows[rowId];
         if (!row) return page;
+        const editedProp = page.database.properties.find((p) => p.id === propId);
+        if (editedProp?.type === 'relation' && editedProp.relationDatabasePageId && editedProp.pairedRelationPropId) {
+          prevRelationValue = row.properties[propId];
+          relationPropSpec = editedProp;
+        }
         const candidateProps: Record<string, PropertyValue> = {
           ...row.properties,
           [propId]: value,
@@ -2167,6 +2334,59 @@ export function useWorkspaceEngine() {
           hlc,
         };
       });
+
+      // Atomic Two-Way Relation backlink sync across target database
+      if (
+        relationPropSpec?.relationDatabasePageId &&
+        relationPropSpec.pairedRelationPropId &&
+        !(relationPropSpec.relationDatabasePageId === pageId && relationPropSpec.pairedRelationPropId === propId)
+      ) {
+        const targetDbPageId = relationPropSpec.relationDatabasePageId;
+        const pairedPropId = relationPropSpec.pairedRelationPropId;
+        const targetPageSnap = workspacePagesRef.current[targetDbPageId];
+        if (targetPageSnap?.database) {
+          const reciprocalUpdates = computeBidirectionalRelationPatch({
+            sourceRowId: rowId,
+            previousValue: prevRelationValue,
+            nextValue: value,
+            targetRows: targetPageSnap.database.rows,
+            pairedTargetPropId: pairedPropId,
+          });
+          if (reciprocalUpdates.length > 0) {
+            mutatePage(targetDbPageId, (tPage, tHlc) => {
+              if (!tPage.database) return tPage;
+              const nextRows: Record<string, DatabaseRow> = { ...tPage.database.rows };
+              for (const upd of reciprocalUpdates) {
+                const tr = nextRows[upd.rowId];
+                if (!tr) continue;
+                nextRows[upd.rowId] = {
+                  ...tr,
+                  properties: {
+                    ...tr.properties,
+                    [pairedPropId]: upd.nextLinkedIds,
+                  },
+                  propertyHlcs: {
+                    ...(tr.propertyHlcs ?? {}),
+                    [pairedPropId]: tHlc,
+                  },
+                  updatedAt: Date.now(),
+                  hlc: tHlc,
+                };
+              }
+              return {
+                ...tPage,
+                database: {
+                  ...tPage.database,
+                  rows: nextRows,
+                  hlc: tHlc,
+                },
+                updatedAt: Date.now(),
+                hlc: tHlc,
+              };
+            });
+          }
+        }
+      }
 
       // Mirror title edits onto linked database row page if one exists
       const latestDbPage = workspacePagesRef.current[pageId];
@@ -2217,7 +2437,7 @@ export function useWorkspaceEngine() {
         }
       }
     },
-    [mutatePage]
+    [enqueueEncryptedPage, mutatePage, nextHlc]
   );
 
   const deleteDatabaseRow = useCallback(
@@ -2246,20 +2466,85 @@ export function useWorkspaceEngine() {
 
   const addDatabaseProperty = useCallback(
     (pageId: string, prop: Omit<DatabaseProperty, 'id'>) => {
+      const id = `prop_${Date.now().toString(36)}`;
+      const wantsTwoWay =
+        prop.type === 'relation' &&
+        Boolean(prop.twoWayRelation) &&
+        Boolean(prop.relationDatabasePageId);
+      const pairedId = wantsTwoWay ? `prop_back_${Date.now().toString(36)}` : undefined;
+      const sourcePageTitle = workspacePagesRef.current[pageId]?.title || 'Related Items';
+
       mutatePage(pageId, (page, hlc) => {
-        if (!page.database) return page;
-        const id = `prop_${Date.now().toString(36)}`;
+        if (!page.database || page.database.schemaLocked) return page;
+        const createdProp: DatabaseProperty = {
+          ...prop,
+          id,
+          pairedRelationPropId: pairedId ?? prop.pairedRelationPropId,
+        };
+        let nextRows = page.database.rows;
+        let nextSeq = page.database.nextUniqueIdSeq;
+        if (createdProp.type === 'unique_id') {
+          nextRows = { ...page.database.rows };
+          for (const orderedRow of getOrderedRows(page.database)) {
+            const alloc = allocateNextUniqueId(
+              { ...page.database, rows: nextRows, nextUniqueIdSeq: nextSeq },
+              createdProp
+            );
+            nextSeq = alloc.nextSeq;
+            nextRows[orderedRow.id] = {
+              ...orderedRow,
+              properties: {
+                ...orderedRow.properties,
+                [createdProp.id]: alloc.formattedId,
+              },
+              propertyHlcs: {
+                ...(orderedRow.propertyHlcs ?? {}),
+                [createdProp.id]: hlc,
+              },
+              hlc,
+            };
+          }
+        }
         return {
           ...page,
           database: {
             ...page.database,
-            properties: [...page.database.properties, { ...prop, id }],
+            nextUniqueIdSeq: nextSeq,
+            rows: nextRows,
+            properties: [...page.database.properties, createdProp],
             hlc,
           },
           updatedAt: Date.now(),
           hlc,
         };
       });
+
+      if (wantsTwoWay && prop.relationDatabasePageId && pairedId) {
+        const targetDbPageId = prop.relationDatabasePageId;
+        mutatePage(targetDbPageId, (tPage, tHlc) => {
+          if (!tPage.database) return tPage;
+          if (tPage.database.properties.some((p) => p.id === pairedId)) return tPage;
+          const reciprocalProp: DatabaseProperty = {
+            id: pairedId,
+            name: `Related ${sourcePageTitle}`,
+            type: 'relation',
+            relationDatabasePageId: pageId,
+            twoWayRelation: true,
+            pairedRelationPropId: id,
+            width: 160,
+          };
+          return {
+            ...tPage,
+            database: {
+              ...tPage.database,
+              properties: [...tPage.database.properties, reciprocalProp],
+              hlc: tHlc,
+            },
+            updatedAt: Date.now(),
+            hlc: tHlc,
+          };
+        });
+      }
     },
     [mutatePage]
   );
@@ -2267,7 +2552,7 @@ export function useWorkspaceEngine() {
   const updateDatabaseProperty = useCallback(
     (pageId: string, propId: string, patch: Partial<Omit<DatabaseProperty, 'id'>>) => {
       mutatePage(pageId, (page, hlc) => {
-        if (!page.database) return page;
+        if (!page.database || page.database.schemaLocked) return page;
         const nextProps = page.database.properties.map((p) =>
           p.id === propId ? { ...p, ...patch } : p
         );
@@ -2301,6 +2586,11 @@ export function useWorkspaceEngine() {
           | 'automations'
           | 'savedViews'
           | 'activeViewId'
+          | 'templates'
+          | 'formConfig'
+          | 'syncSource'
+          | 'schemaLocked'
+          | 'nextUniqueIdSeq'
         >
       >
     ) => {
@@ -2439,7 +2729,12 @@ export function useWorkspaceEngine() {
     (
       pageId: string,
       rowId: string,
-      patch: Partial<Pick<DatabaseRow, 'isFavorite' | 'icon' | 'notes' | 'comments' | 'cover'>>
+      patch: Partial<
+        Pick<
+          DatabaseRow,
+          'isFavorite' | 'icon' | 'notes' | 'comments' | 'cover' | 'parentRowId' | 'blockedByRowIds'
+        >
+      >
     ) => {
       mutatePage(pageId, (page, hlc) => {
         if (!page.database) return page;
@@ -2471,7 +2766,7 @@ export function useWorkspaceEngine() {
   const deleteDatabaseProperty = useCallback(
     (pageId: string, propId: string) => {
       mutatePage(pageId, (page, hlc) => {
-        if (!page.database) return page;
+        if (!page.database || page.database.schemaLocked) return page;
         const target = page.database.properties.find((p) => p.id === propId);
         if (!target || target.type === 'title') return page;
         return {
@@ -3610,9 +3905,7 @@ export function useWorkspaceEngine() {
           senderTabId: tabIdRef.current,
           state: nextWs,
         });
-        for (const p of newlyCreated) {
-          void enqueueEncryptedPage(p, nextPages);
-        }
+        void enqueueEncryptedPagesBatch(newlyCreated, nextPages);
         return nextWs;
       });
 
@@ -3621,7 +3914,7 @@ export function useWorkspaceEngine() {
       }
       return createdIds;
     },
-    [enqueueEncryptedPage, nextHlc, pushUndoSnapshot]
+    [enqueueEncryptedPagesBatch, nextHlc, pushUndoSnapshot]
   );
 
   const applyProjectMigrationPlan = useCallback(
@@ -3670,9 +3963,7 @@ export function useWorkspaceEngine() {
           senderTabId: tabIdRef.current,
           state: nextWs,
         });
-        for (const tp of touched) {
-          void enqueueEncryptedPage(tp, nextPages);
-        }
+        void enqueueEncryptedPagesBatch(touched, nextPages);
         return nextWs;
       });
 

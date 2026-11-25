@@ -7,6 +7,7 @@ import {
   ArrowDownLeft,
   ArrowUp,
   Bold,
+  Bookmark,
   Check,
   ChevronDown,
   ChevronRight,
@@ -16,6 +17,7 @@ import {
   Copy,
   Database,
   FileCode2,
+  Globe,
   GripVertical,
   Heading1,
   Heading2,
@@ -34,10 +36,12 @@ import {
   PenTool,
   Plus,
   RefreshCw,
+  Sigma,
   SlidersHorizontal,
   Smile,
   Sparkles,
   Strikethrough,
+  Table2,
   Tag,
   Trash2,
   Type,
@@ -115,6 +119,23 @@ import { serializeSelectedBlocksToPlainText } from '../lib/betterThanNotion';
 import type { ChangeProposalItem } from '../types/notion';
 import type { ProposalReviewOutcome } from './HomeContinuityView';
 import { ProjectContinuityPanel } from './ProjectContinuityPanel';
+import {
+  extractHeadingsFromBlocks,
+  extractHeadingsFromMarkdown,
+  toHeadingDomId,
+} from '../lib/tocOutline';
+import { TOCOutline } from './TOCOutline';
+import { SimpleTableBlock } from './SimpleTableBlock';
+import {
+  BookmarkEmbedBlock,
+  EquationBlock,
+  NestedChildBlocksList,
+} from './RichBlockRenderers';
+import {
+  getColumnChildBlocks,
+  normalizeSimpleTableData,
+  partitionNestedBlocks,
+} from '../lib/notionParity';
 
 interface BlockEditorProps {
   page: NotionPage;
@@ -138,6 +159,7 @@ interface BlockEditorProps {
     propId: string,
     patch: Partial<Omit<import('../types/notion').DatabaseProperty, 'id'>>
   ) => void;
+  onEnsureSourceDbRowPage?: (sourcePageId: string, rowId: string) => string | null;
   compactSidePeek?: boolean;
   embeddedInRowSheet?: boolean;
   onSplitBlock?: (
@@ -219,10 +241,17 @@ const SLASH_OPTIONS: SlashOption[] = [
   { type: 'heading1', label: 'Heading 1', description: 'Large section heading', shortcut: '#', icon: <Heading1 className="h-4 w-4" /> },
   { type: 'heading2', label: 'Heading 2', description: 'Medium section heading', shortcut: '##', icon: <Heading2 className="h-4 w-4" /> },
   { type: 'heading3', label: 'Heading 3', description: 'Small subsection heading', shortcut: '###', icon: <Heading3 className="h-4 w-4" /> },
+  { type: 'toggle_h1', label: 'Toggle Heading 1', description: 'Collapsible H1 section with nested blocks', shortcut: '>h1', icon: <Heading1 className="h-4 w-4" /> },
+  { type: 'toggle_h2', label: 'Toggle Heading 2', description: 'Collapsible H2 section with nested blocks', shortcut: '>h2', icon: <Heading2 className="h-4 w-4" /> },
+  { type: 'toggle_h3', label: 'Toggle Heading 3', description: 'Collapsible H3 section with nested blocks', shortcut: '>h3', icon: <Heading3 className="h-4 w-4" /> },
   { type: 'todo', label: 'To-do list', description: 'Track tasks with a checkbox', shortcut: '[]', icon: <ListChecks className="h-4 w-4" /> },
   { type: 'bulleted_list', label: 'Bulleted list', description: 'Simple unordered list', shortcut: '-', icon: <List className="h-4 w-4" /> },
   { type: 'numbered_list', label: 'Numbered list', description: 'Ordered list with automatic numbering', shortcut: '1.', icon: <ListOrdered className="h-4 w-4" /> },
   { type: 'toggle', label: 'Toggle list', description: 'Collapsible block to hide/reveal details', shortcut: '>', icon: <ChevronRight className="h-4 w-4" /> },
+  { type: 'simple_table', label: 'Simple Table', description: 'Lightweight 2D grid with optional header row/column', shortcut: 'table', icon: <Table2 className="h-4 w-4" /> },
+  { type: 'equation', label: 'Math Equation', description: 'Formatted mathematical LaTeX expression', shortcut: 'math', icon: <Sigma className="h-4 w-4" /> },
+  { type: 'bookmark', label: 'Web Bookmark', description: 'Safe external link card with host preview', shortcut: 'bookmark', icon: <Bookmark className="h-4 w-4" /> },
+  { type: 'embed', label: 'Media / Embed', description: 'Embed video, audio, PDF, or external URL', shortcut: 'embed', icon: <Globe className="h-4 w-4" /> },
   { type: 'quote', label: 'Quote', description: 'Capture a citation or key principle', shortcut: '"', icon: <MessageSquareQuote className="h-4 w-4" /> },
   { type: 'callout', label: 'Callout', description: 'Highlighted note with an icon', shortcut: '!note', icon: <Sparkles className="h-4 w-4" /> },
   { type: 'columns', label: 'Columns (2–4)', description: 'Side-by-side multi-column layout', shortcut: 'cols', icon: <Columns2 className="h-4 w-4" /> },
@@ -249,6 +278,7 @@ export function BlockEditor({
   onUpdateSourceDbRow,
   onAddSourceDbRow,
   onUpdateSourceDbProperty,
+  onEnsureSourceDbRowPage,
   compactSidePeek = false,
   embeddedInRowSheet = false,
   onSplitBlock,
@@ -279,9 +309,28 @@ export function BlockEditor({
   children,
 }: BlockEditorProps) {
   const isReadOnly = Boolean(page.isReadOnly);
-  const orderedBlocks = useMemo(() => getOrderedBlocks(page), [page]);
+  const allOrderedBlocks = useMemo(() => getOrderedBlocks(page), [page]);
+  const { topLevelBlocks: orderedBlocks, childrenByParentId } = useMemo(
+    () => partitionNestedBlocks(allOrderedBlocks),
+    [allOrderedBlocks]
+  );
   const orderedBlockIds = useMemo(() => orderedBlocks.map((b) => b.id), [orderedBlocks]);
   const backlinks = useMemo(() => getBacklinks(allPages, page), [allPages, page]);
+
+  const handleAddNestedChildBlock = (
+    parentBlockId: string,
+    childType: BlockType,
+    columnId?: string
+  ) => {
+    onAddBlock(parentBlockId, {
+      type: childType,
+      content: '',
+      parentBlockId,
+      columnId,
+      checked: childType === 'todo' ? false : undefined,
+      tableData: childType === 'simple_table' ? normalizeSimpleTableData() : undefined,
+    });
+  };
   const otherPages = useMemo(
     () =>
       Object.values(allPages)
@@ -661,11 +710,19 @@ export function BlockEditor({
       type,
       content: '',
       checked: type === 'todo' ? false : undefined,
-      collapsed: type === 'toggle' ? false : undefined,
+      collapsed:
+        type === 'toggle' ||
+        type === 'toggle_h1' ||
+        type === 'toggle_h2' ||
+        type === 'toggle_h3'
+          ? false
+          : undefined,
       toggleBody: type === 'toggle' ? '' : undefined,
       language: type === 'code' ? 'typescript' : undefined,
       icon: type === 'callout' ? '💡' : undefined,
-      imageUrl: type === 'image' ? '' : undefined,
+      imageUrl:
+        type === 'image' || type === 'bookmark' || type === 'embed' ? '' : undefined,
+      tableData: type === 'simple_table' ? normalizeSimpleTableData() : undefined,
       columns:
         type === 'columns'
           ? [
@@ -712,7 +769,11 @@ export function BlockEditor({
       type !== 'sketch' &&
       type !== 'columns' &&
       type !== 'button' &&
-      type !== 'linked_database'
+      type !== 'linked_database' &&
+      type !== 'simple_table' &&
+      type !== 'equation' &&
+      type !== 'bookmark' &&
+      type !== 'embed'
     ) {
       focusBlock(blockId);
     }
@@ -1196,6 +1257,14 @@ export function BlockEditor({
         : 'max-w-[820px]';
   const baseTextClass = page.style.smallText || compactSidePeek ? 'text-[13.5px]' : 'text-[14.5px]';
 
+  const tocHeadings = useMemo(
+    () =>
+      editorMode === 'markdown'
+        ? extractHeadingsFromMarkdown(rawMarkdown, `md-${page.id}`)
+        : extractHeadingsFromBlocks(allOrderedBlocks),
+    [allOrderedBlocks, editorMode, page.id, rawMarkdown]
+  );
+
   // Compute numbered list ordinal for each block
   let numberedCounter = 0;
 
@@ -1205,6 +1274,10 @@ export function BlockEditor({
       data-readonly={isReadOnly ? 'true' : 'false'}
       data-embedded-row-sheet={embeddedInRowSheet ? 'true' : undefined}
     >
+      {/* Notion-Style Fixed/Sticky Collapsible Table of Contents Rail */}
+      {!embeddedInRowSheet && tocHeadings.length > 0 && (
+        <TOCOutline headings={tocHeadings} compact={compactSidePeek} />
+      )}
       {/* Subtle Read-Only View Mode Banner */}
       {isReadOnly && !embeddedInRowSheet && (
         <div
@@ -2062,9 +2135,9 @@ export function BlockEditor({
                   {rawMarkdown.split('\n').map((line, i) => {
                     const t = line.trim();
                     if (!t) return <div key={i} className="h-1.5" />;
-                    if (t.startsWith('# ')) return <h1 key={i} className="text-2xl font-bold">{renderInlineContent(t.slice(2))}</h1>;
-                    if (t.startsWith('## ')) return <h2 key={i} className="text-xl font-semibold">{renderInlineContent(t.slice(3))}</h2>;
-                    if (t.startsWith('### ')) return <h3 key={i} className="text-lg font-semibold">{renderInlineContent(t.slice(4))}</h3>;
+                    if (t.startsWith('# ')) return <h1 key={i} id={`md-${page.id}-${i}`} tabIndex={-1} className="scroll-mt-20 text-2xl font-bold outline-none">{renderInlineContent(t.slice(2))}</h1>;
+                    if (t.startsWith('## ')) return <h2 key={i} id={`md-${page.id}-${i}`} tabIndex={-1} className="scroll-mt-20 text-xl font-semibold outline-none">{renderInlineContent(t.slice(3))}</h2>;
+                    if (t.startsWith('### ')) return <h3 key={i} id={`md-${page.id}-${i}`} tabIndex={-1} className="scroll-mt-20 text-lg font-semibold outline-none">{renderInlineContent(t.slice(4))}</h3>;
                     if (t === '---') return <hr key={i} className="border-black/10 dark:border-white/10" />;
                     if (t.startsWith('> ')) return <p key={i} className="rounded bg-[#F7F6F3] px-3 py-2 italic dark:bg-[#252525]">{renderInlineContent(t.slice(2))}</p>;
                     return <p key={i}>{renderInlineContent(t)}</p>;
@@ -2133,6 +2206,13 @@ export function BlockEditor({
               const isFocused = focusedBlockId === block.id;
               const isSelected = selectedBlockSet.has(block.id);
               const tintClass = getBlockTintClass(block.bgColor);
+              const isHeadingBlock =
+                block.type === 'heading1' ||
+                block.type === 'heading2' ||
+                block.type === 'heading3' ||
+                block.type === 'toggle_h1' ||
+                block.type === 'toggle_h2' ||
+                block.type === 'toggle_h3';
 
               return (
                 <SortableBlockRow
@@ -2149,6 +2229,8 @@ export function BlockEditor({
                     handleListeners,
                   }) => (
                 <div
+                  id={isHeadingBlock ? toHeadingDomId(block.id) : undefined}
+                  tabIndex={isHeadingBlock ? -1 : undefined}
                   ref={(el) => {
                     setNodeRef(el);
                     blockRowRefs.current[block.id] = el;
@@ -2193,7 +2275,9 @@ export function BlockEditor({
                       e.stopPropagation();
                     }
                   }}
-                  className={`group/block relative flex items-start gap-1 rounded-md px-1.5 py-0.5 transition-colors ${
+                  className={`group/block relative flex items-start gap-1 rounded-md px-1.5 py-0.5 outline-none transition-colors ${
+                    isHeadingBlock ? 'scroll-mt-20' : ''
+                  } ${
                     isDragging
                       ? 'z-10 opacity-35 ring-1 ring-dashed ring-[#2383E2]/55 bg-[#2383E2]/[0.04]'
                       : isOver && activeDragId && activeDragId !== block.id
@@ -2349,11 +2433,18 @@ export function BlockEditor({
                       block.type !== 'code' &&
                       block.type !== 'divider' &&
                       block.type !== 'image' &&
+                      block.type !== 'simple_table' &&
+                      block.type !== 'equation' &&
+                      block.type !== 'bookmark' &&
+                      block.type !== 'embed' &&
+                      block.type !== 'linked_database' &&
+                      block.type !== 'sketch' &&
+                      block.type !== 'button' &&
                       !slashState && (
                         <div
                           role="toolbar"
                           aria-label="Inline Markdown formatting"
-                          className="mb-1.5 inline-flex flex-wrap items-center gap-0.5 rounded-md border border-black/[0.09] bg-white px-1 py-0.5 shadow-sm dark:border-white/[0.12] dark:bg-[#252525]"
+                          className="absolute -top-8 left-0 z-30 inline-flex items-center gap-0.5 whitespace-nowrap rounded-md border border-black/[0.09] bg-white px-1 py-0.5 shadow-md dark:border-white/[0.12] dark:bg-[#252525]"
                         >
                           <button
                             type="button"
@@ -2453,22 +2544,6 @@ export function BlockEditor({
                               {item.icon}
                             </button>
                           ))}
-                          {onOpenAiForBlock && (
-                            <>
-                              <span className="mx-0.5 h-3.5 w-px bg-black/[0.1] dark:bg-white/[0.12]" />
-                              <button
-                                type="button"
-                                onMouseDown={(e) => {
-                                  e.preventDefault();
-                                  onOpenAiForBlock(block.id, block.content);
-                                }}
-                                className="flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium text-[#2383E2] hover:bg-[#2383E2]/10"
-                              >
-                                <Sparkles className="h-3 w-3" />
-                                Ask AI
-                              </button>
-                            </>
-                          )}
                           {onOpenCommentsForBlock && (
                             <>
                               <span className="mx-0.5 h-3.5 w-px bg-black/[0.1] dark:bg-white/[0.12]" />
@@ -2617,6 +2692,32 @@ export function BlockEditor({
                           />
                         )}
                       </div>
+                    ) : block.type === 'simple_table' ? (
+                      <SimpleTableBlock
+                        blockId={block.id}
+                        tableData={block.tableData}
+                        readOnly={isReadOnly}
+                        onChange={(nextTableData) =>
+                          onUpdateBlock(block.id, { tableData: nextTableData })
+                        }
+                      />
+                    ) : block.type === 'equation' ? (
+                      <EquationBlock
+                        blockId={block.id}
+                        expression={block.content}
+                        readOnly={isReadOnly}
+                        onChange={(expr) => onUpdateBlock(block.id, { content: expr })}
+                      />
+                    ) : block.type === 'bookmark' || block.type === 'embed' ? (
+                      <BookmarkEmbedBlock
+                        blockId={block.id}
+                        mode={block.type}
+                        rawUrl={block.imageUrl}
+                        embedMeta={block.embedMeta}
+                        caption={block.content}
+                        readOnly={isReadOnly}
+                        onChange={(patch) => onUpdateBlock(block.id, patch)}
+                      />
                     ) : block.type === 'callout' ? (
                       <div className="my-1.5 flex items-start gap-3 rounded-lg border border-black/[0.07] bg-[#F7F6F3] px-4 py-3.5 dark:border-white/[0.08] dark:bg-[#242424]">
                         {isReadOnly ? (
@@ -2663,15 +2764,47 @@ export function BlockEditor({
                               {block.content ? renderInlineContent(block.content) : <span className="text-[#9B9A97]">Callout note...</span>}
                             </div>
                           )}
+                          <NestedChildBlocksList
+                            parentBlockId={block.id}
+                            childrenBlocks={childrenByParentId.get(block.id) ?? []}
+                            readOnly={isReadOnly}
+                            onAddChildBlock={(childType) =>
+                              handleAddNestedChildBlock(block.id, childType)
+                            }
+                            onUpdateBlock={onUpdateBlock}
+                            onDeleteBlock={onDeleteBlock}
+                          />
                         </div>
                       </div>
-                    ) : block.type === 'toggle' ? (
+                    ) : block.type === 'toggle' ||
+                      block.type === 'toggle_h1' ||
+                      block.type === 'toggle_h2' ||
+                      block.type === 'toggle_h3' ? (
                       (() => {
                         const toggleCollapsed = isReadOnly
                           ? (localToggleCollapsed[block.id] ?? Boolean(block.collapsed))
                           : Boolean(block.collapsed);
+                        const isToggleHeading = block.type !== 'toggle';
+                        const headingTitleClass =
+                          block.type === 'toggle_h1'
+                            ? 'text-[26px] font-bold leading-tight tracking-[-0.02em] text-[#37352F] dark:text-white'
+                            : block.type === 'toggle_h2'
+                              ? 'text-[20px] font-semibold leading-snug tracking-[-0.01em] text-[#37352F] dark:text-white'
+                              : block.type === 'toggle_h3'
+                                ? 'text-[16.5px] font-semibold leading-snug text-[#37352F] dark:text-white'
+                                : 'font-medium leading-relaxed text-[#37352F] dark:text-[#E6E5E1]';
+                        const chevronTopClass =
+                          block.type === 'toggle_h1'
+                            ? 'mt-2'
+                            : block.type === 'toggle_h2'
+                              ? 'mt-1.5'
+                              : 'mt-1';
+                        const nestedChildren = childrenByParentId.get(block.id) ?? [];
                         return (
-                          <div className="my-1 rounded-md py-0.5">
+                          <div
+                            data-testid={`toggle-block-${block.id}`}
+                            className={`${isToggleHeading ? 'mt-3' : 'my-1'} rounded-md py-0.5`}
+                          >
                             <div className="flex items-start gap-1.5">
                               <button
                                 type="button"
@@ -2687,7 +2820,7 @@ export function BlockEditor({
                                 }}
                                 aria-label={toggleCollapsed ? 'Expand toggle' : 'Collapse toggle'}
                                 aria-expanded={!toggleCollapsed}
-                                className="mt-1 flex h-5 w-5 shrink-0 items-center justify-center rounded text-[#787774] hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
+                                className={`${chevronTopClass} flex h-5 w-5 shrink-0 items-center justify-center rounded text-[#787774] hover:bg-black/[0.06] dark:hover:bg-white/[0.08]`}
                               >
                                 {toggleCollapsed ? (
                                   <ChevronRight className="h-4 w-4" />
@@ -2697,7 +2830,7 @@ export function BlockEditor({
                               </button>
                               <div className="min-w-0 flex-1">
                                 {isReadOnly ? (
-                                  <div className="font-medium leading-relaxed text-[#37352F] dark:text-[#E6E5E1]">
+                                  <div className={headingTitleClass}>
                                     {renderInlineContent(block.content)}
                                   </div>
                                 ) : (
@@ -2712,27 +2845,54 @@ export function BlockEditor({
                                     onBlur={() => setFocusedBlockId(null)}
                                     onKeyDown={(e) => handleBlockKeyDown(e, block, index)}
                                     rows={1}
-                                    placeholder="Toggle heading..."
-                                    className="w-full resize-none bg-transparent font-medium leading-relaxed text-[#37352F] outline-none dark:text-[#E6E5E1]"
+                                    placeholder={
+                                      block.type === 'toggle_h1'
+                                        ? 'Toggle Heading 1...'
+                                        : block.type === 'toggle_h2'
+                                          ? 'Toggle Heading 2...'
+                                          : block.type === 'toggle_h3'
+                                            ? 'Toggle Heading 3...'
+                                            : 'Toggle heading...'
+                                    }
+                                    className={`w-full resize-none bg-transparent outline-none ${headingTitleClass}`}
                                   />
                                 )}
-                                {!toggleCollapsed &&
-                                  (isReadOnly ? (
-                                    block.toggleBody ? (
-                                      <div className="mt-1 whitespace-pre-wrap rounded-md bg-[#FAFAFA] px-3 py-2 text-[14px] leading-relaxed text-[#5A5852] dark:bg-[#222222] dark:text-[#B4B3AE]">
-                                        {renderInlineContent(block.toggleBody)}
-                                      </div>
-                                    ) : null
-                                  ) : (
-                                    <textarea
-                                      aria-label="Toggle body"
-                                      value={block.toggleBody ?? ''}
-                                      onChange={(e) => onUpdateBlock(block.id, { toggleBody: e.target.value })}
-                                      rows={Math.max(2, (block.toggleBody ?? '').split('\n').length)}
-                                      placeholder="Add nested details inside this toggle..."
-                                      className="mt-1 w-full resize-none rounded-md bg-[#FAFAFA] px-3 py-2 text-[14px] leading-relaxed text-[#5A5852] outline-none focus:bg-[#F5F5F3] dark:bg-[#222222] dark:text-[#B4B3AE] dark:focus:bg-[#262626]"
+                                {!toggleCollapsed && (
+                                  <div className="mt-1 space-y-1.5 border-l border-black/[0.08] pl-3 dark:border-white/[0.1]">
+                                    {isReadOnly ? (
+                                      block.toggleBody ? (
+                                        <div className="whitespace-pre-wrap rounded-md bg-[#FAFAFA] px-3 py-2 text-[14px] leading-relaxed text-[#5A5852] dark:bg-[#222222] dark:text-[#B4B3AE]">
+                                          {renderInlineContent(block.toggleBody)}
+                                        </div>
+                                      ) : null
+                                    ) : block.type === 'toggle' || Boolean(block.toggleBody) ? (
+                                      <textarea
+                                        aria-label="Toggle body"
+                                        value={block.toggleBody ?? ''}
+                                        onChange={(e) =>
+                                          onUpdateBlock(block.id, { toggleBody: e.target.value })
+                                        }
+                                        rows={Math.max(
+                                          nestedChildren.length > 0 ? 1 : 2,
+                                          (block.toggleBody ?? '').split('\n').length
+                                        )}
+                                        placeholder="Add nested details inside this toggle..."
+                                        className="w-full resize-none rounded-md bg-[#FAFAFA] px-3 py-2 text-[14px] leading-relaxed text-[#5A5852] outline-none focus:bg-[#F5F5F3] dark:bg-[#222222] dark:text-[#B4B3AE] dark:focus:bg-[#262626]"
+                                      />
+                                    ) : null}
+
+                                    <NestedChildBlocksList
+                                      parentBlockId={block.id}
+                                      childrenBlocks={nestedChildren}
+                                      readOnly={isReadOnly}
+                                      onAddChildBlock={(childType) =>
+                                        handleAddNestedChildBlock(block.id, childType)
+                                      }
+                                      onUpdateBlock={onUpdateBlock}
+                                      onDeleteBlock={onDeleteBlock}
                                     />
-                                  ))}
+                                  </div>
+                                )}
                               </div>
                             </div>
                           </div>
@@ -2753,6 +2913,7 @@ export function BlockEditor({
                             : cols.length === 3
                               ? 'md:grid-cols-3'
                               : 'md:grid-cols-2';
+                        const parentColChildren = childrenByParentId.get(block.id);
                         return (
                           <div
                             data-testid={`columns-block-${block.id}`}
@@ -2795,32 +2956,50 @@ export function BlockEditor({
                               </div>
                             )}
                             <div className={`grid grid-cols-1 gap-3 ${gridCls}`}>
-                              {cols.map((col, colIdx) => (
-                                <div
-                                  key={col.id}
-                                  className="rounded-md border border-black/[0.06] bg-white p-2.5 dark:border-white/[0.07] dark:bg-[#191919]"
-                                >
-                                  {isReadOnly ? (
-                                    <div className="whitespace-pre-wrap text-[14px] leading-relaxed text-[#37352F] dark:text-[#E6E5E1]">
-                                      {col.content ? renderInlineContent(col.content) : '—'}
-                                    </div>
-                                  ) : (
-                                    <textarea
-                                      aria-label={`Column ${colIdx + 1}`}
-                                      value={col.content}
-                                      rows={Math.max(2, col.content.split('\n').length)}
-                                      placeholder={`Column ${colIdx + 1}...`}
-                                      onChange={(e) => {
-                                        const nextCols = cols.map((c, idx) =>
-                                          idx === colIdx ? { ...c, content: e.target.value } : c
-                                        );
-                                        onUpdateBlock(block.id, { columns: nextCols });
-                                      }}
-                                      className="w-full resize-none bg-transparent text-[14px] leading-relaxed text-[#37352F] outline-none dark:text-[#E6E5E1]"
+                              {cols.map((col, colIdx) => {
+                                const colChildren = getColumnChildBlocks(
+                                  parentColChildren,
+                                  col.id,
+                                  cols[0]?.id
+                                );
+                                return (
+                                  <div
+                                    key={col.id}
+                                    className="rounded-md border border-black/[0.06] bg-white p-2.5 dark:border-white/[0.07] dark:bg-[#191919]"
+                                  >
+                                    {isReadOnly ? (
+                                      <div className="whitespace-pre-wrap text-[14px] leading-relaxed text-[#37352F] dark:text-[#E6E5E1]">
+                                        {col.content ? renderInlineContent(col.content) : '—'}
+                                      </div>
+                                    ) : (
+                                      <textarea
+                                        aria-label={`Column ${colIdx + 1}`}
+                                        value={col.content}
+                                        rows={Math.max(2, col.content.split('\n').length)}
+                                        placeholder={`Column ${colIdx + 1}...`}
+                                        onChange={(e) => {
+                                          const nextCols = cols.map((c, idx) =>
+                                            idx === colIdx ? { ...c, content: e.target.value } : c
+                                          );
+                                          onUpdateBlock(block.id, { columns: nextCols });
+                                        }}
+                                        className="w-full resize-none bg-transparent text-[14px] leading-relaxed text-[#37352F] outline-none dark:text-[#E6E5E1]"
+                                      />
+                                    )}
+                                    <NestedChildBlocksList
+                                      parentBlockId={block.id}
+                                      columnId={col.id}
+                                      childrenBlocks={colChildren}
+                                      readOnly={isReadOnly}
+                                      onAddChildBlock={(childType) =>
+                                        handleAddNestedChildBlock(block.id, childType, col.id)
+                                      }
+                                      onUpdateBlock={onUpdateBlock}
+                                      onDeleteBlock={onDeleteBlock}
                                     />
-                                  )}
-                                </div>
-                              ))}
+                                  </div>
+                                );
+                              })}
                             </div>
                           </div>
                         );
@@ -2893,6 +3072,16 @@ export function BlockEditor({
                                 className="w-full resize-none bg-transparent text-[14.5px] leading-relaxed text-[#37352F] outline-none dark:text-[#E6E5E1]"
                               />
                             )}
+                            <NestedChildBlocksList
+                              parentBlockId={block.id}
+                              childrenBlocks={childrenByParentId.get(block.id) ?? []}
+                              readOnly={isReadOnly}
+                              onAddChildBlock={(childType) =>
+                                handleAddNestedChildBlock(block.id, childType)
+                              }
+                              onUpdateBlock={onUpdateBlock}
+                              onDeleteBlock={onDeleteBlock}
+                            />
                           </div>
                         );
                       })()
@@ -2967,6 +3156,14 @@ export function BlockEditor({
                           onUpdateBlock(block.id, { linkedDbConfig: nextConfig })
                         }
                         onOpenSourcePage={onNavigatePage}
+                        onOpenRowInSidePeek={(srcPageId, rowId) => {
+                          const rpId = onEnsureSourceDbRowPage?.(srcPageId, rowId);
+                          if (rpId && onOpenInSplit) {
+                            onOpenInSplit(rpId);
+                          } else {
+                            onNavigatePage(srcPageId);
+                          }
+                        }}
                         onUpdateSourceDbRow={(srcPageId, rowId, propId, val) =>
                           onUpdateSourceDbRow?.(srcPageId, rowId, propId, val)
                         }
@@ -3306,16 +3503,6 @@ export function BlockEditor({
                                 <span>{sug.label}</span>
                               </button>
                             ))}
-                            <button
-                              type="button"
-                              data-testid="smart-context-ai-btn"
-                              disabled={loadingAiSmart}
-                              onClick={() => void requestAiSmartContext(block, index)}
-                              title="Ask your configured AI provider (PII anonymized locally before send)"
-                              className="ml-auto inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10.5px] text-[#787774] transition-colors hover:bg-black/[0.06] hover:text-[#37352F] disabled:opacity-50 dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
-                            >
-                              {loadingAiSmart ? 'Thinking…' : 'AI Suggest'}
-                            </button>
                           </div>
                         );
                       })()}

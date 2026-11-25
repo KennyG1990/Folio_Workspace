@@ -2,10 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { NotionPage } from '../types/notion';
 import {
+  buildSampleNotionWorkspaceFleet,
   buildSampleNotionWorkspaceSnapshot,
   extractRichTextToMarkdown,
   normalizeNotionId,
+  parseMultiNotionSnapshotsJson,
   parseNotionSnapshotJson,
+  planMultiNotionWorkspacesImport,
   planNotionWorkspaceImport,
   sanitizeExternalUrl,
   translateNotionBlockTree,
@@ -316,3 +319,227 @@ test('parseNotionSnapshotJson rejects invalid JSON cleanly without throwing', ()
     assert.equal(validSearch.snapshot.pages.length, 1);
   }
 });
+
+test('planMultiNotionWorkspacesImport scales cleanly to 55 Notion workspaces with folder grouping, zero collisions, and idempotent re-imports', () => {
+  const fleet = buildSampleNotionWorkspaceFleet(55);
+  assert.equal(fleet.length, 55);
+
+  const plan = planMultiNotionWorkspacesImport(
+    {},
+    fleet,
+    { conflictPolicy: 'update_existing', groupWorkspacesIntoFolders: true },
+    '1795567000000-0001-fleet55'
+  );
+
+  // Every single one of the 55 workspaces is included and grouped into its own folder page
+  assert.equal(plan.workspaceCount, 55);
+  assert.equal(plan.selectedWorkspaceCount, 55);
+  assert.equal(plan.groupedIntoFolders, true);
+  assert.equal(plan.workspaceSummaries.length, 55);
+  assert.equal(plan.databaseCount, 55);
+  assert.equal(plan.databaseRowCount, 55);
+
+  // Each workspace produces: 1 Workspace Folder Hub + 2 pages + 1 database = 4 Folio pages => 55 * 4 = 220 pages!
+  assert.equal(plan.plannedPages.length, 220);
+  assert.equal(plan.createCount, 220);
+  assert.equal(plan.duplicateCount, 0);
+
+  const uniqueTargetIds = new Set(plan.plannedPages.map((p) => p.targetPageId));
+  assert.equal(uniqueTargetIds.size, 220);
+
+  // Verify top-level pages in Folio are strictly the 55 Workspace Folder Hub pages
+  const rootPages = plan.plannedPages.filter((p) => p.resolvedParentPageId === null);
+  assert.equal(rootPages.length, 55);
+
+  // Re-import all 55 workspaces -> 0 creates, 220 updates, 0 duplicates
+  const existingMap: Record<string, NotionPage> = {};
+  for (const pp of plan.plannedPages) {
+    existingMap[pp.targetPageId] = pp.pageObject;
+  }
+
+  const reimportPlan = planMultiNotionWorkspacesImport(existingMap, fleet, {
+    conflictPolicy: 'update_existing',
+    groupWorkspacesIntoFolders: true,
+  });
+  assert.equal(reimportPlan.createCount, 0);
+  assert.equal(reimportPlan.updateCount, 220);
+  assert.equal(reimportPlan.duplicateCount, 0);
+});
+
+test('parseMultiNotionSnapshotsJson and cross-workspace template ID collision guard', () => {
+  const s1 = buildSampleNotionWorkspaceSnapshot();
+  const s2: NotionWorkspaceSnapshot = {
+    ...buildSampleNotionWorkspaceSnapshot(),
+    workspaceName: 'Cloned Template Workspace Two',
+    workspaceId: 'eeeeeeee-ffff-0000-1111-222222222222',
+  };
+
+  // Multi-workspace JSON bundle `{ workspaces: [s1, s2] }`
+  const parsedBundle = parseMultiNotionSnapshotsJson(
+    JSON.stringify({ workspaces: [s1, s2] })
+  );
+  assert.equal(parsedBundle.ok, true);
+  if (!parsedBundle.ok) return;
+  assert.equal(parsedBundle.snapshots.length, 2);
+
+  // Even though s1 and s2 have identical Notion page UUIDs inside them, neither overwrites the other!
+  const collisionPlan = planMultiNotionWorkspacesImport({}, parsedBundle.snapshots, {
+    groupWorkspacesIntoFolders: true,
+  });
+  assert.equal(collisionPlan.selectedWorkspaceCount, 2);
+  // 2 workspace hubs + (5 pages * 2) = 12 distinct Folio pages
+  assert.equal(collisionPlan.plannedPages.length, 12);
+  assert.equal(
+    new Set(collisionPlan.plannedPages.map((p) => p.targetPageId)).size,
+    12
+  );
+});
+
+test('1:1 Notion parity translates table, equation, toggleable headings, bookmarks, and rich database columns natively', () => {
+  const richSnapshot: NotionWorkspaceSnapshot = {
+    version: 'notion-snapshot-v1',
+    workspaceName: 'Parity Test Space',
+    exportedAt: '2026-11-24T20:00:00.000Z',
+    pages: [
+      {
+        object: 'page',
+        id: '99999999-1111-2222-3333-444444444444',
+        parent: { type: 'workspace', workspace: true },
+        properties: {
+          title: { type: 'title', title: [{ type: 'text', plain_text: 'Rich Blocks Page' }] },
+        },
+        blocks: [
+          {
+            id: 'th2',
+            type: 'heading_2',
+            heading_2: {
+              is_toggleable: true,
+              rich_text: [{ type: 'text', plain_text: 'Collapsible Spec Section' }],
+            },
+            children: [
+              {
+                id: 'th2_c1',
+                type: 'paragraph',
+                paragraph: { rich_text: [{ type: 'text', plain_text: 'Hidden detail inside toggle heading' }] },
+              },
+            ],
+          },
+          {
+            id: 'eq1',
+            type: 'equation',
+            equation: { expression: '\\Delta E = m c^2' },
+          },
+          {
+            id: 'bm1',
+            type: 'bookmark',
+            bookmark: {
+              url: 'https://developer.mozilla.org/en-US/',
+              caption: [{ type: 'text', plain_text: 'MDN Docs' }],
+            },
+          },
+          {
+            id: 'tbl1',
+            type: 'table',
+            table: { has_column_header: true, has_row_header: false },
+            children: [
+              {
+                id: 'tr1',
+                type: 'table_row',
+                table_row: {
+                  cells: [
+                    [{ type: 'text', plain_text: 'Service' }],
+                    [{ type: 'text', plain_text: 'SLA' }],
+                  ],
+                },
+              },
+              {
+                id: 'tr2',
+                type: 'table_row',
+                table_row: {
+                  cells: [
+                    [{ type: 'text', plain_text: 'Sync Engine' }],
+                    [{ type: 'text', plain_text: '99.99%' }],
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    databases: [
+      {
+        object: 'database',
+        id: '88888888-1111-2222-3333-444444444444',
+        parent: { type: 'workspace', workspace: true },
+        title: [{ type: 'text', plain_text: 'RFC Ledger' }],
+        properties: {
+          Name: { id: 'title', type: 'title' },
+          ID: { id: 'uid', type: 'unique_id', unique_id: { prefix: 'RFC' } },
+          Contact: { id: 'em', type: 'email' },
+          Attachments: { id: 'fl', type: 'files' },
+          Score: { id: 'fm', type: 'formula', formula: { expression: '10 * 4' } },
+          Created: { id: 'ct', type: 'created_time' },
+        },
+        rows: [
+          {
+            object: 'page',
+            id: '77777777-1111-2222-3333-444444444444',
+            created_time: '2026-11-20T10:00:00.000Z',
+            properties: {
+              Name: { type: 'title', title: [{ type: 'text', plain_text: 'CRDT Sync Spec' }] },
+              ID: { type: 'unique_id', unique_id: { prefix: 'RFC', number: 42 } },
+              Contact: { type: 'email', email: 'arch@acme.dev' },
+              Attachments: {
+                type: 'files',
+                files: [{ name: 'diagram.pdf', external: { url: 'https://acme.dev/diagram.pdf' } }],
+              },
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  const plan = planNotionWorkspaceImport({}, richSnapshot, {}, '1795569000000-0001-test');
+  const richPage = plan.plannedPages.find((p) => p.title === 'Rich Blocks Page');
+  assert.ok(richPage);
+  const blocks = Object.values(richPage.pageObject.blocks);
+
+  const toggleH2 = blocks.find((b) => b.type === 'toggle_h2');
+  assert.ok(toggleH2);
+  assert.equal(toggleH2.content, 'Collapsible Spec Section');
+  assert.match(toggleH2.toggleBody ?? '', /Hidden detail inside toggle heading/);
+
+  const eqBlk = blocks.find((b) => b.type === 'equation');
+  assert.ok(eqBlk);
+  assert.equal(eqBlk.content, '\\Delta E = m c^2');
+
+  const bmBlk = blocks.find((b) => b.type === 'bookmark');
+  assert.ok(bmBlk);
+  assert.equal(bmBlk.embedMeta?.url, 'https://developer.mozilla.org/en-US/');
+
+  const tblBlk = blocks.find((b) => b.type === 'simple_table');
+  assert.ok(tblBlk);
+  assert.equal(tblBlk.tableData?.hasColumnHeader, true);
+  assert.deepEqual(tblBlk.tableData?.rows, [
+    ['Service', 'SLA'],
+    ['Sync Engine', '99.99%'],
+  ]);
+
+  const dbPage = plan.plannedPages.find((p) => p.pageType === 'database');
+  assert.ok(dbPage);
+  const db = dbPage.pageObject.database!;
+  assert.equal(db.syncSource?.provider, 'notion');
+  assert.equal(db.nextUniqueIdSeq, 43);
+  assert.equal(db.properties.find((p) => p.name === 'ID')?.type, 'unique_id');
+  assert.equal(db.properties.find((p) => p.name === 'Contact')?.type, 'email');
+  assert.equal(db.properties.find((p) => p.name === 'Attachments')?.type, 'files');
+  assert.equal(db.properties.find((p) => p.name === 'Score')?.type, 'formula');
+  assert.equal(db.properties.find((p) => p.name === 'Created')?.type, 'created_time');
+
+  const importedRow = Object.values(db.rows)[0];
+  assert.equal(importedRow.properties.prop_uid, 'RFC-42');
+  assert.deepEqual(importedRow.properties.prop_fl, ['https://acme.dev/diagram.pdf']);
+});
+

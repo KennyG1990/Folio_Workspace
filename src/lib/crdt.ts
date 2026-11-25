@@ -200,6 +200,7 @@ function cloneDatabaseRow(row: DatabaseRow): DatabaseRow {
   return {
     ...row,
     properties,
+    ...(row.blockedByRowIds ? { blockedByRowIds: [...row.blockedByRowIds] } : {}),
     ...(row.propertyHlcs ? { propertyHlcs: { ...row.propertyHlcs } } : {}),
     ...(row.comments ? { comments: row.comments.map((c) => ({ ...c })) } : {}),
   };
@@ -285,9 +286,16 @@ export function mergeDatabaseRow(local: DatabaseRow | undefined, remote: Databas
   }
 
   const resolvedPageId = rowWinner.pageId ?? rowLoser.pageId;
+  const resolvedCreatedAt =
+    local.createdAt !== undefined && remote.createdAt !== undefined
+      ? Math.min(local.createdAt, remote.createdAt)
+      : (local.createdAt ?? remote.createdAt);
+
   return {
     ...rowWinner,
     ...(resolvedPageId !== undefined ? { pageId: resolvedPageId } : {}),
+    ...(resolvedCreatedAt !== undefined ? { createdAt: resolvedCreatedAt } : {}),
+    ...(rowWinner.blockedByRowIds ? { blockedByRowIds: [...rowWinner.blockedByRowIds] } : {}),
     properties: mergedProps,
     ...(hasAnyPropHlcMap ? { propertyHlcs: mergedPropHlcs } : {}),
     ...(mergedComments !== undefined ? { comments: mergedComments } : {}),
@@ -309,6 +317,11 @@ export function mergeDatabase(
       ? metaWinner.savedViews
       : metaLoser.savedViews;
   const effectiveActiveViewId = metaWinner.activeViewId ?? metaLoser.activeViewId;
+  const effectiveTemplates =
+    metaWinner.templates && metaWinner.templates.length > 0
+      ? metaWinner.templates
+      : metaLoser.templates;
+  const maxSeq = Math.max(local.nextUniqueIdSeq ?? 0, remote.nextUniqueIdSeq ?? 0);
   const mergedRows: Record<string, DatabaseRow> = {};
   const rowIds = new Set([...Object.keys(local.rows), ...Object.keys(remote.rows)]);
 
@@ -327,10 +340,18 @@ export function mergeDatabase(
   return {
     ...metaWinner,
     ...(effectiveActiveViewId !== undefined ? { activeViewId: effectiveActiveViewId } : {}),
+    ...(maxSeq > 0 ? { nextUniqueIdSeq: maxSeq } : {}),
     properties: metaWinner.properties.map((p) => ({
       ...p,
       options: p.options ? [...p.options] : undefined,
       optionColors: p.optionColors ? { ...p.optionColors } : undefined,
+      statusGroups: p.statusGroups
+        ? {
+            todo: [...p.statusGroups.todo],
+            inProgress: [...p.statusGroups.inProgress],
+            complete: [...p.statusGroups.complete],
+          }
+        : undefined,
     })),
     savedViews: effectiveSavedViews
       ? effectiveSavedViews.map((v) => ({
@@ -340,6 +361,30 @@ export function mergeDatabase(
           hiddenPropertyIds: v.hiddenPropertyIds ? [...v.hiddenPropertyIds] : undefined,
         }))
       : undefined,
+    templates: effectiveTemplates
+      ? effectiveTemplates.map((t) => ({
+          ...t,
+          defaultProperties: { ...t.defaultProperties },
+        }))
+      : undefined,
+    formConfig: metaWinner.formConfig
+      ? {
+          ...metaWinner.formConfig,
+          requiredPropIds: metaWinner.formConfig.requiredPropIds
+            ? [...metaWinner.formConfig.requiredPropIds]
+            : undefined,
+          hiddenPropIds: metaWinner.formConfig.hiddenPropIds
+            ? [...metaWinner.formConfig.hiddenPropIds]
+            : undefined,
+        }
+      : metaLoser.formConfig
+        ? { ...metaLoser.formConfig }
+        : undefined,
+    syncSource: metaWinner.syncSource
+      ? { ...metaWinner.syncSource }
+      : metaLoser.syncSource
+        ? { ...metaLoser.syncSource }
+        : undefined,
     rows: mergedRows,
   };
 }
@@ -355,6 +400,13 @@ function cloneDatabase(db: NotionDatabase): NotionDatabase {
       ...p,
       options: p.options ? [...p.options] : undefined,
       optionColors: p.optionColors ? { ...p.optionColors } : undefined,
+      statusGroups: p.statusGroups
+        ? {
+            todo: [...p.statusGroups.todo],
+            inProgress: [...p.statusGroups.inProgress],
+            complete: [...p.statusGroups.complete],
+          }
+        : undefined,
     })),
     savedViews: db.savedViews
       ? db.savedViews.map((v) => ({
@@ -364,6 +416,20 @@ function cloneDatabase(db: NotionDatabase): NotionDatabase {
           hiddenPropertyIds: v.hiddenPropertyIds ? [...v.hiddenPropertyIds] : undefined,
         }))
       : undefined,
+    templates: db.templates
+      ? db.templates.map((t) => ({
+          ...t,
+          defaultProperties: { ...t.defaultProperties },
+        }))
+      : undefined,
+    formConfig: db.formConfig
+      ? {
+          ...db.formConfig,
+          requiredPropIds: db.formConfig.requiredPropIds ? [...db.formConfig.requiredPropIds] : undefined,
+          hiddenPropIds: db.formConfig.hiddenPropIds ? [...db.formConfig.hiddenPropIds] : undefined,
+        }
+      : undefined,
+    syncSource: db.syncSource ? { ...db.syncSource } : undefined,
     rows,
   };
 }
@@ -409,6 +475,10 @@ export function mergePage(local: NotionPage | undefined, remote: NotionPage): No
           {
             ...v,
             columns: v.columns ? v.columns.map((c) => ({ ...c })) : undefined,
+            tableData: v.tableData
+              ? { ...v.tableData, rows: v.tableData.rows.map((r) => [...r]) }
+              : undefined,
+            embedMeta: v.embedMeta ? { ...v.embedMeta } : undefined,
             sketchStrokes: v.sketchStrokes ? v.sketchStrokes.map((s) => ({ ...s, points: [...s.points] })) : undefined,
           },
         ])

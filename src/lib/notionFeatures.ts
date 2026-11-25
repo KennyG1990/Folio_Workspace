@@ -93,9 +93,13 @@ function tokenizeFormula(expr: string): Token[] {
 }
 
 /**
- * Pure recursive-descent database formula evaluator.
- * Supports: prop("Name"), if(cond, a, b), round(n), daysUntil(date), progress(done, total),
- * concat(a, b, ...), len(s), arithmetic (+ - * /), comparisons (== != > < >= <=).
+ * Pure recursive-descent database formula evaluator (Formula 2.0 compatible, zero eval/Function).
+ * Supports: prop("Name"), if(cond, a, b), and(...), or(...), not(x), empty(x),
+ * round(n, digits), ceil(n), floor(n), abs(n), min(...), max(...),
+ * dateBetween(d1, d2, unit), dateAdd(d, n, unit), formatDate(d, fmt), daysUntil(date), now(), today(),
+ * contains(s, sub), upper(s), lower(s), replace(s, pat, rep), trim(s), concat(...), len(s),
+ * count(x), join(x, sep), includes(x, item), progress(done, total),
+ * arithmetic (+ - * /), comparisons (== != > < >= <=).
  */
 export function evaluateDatabaseFormula(
   expression: string,
@@ -105,7 +109,7 @@ export function evaluateDatabaseFormula(
 ): string {
   const trimmed = expression.trim();
   if (!trimmed) return '—';
-  if (trimmed.length > 240 || FORBIDDEN_FORMULA_TOKENS.test(trimmed)) {
+  if (trimmed.length > 600 || FORBIDDEN_FORMULA_TOKENS.test(trimmed)) {
     return '#BLOCKED';
   }
 
@@ -114,6 +118,19 @@ export function evaluateDatabaseFormula(
     propByName.set(p.name.toLowerCase(), p);
     propByName.set(p.id.toLowerCase(), p);
   }
+
+  const toIsoDateStr = (ms: number): string => {
+    if (!Number.isFinite(ms)) return '';
+    return new Date(ms).toISOString().slice(0, 10);
+  };
+
+  const parseDateMs = (val: FormulaVal | undefined): number | null => {
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+    const s = String(val ?? '').trim();
+    if (!s) return null;
+    const parsed = Date.parse(s.length === 10 ? `${s}T00:00:00Z` : s);
+    return Number.isNaN(parsed) ? null : parsed;
+  };
 
   try {
     const tokens = tokenizeFormula(trimmed);
@@ -214,18 +231,44 @@ export function evaluateDatabaseFormula(
             const name = String(args[0] ?? '').toLowerCase();
             const found = propByName.get(name);
             if (!found) return '';
+            if (found.type === 'created_time' && !row.properties[found.id] && row.createdAt) {
+              return toIsoDateStr(row.createdAt);
+            }
+            if (found.type === 'last_edited_time' && !row.properties[found.id] && row.updatedAt) {
+              return toIsoDateStr(row.updatedAt);
+            }
             const raw = row.properties[found.id];
             if (Array.isArray(raw)) return raw.join(', ');
             return raw ?? '';
           }
-          if (fn === 'if') {
+          if (fn === 'if' || fn === 'ifs') {
             return Boolean(args[0]) ? (args[1] ?? '') : (args[2] ?? '');
+          }
+          if (fn === 'and') {
+            return args.every((a) => Boolean(a));
+          }
+          if (fn === 'or') {
+            return args.some((a) => Boolean(a));
+          }
+          if (fn === 'not') {
+            return !Boolean(args[0]);
+          }
+          if (fn === 'empty') {
+            const v = args[0];
+            if (v === undefined || v === null || v === false) return true;
+            return String(v).trim().length === 0;
           }
           if (fn === 'round') {
             const n = Number(args[0] ?? 0);
             const digits = Number(args[1] ?? 0);
             const factor = Math.pow(10, Math.max(0, Math.min(4, digits)));
             return Math.round(n * factor) / factor;
+          }
+          if (fn === 'ceil') {
+            return Math.ceil(Number(args[0] ?? 0));
+          }
+          if (fn === 'floor') {
+            return Math.floor(Number(args[0] ?? 0));
           }
           if (fn === 'abs') {
             return Math.abs(Number(args[0] ?? 0));
@@ -238,14 +281,57 @@ export function evaluateDatabaseFormula(
             const nums = args.map((a) => Number(a)).filter((n) => Number.isFinite(n));
             return nums.length > 0 ? Math.max(...nums) : 0;
           }
+          if (fn === 'now' || fn === 'today') {
+            return toIsoDateStr(nowMs);
+          }
           if (fn === 'daysuntil') {
-            const dateStr = String(args[0] ?? '').trim();
-            if (!dateStr) return 'No date';
-            const parsed = Date.parse(dateStr);
-            if (Number.isNaN(parsed)) return 'Invalid date';
+            const parsed = parseDateMs(args[0]);
+            if (parsed === null) return String(args[0] ?? '').trim() ? 'Invalid date' : 'No date';
             const diffDays = Math.ceil((parsed - nowMs) / (1000 * 60 * 60 * 24));
             if (diffDays === 0) return 'Due today';
             return diffDays > 0 ? `in ${diffDays}d` : `${Math.abs(diffDays)}d overdue`;
+          }
+          if (fn === 'datebetween') {
+            const d1 = parseDateMs(args[0]);
+            const d2 = parseDateMs(args[1]);
+            const unit = String(args[2] ?? 'days').toLowerCase();
+            if (d1 === null || d2 === null) return 0;
+            const diffMs = d1 - d2;
+            if (unit.startsWith('hour')) return Math.trunc(diffMs / (1000 * 60 * 60));
+            if (unit.startsWith('week')) return Math.trunc(diffMs / (1000 * 60 * 60 * 24 * 7));
+            if (unit.startsWith('month')) return Math.trunc(diffMs / (1000 * 60 * 60 * 24 * 30));
+            if (unit.startsWith('year')) return Math.trunc(diffMs / (1000 * 60 * 60 * 24 * 365));
+            return Math.trunc(diffMs / (1000 * 60 * 60 * 24));
+          }
+          if (fn === 'dateadd' || fn === 'datesubtract') {
+            const baseMs = parseDateMs(args[0]);
+            const deltaRaw = Number(args[1] ?? 0);
+            const delta = fn === 'datesubtract' ? -deltaRaw : deltaRaw;
+            const unit = String(args[2] ?? 'days').toLowerCase();
+            if (baseMs === null || !Number.isFinite(delta)) return '';
+            const dt = new Date(baseMs);
+            if (unit.startsWith('year')) dt.setUTCFullYear(dt.getUTCFullYear() + delta);
+            else if (unit.startsWith('month')) dt.setUTCMonth(dt.getUTCMonth() + delta);
+            else if (unit.startsWith('week')) dt.setUTCDate(dt.getUTCDate() + delta * 7);
+            else if (unit.startsWith('hour')) dt.setUTCHours(dt.getUTCHours() + delta);
+            else dt.setUTCDate(dt.getUTCDate() + delta);
+            return dt.toISOString().slice(0, 10);
+          }
+          if (fn === 'formatdate') {
+            const ms = parseDateMs(args[0]);
+            if (ms === null) return '';
+            const fmt = String(args[1] ?? 'YYYY-MM-DD');
+            const dt = new Date(ms);
+            const monthsShort = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+            const yyyy = String(dt.getUTCFullYear());
+            const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+            const dd = String(dt.getUTCDate()).padStart(2, '0');
+            const mmm = monthsShort[dt.getUTCMonth()];
+            return fmt
+              .replace(/YYYY/g, yyyy)
+              .replace(/MMM/g, mmm)
+              .replace(/MM/g, mm)
+              .replace(/DD/g, dd);
           }
           if (fn === 'progress') {
             const done = Number(args[0] ?? 0);
@@ -257,8 +343,48 @@ export function evaluateDatabaseFormula(
           if (fn === 'concat') {
             return args.map((a) => String(a ?? '')).join('');
           }
-          if (fn === 'len') {
+          if (fn === 'len' || fn === 'length') {
             return String(args[0] ?? '').length;
+          }
+          if (fn === 'contains') {
+            return String(args[0] ?? '')
+              .toLowerCase()
+              .includes(String(args[1] ?? '').toLowerCase());
+          }
+          if (fn === 'upper') {
+            return String(args[0] ?? '').toUpperCase();
+          }
+          if (fn === 'lower') {
+            return String(args[0] ?? '').toLowerCase();
+          }
+          if (fn === 'trim') {
+            return String(args[0] ?? '').trim();
+          }
+          if (fn === 'replace') {
+            const src = String(args[0] ?? '');
+            const needle = String(args[1] ?? '');
+            const rep = String(args[2] ?? '');
+            return needle ? src.split(needle).join(rep) : src;
+          }
+          if (fn === 'count') {
+            const rawStr = String(args[0] ?? '').trim();
+            if (!rawStr) return 0;
+            return rawStr.split(',').map((s) => s.trim()).filter(Boolean).length;
+          }
+          if (fn === 'join') {
+            const rawStr = String(args[0] ?? '').trim();
+            const sep = String(args[1] ?? ', ');
+            if (!rawStr) return '';
+            return rawStr.split(',').map((s) => s.trim()).filter(Boolean).join(sep);
+          }
+          if (fn === 'includes') {
+            const rawStr = String(args[0] ?? '').trim();
+            const needle = String(args[1] ?? '').trim().toLowerCase();
+            if (!rawStr || !needle) return false;
+            return rawStr
+              .split(',')
+              .map((s) => s.trim().toLowerCase())
+              .includes(needle);
           }
           return '#UNKNOWN_FN';
         }

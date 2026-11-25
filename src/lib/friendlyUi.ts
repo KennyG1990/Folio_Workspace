@@ -179,7 +179,19 @@ export const DATABASE_LAYOUT_OPTIONS: readonly DatabaseLayoutMetadata[] = [
     id: 'timeline',
     label: 'Timeline',
     shortLabel: 'Timeline',
-    description: 'Chronological schedule across dates',
+    description: 'Chronological schedule across dates and dependencies',
+  },
+  {
+    id: 'calendar',
+    label: 'Calendar',
+    shortLabel: 'Calendar',
+    description: 'Month and week calendar grid by date',
+  },
+  {
+    id: 'form',
+    label: 'Form',
+    shortLabel: 'Form',
+    description: 'Structured intake form that creates database rows',
   },
   {
     id: 'canvas',

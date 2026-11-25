@@ -68,6 +68,7 @@ interface TopBarProps {
   splitActive?: boolean;
   isCanvasMode?: boolean;
   updatesDrawerOpen?: boolean;
+  agentDisplayName?: string;
   authUser?: AuthUserProfile | null;
   inboxRefreshTick?: number;
   externalOpenInboxTick?: number;
@@ -120,6 +121,7 @@ export function TopBar({
   splitActive = false,
   isCanvasMode = false,
   updatesDrawerOpen = false,
+  agentDisplayName = 'Agent',
   authUser = null,
   inboxRefreshTick = 0,
   externalOpenInboxTick = 0,
@@ -229,6 +231,11 @@ export function TopBar({
           <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
             <FolderKanban className="h-3.5 w-3.5 opacity-75" />
             <span>Projects</span>
+          </div>
+        ) : activeView === 'jarvis-agent' ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <Bot className="h-3.5 w-3.5 opacity-75" />
+            <span>{agentDisplayName}</span>
           </div>
         ) : activeView === 'agent-board' ? (
           <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
@@ -1036,6 +1043,7 @@ export function TopBar({
           </>
         ) : (
           /* Non-page views: Aero Glass toggle + animated celestial day/night toggle */
+          <div className="flex items-center gap-1.5">
           <div className="flex items-center gap-1 rounded-2xl bg-black/[0.025] p-0.5 dark:bg-white/[0.04]">
             {onToggleAeroGlass && (
               <button
@@ -1083,6 +1091,7 @@ export function TopBar({
                 }`}
               />
             </button>
+          </div>
           </div>
         )}
       </div>

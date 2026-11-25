@@ -10,6 +10,7 @@ import type {
   NotionPage,
   PropertyValue,
   RollupAggregationType,
+  SimpleTableData,
 } from '../types/notion';
 import type {
   MigrationDryRunReport,
@@ -212,6 +213,31 @@ export interface NotionWorkspaceImportPlan extends MigrationDryRunReport {
   adaptedCount: number;
   guardrailNotices: NotionGuardrailNotice[];
   rootItems: NotionRootPreviewItem[];
+}
+
+export interface NotionMultiWorkspaceOptions extends NotionImportOptions {
+  selectedWorkspaceKeys?: string[];
+  groupWorkspacesIntoFolders?: boolean;
+}
+
+export interface NotionMultiWorkspaceItemSummary {
+  workspaceKey: string;
+  workspaceId: string;
+  workspaceName: string;
+  workspaceIcon: string;
+  pageCount: number;
+  databaseCount: number;
+  rowCount: number;
+  plannedCount: number;
+  alreadyImported: boolean;
+  selected: boolean;
+}
+
+export interface NotionMultiWorkspaceImportPlan extends NotionWorkspaceImportPlan {
+  workspaceCount: number;
+  selectedWorkspaceCount: number;
+  groupedIntoFolders: boolean;
+  workspaceSummaries: NotionMultiWorkspaceItemSummary[];
 }
 
 // ---------------------------------------------------------------------------
@@ -643,12 +669,20 @@ function extractFallbackSummaryFromUnknownBlock(block: NotionApiBlock, ctx: Tran
   return `Preserved ${label} — ${fragments.join(' · ')}`;
 }
 
-function convertTableBlockToMarkdown(block: NotionApiBlock, ctx: TranslationContext): string {
+function extractTableBlockData(block: NotionApiBlock, ctx: TranslationContext): SimpleTableData {
   const tablePayload = (block.table as Record<string, unknown> | undefined) ?? {};
-  const hasHeader = Boolean(tablePayload.has_column_header);
+  const hasColumnHeader = Boolean(tablePayload.has_column_header);
+  const hasRowHeader = Boolean(tablePayload.has_row_header);
   const rows = Array.isArray(block.children) ? block.children : [];
   if (rows.length === 0) {
-    return '| Empty Notion Table |\n| --- |';
+    return {
+      rows: [
+        ['Column 1', 'Column 2'],
+        ['', ''],
+      ],
+      hasColumnHeader,
+      hasRowHeader,
+    };
   }
 
   const parsedGrid: string[][] = [];
@@ -660,7 +694,6 @@ function convertTableBlockToMarkdown(block: NotionApiBlock, ctx: TranslationCont
     const cells = Array.isArray(rowPayload.cells) ? rowPayload.cells : [];
     const renderedCells = cells.map((cell) =>
       extractRichTextToMarkdown(cell, ctx)
-        .replace(/\|/g, '\\|')
         .replace(/\r?\n/g, ' ')
         .trim()
     );
@@ -669,7 +702,14 @@ function convertTableBlockToMarkdown(block: NotionApiBlock, ctx: TranslationCont
   }
 
   if (parsedGrid.length === 0) {
-    return '| Empty Notion Table |\n| --- |';
+    return {
+      rows: [
+        ['Column 1', 'Column 2'],
+        ['', ''],
+      ],
+      hasColumnHeader,
+      hasRowHeader,
+    };
   }
 
   const normalizedGrid = parsedGrid.map((r) => {
@@ -678,22 +718,11 @@ function convertTableBlockToMarkdown(block: NotionApiBlock, ctx: TranslationCont
     return padded;
   });
 
-  const lines: string[] = [];
-  if (hasHeader) {
-    lines.push(`| ${normalizedGrid[0].join(' | ')} |`);
-    lines.push(`| ${normalizedGrid[0].map(() => '---').join(' | ')} |`);
-    for (let i = 1; i < normalizedGrid.length; i += 1) {
-      lines.push(`| ${normalizedGrid[i].join(' | ')} |`);
-    }
-  } else {
-    const syntheticHeader = Array.from({ length: maxCols }, (_, idx) => `Column ${idx + 1}`);
-    lines.push(`| ${syntheticHeader.join(' | ')} |`);
-    lines.push(`| ${syntheticHeader.map(() => '---').join(' | ')} |`);
-    for (const r of normalizedGrid) {
-      lines.push(`| ${r.join(' | ')} |`);
-    }
-  }
-  return lines.join('\n');
+  return {
+    rows: normalizedGrid,
+    hasColumnHeader,
+    hasRowHeader,
+  };
 }
 
 function flattenBlocksToColumnMarkdown(blocks: DraftFolioBlock[]): string {
@@ -701,11 +730,14 @@ function flattenBlocksToColumnMarkdown(blocks: DraftFolioBlock[]): string {
     .map((b) => {
       switch (b.type) {
         case 'heading1':
-          return `# ${b.content}`;
+        case 'toggle_h1':
+          return `# ${b.content}${b.toggleBody ? `\n${b.toggleBody}` : ''}`;
         case 'heading2':
-          return `## ${b.content}`;
+        case 'toggle_h2':
+          return `## ${b.content}${b.toggleBody ? `\n${b.toggleBody}` : ''}`;
         case 'heading3':
-          return `### ${b.content}`;
+        case 'toggle_h3':
+          return `### ${b.content}${b.toggleBody ? `\n${b.toggleBody}` : ''}`;
         case 'bulleted_list':
           return `- ${b.content}`;
         case 'numbered_list':
@@ -718,6 +750,22 @@ function flattenBlocksToColumnMarkdown(blocks: DraftFolioBlock[]): string {
           return `${b.icon ? `${b.icon} ` : ''}${b.content}`;
         case 'code':
           return `\`\`\`${b.language || ''}\n${b.content}\n\`\`\``;
+        case 'equation':
+          return `$$${b.content}$$`;
+        case 'simple_table': {
+          const grid = b.tableData?.rows ?? [];
+          if (grid.length === 0) return '';
+          const header = `| ${grid[0].join(' | ')} |`;
+          const sep = `| ${grid[0].map(() => '---').join(' | ')} |`;
+          const rest = grid.slice(1).map((r) => `| ${r.join(' | ')} |`);
+          return [header, sep, ...rest].join('\n');
+        }
+        case 'bookmark':
+        case 'embed': {
+          const u = b.embedMeta?.url || b.imageUrl || '';
+          const label = b.embedMeta?.title || b.content || u;
+          return u ? `[${label}](${u})` : label;
+        }
         case 'divider':
           return '---';
         default:
@@ -823,21 +871,45 @@ export function translateNotionBlockTree(
           case 'heading_1':
           case 'heading_2':
           case 'heading_3': {
-            const hType =
-              bType === 'heading_1'
-                ? 'heading1'
-                : bType === 'heading_2'
-                  ? 'heading2'
-                  : 'heading3';
-            const content = extractRichTextToMarkdown(payload.rich_text, ctx);
-            emittedCount += 1;
-            out.push({
-              type: hType,
-              content: content || 'Untitled Section',
-              indent: clampedIndent > 0 ? clampedIndent : undefined,
-              bgColor: bgColor !== 'default' ? bgColor : undefined,
-            });
-            appendChildren(depth + 1);
+            const isToggleable = Boolean(payload.is_toggleable);
+            const content = extractRichTextToMarkdown(payload.rich_text, ctx) || 'Untitled Section';
+            if (isToggleable) {
+              const toggleHeadingType =
+                bType === 'heading_1'
+                  ? 'toggle_h1'
+                  : bType === 'heading_2'
+                    ? 'toggle_h2'
+                    : 'toggle_h3';
+              let toggleBody: string | undefined;
+              if (children.length > 0) {
+                const childDrafts = translateBlockListInternal(children, 0, quietPass);
+                toggleBody = flattenBlocksToColumnMarkdown(childDrafts);
+              }
+              emittedCount += 1;
+              out.push({
+                type: toggleHeadingType,
+                content,
+                collapsed: false,
+                toggleBody,
+                indent: clampedIndent > 0 ? clampedIndent : undefined,
+                bgColor: bgColor !== 'default' ? bgColor : undefined,
+              });
+            } else {
+              const hType =
+                bType === 'heading_1'
+                  ? 'heading1'
+                  : bType === 'heading_2'
+                    ? 'heading2'
+                    : 'heading3';
+              emittedCount += 1;
+              out.push({
+                type: hType,
+                content,
+                indent: clampedIndent > 0 ? clampedIndent : undefined,
+                bgColor: bgColor !== 'default' ? bgColor : undefined,
+              });
+              appendChildren(depth + 1);
+            }
             break;
           }
 
@@ -960,8 +1032,7 @@ export function translateNotionBlockTree(
             const expr = typeof payload.expression === 'string' ? payload.expression : '';
             emittedCount += 1;
             out.push({
-              type: 'code',
-              language: 'latex',
+              type: 'equation',
               content: expr,
               indent: clampedIndent > 0 ? clampedIndent : undefined,
             });
@@ -1050,15 +1121,41 @@ export function translateNotionBlockTree(
                 `Blocked unsafe ${bType} URL scheme "${checked.blockedScheme}:"`
               );
             }
-            emittedCount += 1;
-            out.push({
-              type: 'callout',
-              icon: bType === 'bookmark' || bType === 'link_preview' ? '🔗' : '📎',
-              bgColor: 'gray',
-              content: checked.safeUrl
-                ? `[${nameHint}](${checked.safeUrl})${caption && caption !== nameHint ? ` — ${caption}` : ''}`
-                : `${nameHint}${caption && caption !== nameHint ? ` — ${caption}` : ''}`,
-            });
+            if (checked.safeUrl) {
+              const folioBlockType =
+                bType === 'bookmark' || bType === 'link_preview' ? 'bookmark' : 'embed';
+              const mediaKind =
+                bType === 'video'
+                  ? 'video'
+                  : bType === 'audio'
+                    ? 'audio'
+                    : bType === 'pdf'
+                      ? 'pdf'
+                      : folioBlockType === 'embed'
+                        ? 'embed'
+                        : 'bookmark';
+              emittedCount += 1;
+              out.push({
+                type: folioBlockType,
+                content: caption || nameHint,
+                imageUrl: checked.safeUrl,
+                embedMeta: {
+                  url: checked.safeUrl,
+                  title: nameHint,
+                  caption: caption || undefined,
+                  mediaKind,
+                },
+                indent: clampedIndent > 0 ? clampedIndent : undefined,
+              });
+            } else {
+              emittedCount += 1;
+              out.push({
+                type: 'callout',
+                icon: bType === 'bookmark' || bType === 'link_preview' ? '🔗' : '📎',
+                bgColor: 'gray',
+                content: `${nameHint}${caption && caption !== nameHint ? ` — ${caption}` : ''}`,
+              });
+            }
             break;
           }
 
@@ -1118,12 +1215,13 @@ export function translateNotionBlockTree(
           }
 
           case 'table': {
-            const mdTable = convertTableBlockToMarkdown(block, ctx);
+            const tableData = extractTableBlockData(block, ctx);
             emittedCount += 1;
             out.push({
-              type: 'code',
-              language: 'markdown',
-              content: mdTable,
+              type: 'simple_table',
+              content: '',
+              tableData,
+              indent: clampedIndent > 0 ? clampedIndent : undefined,
             });
             break;
           }
@@ -1484,8 +1582,7 @@ function extractNotionCellValue(
           const checked = sanitizeExternalUrl(rawUrl);
           return checked.safeUrl || fileObj.name || '';
         })
-        .filter(Boolean)
-        .join(', ');
+        .filter(Boolean);
     }
 
     case 'created_time':
@@ -1638,26 +1735,37 @@ export function translateNotionDatabase(
         folioType = 'checkbox';
         break;
       case 'date':
-      case 'created_time':
-      case 'last_edited_time':
         folioType = 'date';
         break;
+      case 'created_time':
+        folioType = 'created_time';
+        break;
+      case 'last_edited_time':
+        folioType = 'last_edited_time';
+        break;
       case 'url':
-      case 'files':
         folioType = 'url';
+        break;
+      case 'files':
+        folioType = 'files';
+        break;
+      case 'email':
+        folioType = 'email';
+        break;
+      case 'phone_number':
+        folioType = 'phone';
+        break;
+      case 'unique_id':
+        folioType = 'unique_id';
         break;
       case 'people':
       case 'created_by':
       case 'last_edited_by':
-      case 'email':
-      case 'phone_number':
       case 'rich_text':
-      case 'unique_id':
-        // `person` renders clean inline text cells in Folio's DatabaseView without dropdown restriction
         folioType = 'person';
         break;
       case 'formula':
-        folioType = 'person';
+        folioType = 'formula';
         formula = spec.formula?.expression;
         break;
       case 'relation': {
@@ -1687,7 +1795,11 @@ export function translateNotionDatabase(
       }
     }
 
-    // Second pass for native rollups when target relation is known
+    const uniqueIdPrefix =
+      nType === 'unique_id' && typeof spec.unique_id?.prefix === 'string' && spec.unique_id.prefix.trim()
+        ? spec.unique_id.prefix.trim()
+        : undefined;
+
     const folioProp: DatabaseProperty = {
       id: propId,
       name: propName,
@@ -1696,7 +1808,9 @@ export function translateNotionDatabase(
       optionColors: optionColors && Object.keys(optionColors).length > 0 ? optionColors : undefined,
       format,
       formula,
+      uniqueIdPrefix,
       relationDatabasePageId,
+      twoWayRelation: nType === 'relation' && Boolean(spec.relation?.synced_property_name) ? true : undefined,
     };
 
     if (nType === 'rollup' && spec.rollup) {
@@ -1704,6 +1818,7 @@ export function translateNotionDatabase(
         ? propIdByName.get(spec.rollup.relation_property_name)
         : undefined;
       if (relPropId) {
+        folioProp.type = 'rollup';
         folioProp.rollupRelationPropId = relPropId;
         folioProp.rollupAggregation = mapNotionRollupFunction(spec.rollup.function);
       }
@@ -1713,7 +1828,7 @@ export function translateNotionDatabase(
       folioProp,
       notionKey: propName,
       notionType: nType,
-      uniqueIdPrefix: spec.unique_id?.prefix ?? undefined,
+      uniqueIdPrefix,
     });
   });
 
@@ -1821,6 +1936,7 @@ export function translateNotionDatabase(
         icon: rowIcon,
         cover: rowCover ?? undefined,
         notes: notesPreview,
+        createdAt: rowPage.created_time ? Date.parse(rowPage.created_time) || undefined : undefined,
         updatedAt: rowPage.last_edited_time ? Date.parse(rowPage.last_edited_time) || Date.now() : Date.now(),
         order: rowOrderKeys[idx],
         hlc,
@@ -1835,6 +1951,19 @@ export function translateNotionDatabase(
     }
   });
 
+  let maxUniqueIdNum = 0;
+  for (const rowPage of activeRows) {
+    for (const meta of mappedProps) {
+      if (meta.notionType === 'unique_id') {
+        const rawCell = rowPage.properties?.[meta.notionKey];
+        const uid = rawCell?.unique_id as { number?: number } | undefined;
+        if (uid && typeof uid.number === 'number' && uid.number > maxUniqueIdNum) {
+          maxUniqueIdNum = uid.number;
+        }
+      }
+    }
+  }
+
   const normDbId = normalizeNotionId(db.id) || 'db';
   return {
     database: {
@@ -1846,6 +1975,13 @@ export function translateNotionDatabase(
       groupByPropertyId,
       properties: mappedProps.map((m) => m.folioProp),
       rows: rowsRecord,
+      nextUniqueIdSeq: maxUniqueIdNum > 0 ? maxUniqueIdNum + 1 : undefined,
+      syncSource: {
+        provider: 'notion',
+        sourceLabel: dbTitle,
+        externalId: normDbId,
+        lastSyncedAt: Date.now(),
+      },
       hlc,
     },
     rowPages: generatedRowPages,
@@ -2945,4 +3081,707 @@ export function buildSampleNotionWorkspaceSnapshot(): NotionWorkspaceSnapshot {
       },
     ],
   };
+}
+
+// ---------------------------------------------------------------------------
+// 8. Multi-Workspace (50+ Workspaces) Batch Parser, Folder Grouping & Fleet
+// ---------------------------------------------------------------------------
+
+export function computeNotionWorkspaceKey(
+  snapshot: Pick<NotionWorkspaceSnapshot, 'workspaceId' | 'workspaceName'>,
+  fallbackIndex = 0
+): string {
+  const baseRaw = snapshot.workspaceId?.trim() || snapshot.workspaceName?.trim() || '';
+  const norm = normalizeNotionId(baseRaw);
+  if (norm) return norm;
+  return `ws_${fallbackIndex + 1}`;
+}
+
+export function parseMultiNotionSnapshotsJson(
+  rawJson: string,
+  fallbackWorkspaceName?: string
+):
+  | { ok: true; snapshots: NotionWorkspaceSnapshot[] }
+  | { ok: false; error: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return {
+      ok: false,
+      error:
+        'Invalid JSON file. Expected one or more Notion workspace snapshots or Notion API JSON payloads.',
+    };
+  }
+
+  // Case 1: Top-level JSON array of workspace snapshots (`[ws1, ws2, ... ws50]`)
+  if (Array.isArray(parsed)) {
+    // Could also be a raw array of Notion pages/databases from a custom export
+    const looksLikeSnapshots = parsed.some(
+      (item) =>
+        item &&
+        typeof item === 'object' &&
+        (Array.isArray((item as Record<string, unknown>).pages) ||
+          Array.isArray((item as Record<string, unknown>).databases) ||
+          Array.isArray((item as Record<string, unknown>).results))
+    );
+
+    if (looksLikeSnapshots) {
+      const snapshots: NotionWorkspaceSnapshot[] = [];
+      for (let i = 0; i < parsed.length; i += 1) {
+        const sub = parseNotionSnapshotJson(JSON.stringify(parsed[i]));
+        if (sub.ok) {
+          if (
+            sub.snapshot.workspaceName === 'Notion Workspace' &&
+            fallbackWorkspaceName
+          ) {
+            sub.snapshot.workspaceName = `${fallbackWorkspaceName} (${i + 1})`;
+          }
+          snapshots.push(sub.snapshot);
+        }
+      }
+      if (snapshots.length > 0) {
+        return { ok: true, snapshots };
+      }
+    }
+
+    // Raw array of Notion page/database objects
+    const singleFromArray = parseNotionSnapshotJson(
+      JSON.stringify({ results: parsed })
+    );
+    if (singleFromArray.ok) {
+      if (fallbackWorkspaceName) {
+        singleFromArray.snapshot.workspaceName = fallbackWorkspaceName;
+      }
+      return { ok: true, snapshots: [singleFromArray.snapshot] };
+    }
+  }
+
+  // Case 2: Multi-workspace bundle `{ workspaces: [...] }` or `{ snapshots: [...] }`
+  if (parsed && typeof parsed === 'object') {
+    const rec = parsed as Record<string, unknown>;
+    const listCandidate = Array.isArray(rec.workspaces)
+      ? rec.workspaces
+      : Array.isArray(rec.snapshots)
+        ? rec.snapshots
+        : null;
+    if (listCandidate) {
+      const snapshots: NotionWorkspaceSnapshot[] = [];
+      for (let i = 0; i < listCandidate.length; i += 1) {
+        const sub = parseNotionSnapshotJson(JSON.stringify(listCandidate[i]));
+        if (sub.ok) {
+          snapshots.push(sub.snapshot);
+        }
+      }
+      if (snapshots.length > 0) {
+        return { ok: true, snapshots };
+      }
+    }
+  }
+
+  // Case 3: Single workspace snapshot
+  const single = parseNotionSnapshotJson(rawJson);
+  if (!single.ok) return single;
+  if (
+    fallbackWorkspaceName &&
+    (single.snapshot.workspaceName === 'Notion Workspace' ||
+      single.snapshot.workspaceName === 'Notion Search Export')
+  ) {
+    single.snapshot.workspaceName = fallbackWorkspaceName;
+  }
+  return { ok: true, snapshots: [single.snapshot] };
+}
+
+/**
+ * Plans a faithful, collision-free import across arbitrarily many Notion workspaces (1 to 100+).
+ * When `groupWorkspacesIntoFolders` is enabled (default `true` for 2+ workspaces), each Notion
+ * workspace is organized under its own dedicated top-level Folio Workspace Folder Page.
+ */
+export function planMultiNotionWorkspacesImport(
+  existingPages: Record<string, NotionPage>,
+  snapshots: NotionWorkspaceSnapshot[],
+  options: NotionMultiWorkspaceOptions = {},
+  hlc = `${Date.now()}-0000-notion-multi`
+): NotionMultiWorkspaceImportPlan {
+  const conflictPolicy: NotionConflictPolicy = options.conflictPolicy ?? 'update_existing';
+
+  if (snapshots.length === 0) {
+    return {
+      bundleId: 'notion_multi_empty',
+      projectName: 'Notion Workspaces',
+      workspaceName: 'Notion Workspaces',
+      workspaceCount: 0,
+      selectedWorkspaceCount: 0,
+      groupedIntoFolders: false,
+      workspaceSummaries: [],
+      conflictPolicy,
+      totalSourceItems: 0,
+      createCount: 0,
+      updateCount: 0,
+      skippedCount: 0,
+      duplicateCount: 0,
+      preservedHierarchyLinks: 0,
+      remappedWikiLinksCount: 0,
+      databaseCount: 0,
+      databaseRowCount: 0,
+      databaseRowPageCount: 0,
+      adaptedCount: 0,
+      verifiedAttachmentsCount: 0,
+      failedAttachmentsCount: 0,
+      omissions: [],
+      guardrailNotices: [],
+      rootItems: [],
+      plannedPages: [],
+      verifiedAttachments: [],
+    };
+  }
+
+  // Assign unique workspace keys across all snapshots (even if two workspaces share a display name)
+  const seenWsKeys = new Set<string>();
+  const indexedSnapshots = snapshots.map((snap, idx) => {
+    let wsKey = computeNotionWorkspaceKey(snap, idx);
+    if (seenWsKeys.has(wsKey)) {
+      wsKey = `${wsKey}_${idx + 1}`;
+    }
+    seenWsKeys.add(wsKey);
+    return { snap, wsKey, idx };
+  });
+
+  const selectedWsSet =
+    options.selectedWorkspaceKeys !== undefined
+      ? new Set(options.selectedWorkspaceKeys)
+      : null;
+
+  const groupedIntoFolders =
+    options.groupWorkspacesIntoFolders !== undefined
+      ? options.groupWorkspacesIntoFolders
+      : snapshots.length > 1;
+
+  // Map existing workspace folder pages by `importedSourceId` (`notion_ws:<wsKey>`)
+  const existingBySourceId = new Map<string, NotionPage>();
+  for (const p of Object.values(existingPages)) {
+    if (!p.isTrashed && p.importedSourceId) {
+      existingBySourceId.set(p.importedSourceId, p);
+    }
+  }
+
+  // Track root sibling ordering across existing Folio root pages + newly created workspace folders
+  const existingRoots = Object.values(existingPages)
+    .filter((p) => !p.isTrashed && (p.parentId ?? null) === null)
+    .sort((a, b) => (a.order < b.order ? -1 : 1));
+  let rollingRootOrder: string | null =
+    existingRoots.length > 0 ? existingRoots[existingRoots.length - 1].order : null;
+  const nextRootOrder = (): string => {
+    rollingRootOrder = generateOrderKey(rollingRootOrder, null);
+    return rollingRootOrder;
+  };
+
+  // Virtual existing pages map grows as each workspace is planned so cross-workspace IDs never collide
+  const rollingExistingPages: Record<string, NotionPage> = { ...existingPages };
+  const claimedTargetIdsInBatch = new Set<string>();
+
+  const workspaceSummaries: NotionMultiWorkspaceItemSummary[] = [];
+  const allPlannedPages: MigrationPlannedPage[] = [];
+  const allGuardrails: NotionGuardrailNotice[] = [];
+  const allOmissions: MigrationOmissionItem[] = [];
+  const allRootItems: NotionRootPreviewItem[] = [];
+
+  let totalSourceItems = 0;
+  let createCount = 0;
+  let updateCount = 0;
+  let skippedCount = 0;
+  let preservedHierarchyLinks = 0;
+  let remappedWikiLinksCount = 0;
+  let databaseCount = 0;
+  let databaseRowCount = 0;
+  let databaseRowPageCount = 0;
+  let selectedWorkspaceCount = 0;
+
+  for (const { snap, wsKey } of indexedSnapshots) {
+    const wsName = snap.workspaceName?.trim() || 'Notion Workspace';
+    const isSelected = selectedWsSet === null ? true : selectedWsSet.has(wsKey);
+    const wsFolderSourceId = `notion_ws:${wsKey}`;
+    const existingWsFolder = existingBySourceId.get(wsFolderSourceId);
+
+    const rawPageCount = (snap.pages ?? []).filter(
+      (p) => p && !p.archived && !p.in_trash && p.parent?.type !== 'database_id'
+    ).length;
+    const rawDbCount = (snap.databases ?? []).filter(
+      (d) => d && !d.archived && !d.in_trash
+    ).length;
+    const rawRowCount = (snap.databases ?? []).reduce(
+      (sum, d) =>
+        sum +
+        (Array.isArray(d?.rows)
+          ? d.rows.filter((r) => r && !r.archived && !r.in_trash).length
+          : 0),
+      0
+    );
+
+    if (!isSelected) {
+      workspaceSummaries.push({
+        workspaceKey: wsKey,
+        workspaceId: snap.workspaceId || wsKey,
+        workspaceName: wsName,
+        workspaceIcon: '📓',
+        pageCount: rawPageCount,
+        databaseCount: rawDbCount,
+        rowCount: rawRowCount,
+        plannedCount: 0,
+        alreadyImported: Boolean(existingWsFolder),
+        selected: false,
+      });
+      continue;
+    }
+
+    selectedWorkspaceCount += 1;
+
+    // Namespace any page/database IDs in `snap` ONLY if they collide with a different workspace in the same batch
+    const subPlan = planNotionWorkspaceImport(
+      rollingExistingPages,
+      snap,
+      {
+        conflictPolicy,
+        selectedSourceIds: snapshots.length === 1 ? options.selectedSourceIds : undefined,
+        includeArchived: options.includeArchived,
+      },
+      hlc
+    );
+
+    // Remap colliding targetPageIds across distinct workspaces (e.g., cloned template IDs)
+    const idRemap = new Map<string, string>();
+    for (const pp of subPlan.plannedPages) {
+      if (claimedTargetIdsInBatch.has(pp.targetPageId)) {
+        const scopedId = `page_notion_${wsKey.slice(0, 8)}_${pp.targetPageId.replace(/^page_notion_/, '')}`;
+        idRemap.set(pp.targetPageId, scopedId);
+      }
+    }
+
+    let wsFolderPageId: string | null = null;
+    let wsFolderPlannedCount = 0;
+
+    if (groupedIntoFolders) {
+      wsFolderPageId = existingWsFolder?.id ?? `page_notion_ws_${wsKey}`;
+      claimedTargetIdsInBatch.add(wsFolderPageId);
+
+      if (existingWsFolder && conflictPolicy === 'skip_existing' && subPlan.plannedPages.length === 0) {
+        skippedCount += 1;
+      } else {
+        const wsAction: 'create' | 'update_existing' = existingWsFolder
+          ? 'update_existing'
+          : 'create';
+        if (wsAction === 'create') createCount += 1;
+        else updateCount += 1;
+        wsFolderPlannedCount = 1;
+        totalSourceItems += 1;
+
+        const rootLinksMd = subPlan.rootItems.map(
+          (item) => `${item.icon} [[${item.title}]]`
+        );
+        const hubDrafts: DraftFolioBlock[] = [
+          {
+            type: 'callout',
+            icon: '📓',
+            bgColor: 'blue',
+            content: `Imported Notion workspace "${wsName}" (${rawPageCount} pages · ${rawDbCount} databases · ${rawRowCount} database rows).`,
+          },
+          {
+            type: 'heading2',
+            content: 'Workspace Directory',
+          },
+          ...(rootLinksMd.length > 0
+            ? rootLinksMd.map((line) => ({
+                type: 'bulleted_list' as const,
+                content: line,
+              }))
+            : [
+                {
+                  type: 'paragraph' as const,
+                  content: 'Workspace contains no top-level pages.',
+                },
+              ]),
+        ];
+
+        const hubOrderKeys = generateSequentialOrderKeys(hubDrafts.length);
+        const hubBlocks: Record<string, NotionBlock> = {};
+        hubDrafts.forEach((b, bIdx) => {
+          const bId = `blk_${wsFolderPageId}_${bIdx}`;
+          hubBlocks[bId] = {
+            ...b,
+            id: bId,
+            order: hubOrderKeys[bIdx],
+            hlc,
+          };
+        });
+
+        const nowMs = Date.now();
+        const wsFolderObj: NotionPage = {
+          id: wsFolderPageId,
+          importedSourceId: wsFolderSourceId,
+          title: wsName,
+          icon: existingWsFolder?.icon || '📓',
+          cover: existingWsFolder?.cover ?? null,
+          parentId: existingWsFolder?.parentId ?? null,
+          pageType: 'page',
+          isFavorite: existingWsFolder?.isFavorite ?? false,
+          isPinnedProject: existingWsFolder?.isPinnedProject ?? false,
+          isTrashed: false,
+          isReadOnly: existingWsFolder?.isReadOnly ?? false,
+          mcpExposed: existingWsFolder?.mcpExposed ?? false,
+          mcpConsentHlc: existingWsFolder?.mcpConsentHlc,
+          tags: existingWsFolder?.tags ?? ['notion-workspace', 'notion-import'],
+          style: existingWsFolder?.style ?? {
+            font: 'sans',
+            smallText: false,
+            fullWidth: false,
+          },
+          blocks: hubBlocks,
+          order: existingWsFolder?.order ?? nextRootOrder(),
+          createdAt: existingWsFolder?.createdAt ?? nowMs,
+          updatedAt: nowMs,
+          hlc,
+        };
+
+        const plannedHub: MigrationPlannedPage = {
+          sourceId: wsFolderSourceId,
+          action: wsAction,
+          targetPageId: wsFolderPageId,
+          parentSourceId: null,
+          resolvedParentPageId: wsFolderObj.parentId,
+          title: wsName,
+          icon: wsFolderObj.icon,
+          pageType: 'page',
+          blockCount: hubDrafts.length,
+          rowCount: 0,
+          remappedLinks: [],
+          pageObject: wsFolderObj,
+        };
+
+        allPlannedPages.push(plannedHub);
+        rollingExistingPages[wsFolderPageId] = wsFolderObj;
+      }
+    }
+
+    // Track sibling ordering under `wsFolderPageId` when reparenting workspace roots
+    let lastWsChildOrder: string | null = null;
+    const nextWsChildOrder = (): string => {
+      lastWsChildOrder = generateOrderKey(lastWsChildOrder, null);
+      return lastWsChildOrder;
+    };
+
+    for (const pp of subPlan.plannedPages) {
+      const finalTargetId = idRemap.get(pp.targetPageId) ?? pp.targetPageId;
+      const remappedParent = pp.resolvedParentPageId
+        ? (idRemap.get(pp.resolvedParentPageId) ?? pp.resolvedParentPageId)
+        : null;
+      const finalParentId =
+        remappedParent ?? (groupedIntoFolders ? wsFolderPageId : null);
+
+      if (!remappedParent && groupedIntoFolders && wsFolderPageId) {
+        preservedHierarchyLinks += 1;
+      }
+
+      const finalSourceId = idRemap.has(pp.targetPageId)
+        ? `notion:${wsKey}:${pp.sourceId.replace(/^notion:/, '')}`
+        : pp.sourceId;
+
+      const updatedPageObj: NotionPage = {
+        ...pp.pageObject,
+        id: finalTargetId,
+        importedSourceId: finalSourceId,
+        parentId: finalParentId,
+        sourceDatabasePageId: pp.pageObject.sourceDatabasePageId
+          ? (idRemap.get(pp.pageObject.sourceDatabasePageId) ??
+            pp.pageObject.sourceDatabasePageId)
+          : undefined,
+        order:
+          !remappedParent && groupedIntoFolders && pp.action === 'create'
+            ? nextWsChildOrder()
+            : pp.pageObject.order,
+      };
+
+      // Remap `row.pageId` references inside databases if any row body ID was scoped
+      if (updatedPageObj.database && idRemap.size > 0) {
+        const nextRows: Record<string, DatabaseRow> = {};
+        for (const [rk, rv] of Object.entries(updatedPageObj.database.rows)) {
+          nextRows[rk] = {
+            ...rv,
+            pageId: rv.pageId ? (idRemap.get(rv.pageId) ?? rv.pageId) : undefined,
+          };
+        }
+        updatedPageObj.database = {
+          ...updatedPageObj.database,
+          rows: nextRows,
+        };
+      }
+
+      claimedTargetIdsInBatch.add(finalTargetId);
+      rollingExistingPages[finalTargetId] = updatedPageObj;
+
+      allPlannedPages.push({
+        ...pp,
+        sourceId: finalSourceId,
+        targetPageId: finalTargetId,
+        parentSourceId:
+          pp.parentSourceId ?? (groupedIntoFolders ? wsFolderSourceId : null),
+        resolvedParentPageId: finalParentId,
+        pageObject: updatedPageObj,
+      });
+    }
+
+    totalSourceItems += subPlan.totalSourceItems;
+    createCount += subPlan.createCount;
+    updateCount += subPlan.updateCount;
+    skippedCount += subPlan.skippedCount;
+    preservedHierarchyLinks += subPlan.preservedHierarchyLinks;
+    remappedWikiLinksCount += subPlan.remappedWikiLinksCount;
+    databaseCount += subPlan.databaseCount;
+    databaseRowCount += subPlan.databaseRowCount;
+    databaseRowPageCount += subPlan.databaseRowPageCount;
+
+    for (const g of subPlan.guardrailNotices) {
+      allGuardrails.push({
+        ...g,
+        id: `gr_${wsKey.slice(0, 8)}_${allGuardrails.length + 1}`,
+        pageTitle:
+          snapshots.length > 1 ? `${wsName} / ${g.pageTitle}` : g.pageTitle,
+      });
+    }
+    allOmissions.push(...subPlan.omissions);
+
+    if (snapshots.length === 1) {
+      allRootItems.push(...subPlan.rootItems);
+    } else {
+      allRootItems.push({
+        sourceId: wsFolderSourceId,
+        normalizedId: wsKey,
+        title: wsName,
+        icon: '📓',
+        kind: 'page',
+        descendantCount: subPlan.plannedPages.length,
+        rowCount: subPlan.databaseRowCount,
+        alreadyImported:
+          Boolean(existingWsFolder) ||
+          (subPlan.rootItems.length > 0 &&
+            subPlan.rootItems.every((r) => r.alreadyImported)),
+      });
+    }
+
+    workspaceSummaries.push({
+      workspaceKey: wsKey,
+      workspaceId: snap.workspaceId || wsKey,
+      workspaceName: wsName,
+      workspaceIcon: '📓',
+      pageCount: rawPageCount,
+      databaseCount: rawDbCount,
+      rowCount: rawRowCount,
+      plannedCount: subPlan.plannedPages.length + wsFolderPlannedCount,
+      alreadyImported:
+        Boolean(existingWsFolder) ||
+        (subPlan.rootItems.length > 0 &&
+          subPlan.rootItems.every((r) => r.alreadyImported)),
+      selected: true,
+    });
+  }
+
+  const label =
+    selectedWorkspaceCount === 1
+      ? workspaceSummaries.find((w) => w.selected)?.workspaceName || 'Notion Workspace'
+      : `${selectedWorkspaceCount} Notion Workspaces`;
+
+  return {
+    bundleId: `notion_multi_${snapshots.length}`,
+    projectName: label,
+    workspaceName: label,
+    workspaceCount: snapshots.length,
+    selectedWorkspaceCount,
+    groupedIntoFolders,
+    workspaceSummaries,
+    conflictPolicy,
+    totalSourceItems,
+    createCount,
+    updateCount,
+    skippedCount,
+    duplicateCount: 0,
+    preservedHierarchyLinks,
+    remappedWikiLinksCount,
+    databaseCount,
+    databaseRowCount,
+    databaseRowPageCount,
+    adaptedCount: allGuardrails.length,
+    verifiedAttachmentsCount: 0,
+    failedAttachmentsCount: 0,
+    omissions: allOmissions,
+    guardrailNotices: allGuardrails,
+    rootItems: allRootItems,
+    plannedPages: allPlannedPages,
+    verifiedAttachments: [],
+  };
+}
+
+const SAMPLE_WORKSPACE_DOMAINS = [
+  { dept: 'Platform Engineering', icon: '⚙️' },
+  { dept: 'Product Strategy', icon: '🧭' },
+  { dept: 'Design Systems', icon: '🎨' },
+  { dept: 'Security & Trust', icon: '🛡️' },
+  { dept: 'Data & Analytics', icon: '📊' },
+  { dept: 'Customer Reliability', icon: '⚡' },
+  { dept: 'Mobile & Edge', icon: '📱' },
+  { dept: 'Developer Experience', icon: '🧰' },
+  { dept: 'Revenue Operations', icon: '📈' },
+  { dept: 'Research Lab', icon: '🔬' },
+];
+
+/**
+ * Generates a deterministic fleet of `count` distinct Notion workspaces (default 50)
+ * with nested pages, H1–H3 sections, and structured databases for full-scale batch import testing.
+ */
+export function buildSampleNotionWorkspaceFleet(
+  count = 50
+): NotionWorkspaceSnapshot[] {
+  const safeCount = Math.max(1, Math.min(count, 200));
+  const snapshots: NotionWorkspaceSnapshot[] = [];
+
+  for (let i = 0; i < safeCount; i += 1) {
+    const num = i + 1;
+    const hexIdx = num.toString(16).padStart(4, '0');
+    const domain = SAMPLE_WORKSPACE_DOMAINS[i % SAMPLE_WORKSPACE_DOMAINS.length];
+    const wsId = `${hexIdx}0000-1111-2222-3333-${hexIdx.repeat(3)}`;
+    const hubId = `${hexIdx}aaaa-1111-2222-3333-${hexIdx.repeat(3)}`;
+    const specId = `${hexIdx}bbbb-1111-2222-3333-${hexIdx.repeat(3)}`;
+    const dbId = `${hexIdx}cccc-1111-2222-3333-${hexIdx.repeat(3)}`;
+    const row1Id = `${hexIdx}dddd-1111-2222-3333-${hexIdx.repeat(3)}`;
+
+    snapshots.push({
+      version: 'notion-snapshot-v1',
+      workspaceName: `Workspace ${String(num).padStart(2, '0')} · ${domain.dept}`,
+      workspaceId: wsId,
+      exportedAt: '2026-11-24T17:00:00.000Z',
+      pages: [
+        {
+          object: 'page',
+          id: hubId,
+          parent: { type: 'workspace', workspace: true },
+          icon: { type: 'emoji', emoji: domain.icon },
+          properties: {
+            title: {
+              type: 'title',
+              title: [{ type: 'text', plain_text: `${domain.dept} Home (#${num})` }],
+            },
+          },
+          blocks: [
+            {
+              id: `b_${hexIdx}_h1`,
+              type: 'heading_1',
+              heading_1: {
+                rich_text: [{ type: 'text', plain_text: 'Charter & Architecture' }],
+              },
+            },
+            {
+              id: `b_${hexIdx}_p1`,
+              type: 'paragraph',
+              paragraph: {
+                rich_text: [
+                  {
+                    type: 'text',
+                    plain_text: `Canonical runbooks and roadmap for ${domain.dept} (Workspace #${num}). Linked spec: `,
+                  },
+                  {
+                    type: 'mention',
+                    plain_text: `${domain.dept} Operations Spec`,
+                    mention: { type: 'page', page: { id: specId } },
+                  },
+                ],
+              },
+            },
+            {
+              id: `b_${hexIdx}_h2`,
+              type: 'heading_2',
+              heading_2: {
+                rich_text: [{ type: 'text', plain_text: 'Quarterly Milestones' }],
+              },
+            },
+            {
+              id: dbId,
+              type: 'child_database',
+              child_database: { title: `${domain.dept} Tracker` },
+            },
+          ],
+        },
+        {
+          object: 'page',
+          id: specId,
+          parent: { type: 'page_id', page_id: hubId },
+          icon: { type: 'emoji', emoji: '📄' },
+          properties: {
+            title: {
+              type: 'title',
+              title: [{ type: 'text', plain_text: `${domain.dept} Operations Spec (#${num})` }],
+            },
+          },
+          blocks: [
+            {
+              id: `b_${hexIdx}_sh2`,
+              type: 'heading_2',
+              heading_2: {
+                rich_text: [{ type: 'text', plain_text: 'Verification Checklist' }],
+              },
+            },
+            {
+              id: `b_${hexIdx}_todo`,
+              type: 'to_do',
+              to_do: {
+                checked: true,
+                rich_text: [
+                  {
+                    type: 'text',
+                    plain_text: `Verified faithful Notion import for workspace #${num}`,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+      databases: [
+        {
+          object: 'database',
+          id: dbId,
+          parent: { type: 'page_id', page_id: hubId },
+          icon: { type: 'emoji', emoji: '🗃️' },
+          title: [{ type: 'text', plain_text: `${domain.dept} Tracker (#${num})` }],
+          properties: {
+            Deliverable: { id: 'title', type: 'title' },
+            Status: {
+              id: 'st',
+              type: 'status',
+              status: {
+                options: [
+                  { name: 'Active', color: 'blue' },
+                  { name: 'Done', color: 'green' },
+                ],
+              },
+            },
+          },
+          rows: [
+            {
+              object: 'page',
+              id: row1Id,
+              parent: { type: 'database_id', database_id: dbId },
+              properties: {
+                Deliverable: {
+                  type: 'title',
+                  title: [{ type: 'text', plain_text: `Cutover Workspace #${num}` }],
+                },
+                Status: { type: 'status', status: { name: 'Done', color: 'green' } },
+              },
+              blocks: [],
+            },
+          ],
+        },
+      ],
+    });
+  }
+
+  return snapshots;
 }

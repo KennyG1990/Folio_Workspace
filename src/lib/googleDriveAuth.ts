@@ -136,6 +136,44 @@ export async function signOutGoogleWorkspace(): Promise<void> {
 
 export const signOutGoogleDrive = signOutGoogleWorkspace;
 
+const googleBasicProvider = new GoogleAuthProvider();
+googleBasicProvider.setCustomParameters({ prompt: 'select_account' });
+
+export function subscribeGoogleIdentity(
+  cb: (user: User | null) => void
+): () => void {
+  return onAuthStateChanged(auth, (user) => {
+    cachedGoogleUser = user;
+    cb(user);
+  });
+}
+
+export async function signInWithGoogleAccount(): Promise<{
+  user: User;
+  idToken: string;
+}> {
+  isSigningIn = true;
+  try {
+    const result = await signInWithPopup(auth, googleBasicProvider);
+    cachedGoogleUser = result.user;
+    const idToken = await result.user.getIdToken();
+    notifySubscribers();
+    return { user: result.user, idToken };
+  } finally {
+    isSigningIn = false;
+  }
+}
+
+export async function getGoogleAuthIdToken(forceRefresh = false): Promise<string | null> {
+  const user = auth.currentUser || cachedGoogleUser;
+  if (!user) return null;
+  try {
+    return await user.getIdToken(forceRefresh);
+  } catch {
+    return null;
+  }
+}
+
 export interface DriveFileMeta {
   id: string;
   name: string;
