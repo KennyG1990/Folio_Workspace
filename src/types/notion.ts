@@ -3,6 +3,9 @@ export type BlockType =
   | 'heading1'
   | 'heading2'
   | 'heading3'
+  | 'toggle_h1'
+  | 'toggle_h2'
+  | 'toggle_h3'
   | 'bulleted_list'
   | 'numbered_list'
   | 'todo'
@@ -10,6 +13,10 @@ export type BlockType =
   | 'quote'
   | 'callout'
   | 'code'
+  | 'equation'
+  | 'simple_table'
+  | 'bookmark'
+  | 'embed'
   | 'divider'
   | 'image'
   | 'database'
@@ -28,6 +35,20 @@ export interface BlockColumnItem {
   title?: string;
   content: string;
   widthPct?: number;
+}
+
+export interface SimpleTableData {
+  rows: string[][];
+  hasColumnHeader?: boolean;
+  hasRowHeader?: boolean;
+}
+
+export interface BookmarkEmbedMeta {
+  url: string;
+  title?: string;
+  description?: string;
+  caption?: string;
+  mediaKind?: 'bookmark' | 'embed' | 'video' | 'audio' | 'pdf' | 'file';
 }
 
 export interface CanvasInkPoint {
@@ -152,24 +173,32 @@ export interface AuthUserProfile {
 
 export interface LinkedDatabaseViewConfig {
   sourceDatabasePageId: string;
-  viewType: 'table' | 'board' | 'list';
+  viewType: DatabaseViewType;
   filterPropId?: string;
   filterValue?: string;
   sortPropId?: string;
   sortDir?: 'asc' | 'desc';
   titleOverride?: string;
+  savedViews?: DatabaseSavedView[];
+  activeViewId?: string;
+  hiddenPropertyIds?: string[];
+  schemaLocked?: boolean;
 }
 
 export interface NotionBlock {
   id: string;
   type: BlockType;
   content: string;
+  parentBlockId?: string | null;
+  columnId?: string;
   checked?: boolean;
   collapsed?: boolean;
   toggleBody?: string;
   language?: string;
   icon?: string;
   imageUrl?: string;
+  tableData?: SimpleTableData;
+  embedMeta?: BookmarkEmbedMeta;
   indent?: number;
   bgColor?: BlockColor;
   textAlign?: TextAlignment;
@@ -188,6 +217,7 @@ export interface NotionBlock {
 
 export type DatabasePropertyType =
   | 'title'
+  | 'unique_id'
   | 'status'
   | 'select'
   | 'multi_select'
@@ -195,7 +225,12 @@ export type DatabasePropertyType =
   | 'checkbox'
   | 'number'
   | 'url'
+  | 'files'
+  | 'email'
+  | 'phone'
   | 'person'
+  | 'created_time'
+  | 'last_edited_time'
   | 'formula'
   | 'relation'
   | 'rollup'
@@ -219,15 +254,25 @@ export type ColumnCalculationType =
   | 'sum'
   | 'avg';
 
+export interface DatabaseStatusGroups {
+  todo: string[];
+  inProgress: string[];
+  complete: string[];
+}
+
 export interface DatabaseProperty {
   id: string;
   name: string;
   type: DatabasePropertyType;
   options?: string[];
   optionColors?: Record<string, CategoryColorKey>;
+  statusGroups?: DatabaseStatusGroups;
+  uniqueIdPrefix?: string;
   formula?: string;
   format?: 'number' | 'currency' | 'percent';
   relationDatabasePageId?: string;
+  twoWayRelation?: boolean;
+  pairedRelationPropId?: string;
   rollupRelationPropId?: string;
   rollupTargetPropId?: string;
   rollupAggregation?: RollupAggregationType;
@@ -240,7 +285,16 @@ export interface DatabaseProperty {
   calculation?: ColumnCalculationType;
 }
 
-export type DatabaseViewType = 'table' | 'split' | 'canvas' | 'board' | 'list' | 'gallery' | 'timeline';
+export type DatabaseViewType =
+  | 'table'
+  | 'split'
+  | 'canvas'
+  | 'board'
+  | 'list'
+  | 'gallery'
+  | 'timeline'
+  | 'calendar'
+  | 'form';
 
 export type PropertyValue = string | number | boolean | string[];
 
@@ -254,6 +308,8 @@ export interface DatabaseRowComment {
 export interface DatabaseRow {
   id: string;
   pageId?: string;
+  parentRowId?: string | null;
+  blockedByRowIds?: string[];
   properties: Record<string, PropertyValue>;
   propertyHlcs?: Record<string, string>;
   cover?: string;
@@ -261,6 +317,8 @@ export interface DatabaseRow {
   isFavorite?: boolean;
   notes?: string;
   comments?: DatabaseRowComment[];
+  createdAt?: number;
+  createdBy?: string;
   updatedAt?: number;
   canvas?: SpatialBox;
   order: string;
@@ -373,6 +431,41 @@ export interface DatabaseAutomationRule {
   actions: DatabaseAutomationAction[];
 }
 
+export interface DatabaseRowTemplate {
+  id: string;
+  name: string;
+  icon?: string;
+  defaultTitle?: string;
+  defaultProperties: Record<string, PropertyValue>;
+  bodyMarkdown?: string;
+}
+
+export interface DatabaseFormFieldConfig {
+  propId: string;
+  label?: string;
+  required?: boolean;
+  hidden?: boolean;
+  helpText?: string;
+}
+
+export interface DatabaseFormConfig {
+  title?: string;
+  description?: string;
+  submitLabel?: string;
+  confirmationMessage?: string;
+  requiredPropIds?: string[];
+  hiddenPropIds?: string[];
+  fields?: DatabaseFormFieldConfig[];
+}
+
+export interface DatabaseSyncSourceConfig {
+  provider: 'notion' | 'github' | 'external_api';
+  sourceLabel: string;
+  externalId?: string;
+  lastSyncedAt?: number;
+  readOnlySync?: boolean;
+}
+
 export interface NotionDatabase {
   id: string;
   title: string;
@@ -384,6 +477,11 @@ export interface NotionDatabase {
   rows: Record<string, DatabaseRow>;
   savedViews?: DatabaseSavedView[];
   activeViewId?: string;
+  templates?: DatabaseRowTemplate[];
+  formConfig?: DatabaseFormConfig;
+  syncSource?: DatabaseSyncSourceConfig;
+  schemaLocked?: boolean;
+  nextUniqueIdSeq?: number;
   canvasConfig?: DatabaseCanvasConfig;
   snapshots?: DatabaseSnapshotRecord[];
   automations?: DatabaseAutomationRule[];
@@ -443,6 +541,7 @@ export type AppViewId =
   | 'meetings'
   | 'projects'
   | 'page'
+  | 'jarvis-agent'
   | 'active-project-readiness'
   | 'daily-notes'
   | 'typed-objects'

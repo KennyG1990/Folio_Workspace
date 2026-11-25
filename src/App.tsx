@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useWorkspaceEngine } from './hooks/useWorkspaceEngine';
 import { usePresenceTransition } from './hooks/usePresenceTransition';
 import { Sidebar } from './components/Sidebar';
@@ -48,6 +48,14 @@ import { TypedObjectsView } from './components/TypedObjectsView';
 import { ActiveProjectReadinessView } from './components/ActiveProjectReadinessView';
 import { PageCommentsDrawer } from './components/PageCommentsDrawer';
 import { PageUpdatesAnalyticsDrawer } from './components/PageUpdatesAnalyticsDrawer';
+import { JarvisFloatingOrb } from './components/JarvisEnergyOrb';
+import { JarvisWorkspaceScreen } from './components/JarvisWorkspaceScreen';
+import { useJarvisRuntime } from './hooks/useJarvisRuntime';
+import { shouldShowAmbientOrb } from './lib/jarvisOrbPhysics';
+import {
+  type JarvisClientAction,
+  type JarvisWorkspaceEntityDigest,
+} from './lib/jarvisHarness';
 import { OfflineIndicator } from './components/PWAInstallBanner';
 import { ChevronsRight, Maximize2, Share2, Star } from 'lucide-react';
 import { getOrderedBlocks } from './lib/crdt';
@@ -76,10 +84,14 @@ import type {
   AiTaskType,
   AppViewId,
   AuthUserProfile,
+  BlockType,
   ChangeProposalItem,
+  DatabaseProperty,
+  DatabaseViewType,
   GitHubTrackedItemRecord,
   NotionPage,
   PageCommentThreadRecord,
+  PropertyValue,
   WorkspaceNotificationRecord,
 } from './types/notion';
 
@@ -115,6 +127,7 @@ export default function App() {
   const [activeView, setActiveView] = useState<AppViewId>(() => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
+      if (params.get('jarvis') === '1') return 'jarvis-agent';
       if (params.get('page')) return 'page';
       const v = params.get('view') as AppViewId | null;
       if (
@@ -122,6 +135,7 @@ export default function App() {
         v === 'home' ||
         v === 'library' ||
         v === 'meetings' ||
+        v === 'jarvis-agent' ||
         v === 'active-project-readiness'
       ) {
         return v;
@@ -160,6 +174,7 @@ export default function App() {
   const [inboxRefreshTick, setInboxRefreshTick] = useState<number>(0);
   const [splitPageId, setSplitPageId] = useState<string | null>(null);
   const [updatesDrawerOpen, setUpdatesDrawerOpen] = useState<boolean>(false);
+  const lastWorkspaceViewRef = useRef<AppViewId>('projects');
   const [libraryInitialTab, setLibraryInitialTab] = useState<LibraryTabId>('recents');
   const [commandToast, setCommandToast] = useState<string | null>(null);
 
@@ -454,10 +469,90 @@ export default function App() {
           showCommandToast('Undid last workspace edit');
         }
       }
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'j') {
+        e.preventDefault();
+        setActiveView((prev) =>
+          prev === 'jarvis-agent' ? lastWorkspaceViewRef.current : 'jarvis-agent'
+        );
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [engine.undo, engine.redo]);
+
+  useEffect(() => {
+    if (activeView !== 'jarvis-agent') {
+      lastWorkspaceViewRef.current = activeView;
+    }
+  }, [activeView]);
+
+  const jarvisWorkspaceEntities = useMemo<JarvisWorkspaceEntityDigest[]>(() => {
+    const pages = Object.values(engine.workspace.pages)
+      .filter((p) => !p.isTrashed && !p.isDatabaseRowPage)
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, 60);
+
+    return pages.map((p) => {
+      const orderedBlocks = getOrderedBlocks(p);
+      let openTaskCount = 0;
+      let totalTaskCount = 0;
+      for (const blk of orderedBlocks) {
+        if (blk.type === 'todo') {
+          totalTaskCount += 1;
+          if (!blk.checked) openTaskCount += 1;
+        }
+      }
+      if (p.database) {
+        const statusProp = p.database.properties.find((prop) => prop.type === 'status');
+        const doneLabels = new Set(
+          (statusProp?.statusGroups?.complete ?? ['Done', 'Completed', 'Shipped']).map((s) =>
+            s.toLowerCase()
+          )
+        );
+        for (const row of Object.values(p.database.rows)) {
+          if (row.deleted) continue;
+          totalTaskCount += 1;
+          const rowStatus = statusProp ? String(row.properties[statusProp.id] ?? '') : '';
+          if (!doneLabels.has(rowStatus.toLowerCase())) {
+            openTaskCount += 1;
+          }
+        }
+      }
+
+      const snippet = orderedBlocks
+        .map((b) => b.content.trim())
+        .filter(Boolean)
+        .slice(0, 3)
+        .join(' · ')
+        .slice(0, 220);
+
+      const props = p.objectProperties ?? {};
+      const rawIcon = p.icon && p.icon.length <= 16 ? p.icon : p.pageType === 'database' ? '🗃️' : '📄';
+      return {
+        id: p.id.slice(0, 150),
+        title: (p.title || 'Untitled').slice(0, 220),
+        icon: rawIcon,
+        pageType: p.pageType,
+        objectType: p.objectType ? String(p.objectType).slice(0, 40) : null,
+        status: typeof props.status === 'string' ? props.status.slice(0, 72) : undefined,
+        owner: typeof props.owner === 'string' ? props.owner.slice(0, 72) : undefined,
+        outcome: typeof props.outcome === 'string' ? props.outcome.slice(0, 360) : undefined,
+        nextAction:
+          typeof props.nextAction === 'string' ? props.nextAction.slice(0, 360) : undefined,
+        openTaskCount,
+        totalTaskCount,
+        blockSnippet: snippet || undefined,
+      };
+    });
+  }, [engine.workspace.pages]);
+
+  const executeJarvisActionsRef = useRef<(actions: JarvisClientAction[]) => void>(() => {});
+  const jarvisRuntime = useJarvisRuntime({
+    activeView,
+    activePageId: engine.activePage?.id ?? null,
+    workspaceEntities: jarvisWorkspaceEntities,
+    onExecuteClientActions: (actions) => executeJarvisActionsRef.current(actions),
+  });
 
   const handleLogout = async () => {
     try {
@@ -898,6 +993,155 @@ export default function App() {
     }
   };
 
+  const handleExecuteJarvisClientActions = (actions: JarvisClientAction[]) => {
+      for (const action of actions) {
+        switch (action.type) {
+          case 'set_agent_identity': {
+            if (action.userName && action.userName.trim()) {
+              engine.setDisplayName(action.userName.trim());
+            }
+            const label = action.agentName
+              ? `Agent identity updated to ${action.agentName}`
+              : 'Voice profile updated';
+            showCommandToast(label);
+            break;
+          }
+          case 'open_project':
+          case 'open_page': {
+            let targetId = action.pageId ?? null;
+            if (!targetId || !engine.workspace.pages[targetId]) {
+              const needle = (action.title || '').trim().toLowerCase();
+              if (needle) {
+                const match = Object.values(engine.workspace.pages).find(
+                  (p) => !p.isTrashed && p.title.toLowerCase().includes(needle)
+                );
+                if (match) targetId = match.id;
+              }
+            }
+            if (targetId && engine.workspace.pages[targetId]) {
+              const targetPage = engine.workspace.pages[targetId];
+              navigateToPage(
+                targetId,
+                targetPage.objectType === 'project' ? targetId : undefined
+              );
+              showCommandToast(`Opened "${targetPage.title}"`);
+            }
+            break;
+          }
+          case 'navigate_view': {
+            if (action.view) {
+              navigateToView(action.view);
+              showCommandToast(`Switched to ${action.view}`);
+            }
+            break;
+          }
+          case 'create_page': {
+            const title = (action.title || 'New Page').trim();
+            const parsedBlocks = action.initialMarkdown
+              ? markdownToBlocks(action.initialMarkdown, () => `${Date.now()}`).map(
+                  ({ id: _id, order: _order, hlc: _hlc, ...rest }) => rest
+                )
+              : undefined;
+            const createdId = engine.createPage({
+              title,
+              pageType: action.pageType ?? 'page',
+              parentId: action.parentId ?? null,
+              icon: action.pageType === 'database' ? '🗃️' : '📄',
+              blocks: parsedBlocks,
+              mcpExposed: true,
+            });
+            navigateToPage(createdId);
+            showCommandToast(`Created "${title}"`);
+            break;
+          }
+          case 'append_block': {
+            const targetId =
+              (action.pageId && engine.workspace.pages[action.pageId]
+                ? action.pageId
+                : activePage?.id) ?? null;
+            if (targetId && action.content) {
+              const targetPage = engine.workspace.pages[targetId];
+              const ordered = targetPage ? getOrderedBlocks(targetPage) : [];
+              const lastBlockId = ordered.length > 0 ? ordered[ordered.length - 1].id : null;
+              const blockTypeMap: Record<string, BlockType> = {
+                paragraph: 'paragraph',
+                todo: 'todo',
+                h2: 'heading2',
+                bullet: 'bulleted_list',
+                callout: 'callout',
+              };
+              const mappedType: BlockType =
+                (action.blockType && blockTypeMap[action.blockType]) || 'paragraph';
+              engine.addBlock(targetId, lastBlockId, {
+                type: mappedType,
+                content: action.content,
+                checked: mappedType === 'todo' ? false : undefined,
+              });
+              navigateToPage(targetId);
+              showCommandToast(`Added ${mappedType} to "${targetPage?.title || 'page'}"`);
+            }
+            break;
+          }
+          case 'add_database_row': {
+            const candidateId =
+              (action.pageId && engine.workspace.pages[action.pageId]?.database
+                ? action.pageId
+                : activePage?.database
+                  ? activePage.id
+                  : Object.values(engine.workspace.pages).find((p) => !p.isTrashed && p.database)
+                      ?.id) ?? null;
+            if (candidateId) {
+              const dbPage = engine.workspace.pages[candidateId];
+              const db = dbPage?.database;
+              if (db) {
+                const initialProps: Record<string, PropertyValue> = {};
+                const titleProp = db.properties.find(
+                  (prop: DatabaseProperty) => prop.type === 'title'
+                );
+                if (titleProp && action.title) {
+                  initialProps[titleProp.id] = action.title;
+                }
+                const statusProp = db.properties.find(
+                  (prop: DatabaseProperty) => prop.type === 'status' || prop.type === 'select'
+                );
+                if (statusProp && action.status) {
+                  initialProps[statusProp.id] = action.status;
+                }
+                engine.addDatabaseRow(candidateId, initialProps);
+                navigateToPage(candidateId);
+                showCommandToast(`Added "${action.title || 'New Item'}" to ${dbPage.title}`);
+              }
+            }
+            break;
+          }
+          case 'switch_database_view': {
+            const dbPageId = activePage?.database
+              ? activePage.id
+              : Object.values(engine.workspace.pages).find((p) => !p.isTrashed && p.database)?.id ??
+                null;
+            if (dbPageId && action.layout) {
+              const dbPage = engine.workspace.pages[dbPageId];
+              const db = dbPage?.database;
+              const nextLayout = action.layout as DatabaseViewType;
+              if (db) {
+                const updatedSavedViews = db.savedViews?.map((sv) =>
+                  sv.id === db.activeViewId ? { ...sv, layout: nextLayout } : sv
+                );
+                engine.updateDatabaseMeta(dbPageId, {
+                  defaultView: nextLayout,
+                  ...(updatedSavedViews ? { savedViews: updatedSavedViews } : {}),
+                });
+                navigateToPage(dbPageId);
+                showCommandToast(`Switched database view to ${nextLayout}`);
+              }
+            }
+            break;
+          }
+        }
+      }
+  };
+  executeJarvisActionsRef.current = handleExecuteJarvisClientActions;
+
   const handleCreateMeetingNoteFromEvent = (event: SidebarCalendarEvent) => {
     const dateKey = event.startIso.slice(0, 10);
     const timeLabel =
@@ -1234,6 +1478,9 @@ export default function App() {
         onExecuteBlockButton={(spec) =>
           engine.executeButtonAutomation(spec, { pageId: rowPage.id })
         }
+        onEnsureSourceDbRowPage={(srcPageId, rId) =>
+          engine.ensureDatabaseRowPage(srcPageId, rId)
+        }
       />
     );
   };
@@ -1339,6 +1586,8 @@ export default function App() {
         onOpenTemplates={() => setTemplatesOpen(true)}
         onOpenOnboarding={() => setOnboardingOpen(true)}
         onOpenSettings={(tab = 'mcp') => setSettingsModal({ open: true, tab })}
+        onSelectJarvisAgent={() => navigateToView('jarvis-agent')}
+        jarvisAgentName={jarvisRuntime.persona.agentName || 'Agent'}
         authUser={authUser}
         onOpenAuth={() => setShowAuthScreen(true)}
         onLogout={handleLogout}
@@ -1362,6 +1611,7 @@ export default function App() {
           splitActive={Boolean(splitPage)}
           isCanvasMode={activePage?.canvasMode === 'canvas'}
           updatesDrawerOpen={updatesDrawerOpen}
+          agentDisplayName={jarvisRuntime.persona.agentName || 'Agent'}
           authUser={authUser}
           inboxRefreshTick={inboxRefreshTick}
           externalOpenInboxTick={externalOpenInboxTick}
@@ -1553,6 +1803,11 @@ export default function App() {
                 refreshContinuityState();
                 showCommandToast('Loaded sample continuity projects');
               }}
+            />
+          ) : activeView === 'jarvis-agent' ? (
+            <JarvisWorkspaceScreen
+              runtime={jarvisRuntime}
+              onOpenPage={(pageId) => navigateToPage(pageId)}
             />
           ) : activeView === 'agent-board' ? (
             <AgentBoardView
@@ -1814,6 +2069,9 @@ export default function App() {
                   onUpdateSourceDbProperty={(sourcePageId, propId, patch) =>
                     engine.updateDatabaseProperty(sourcePageId, propId, patch)
                   }
+                  onEnsureSourceDbRowPage={(sourcePageId, rowId) =>
+                    engine.ensureDatabaseRowPage(sourcePageId, rowId)
+                  }
                   onUpdatePageMeta={(patch) => engine.updatePageMeta(activePage.id, patch)}
                   onSplitBlock={(blockId, start, end) =>
                     engine.splitBlockAtOffset(activePage.id, blockId, start, end)
@@ -1866,7 +2124,9 @@ export default function App() {
                       allPages={engine.workspace.pages}
                       readOnly={Boolean(activePage.isReadOnly)}
                       authorName={effectiveViewerName === 'Ken' ? 'Ken Smith' : effectiveViewerName}
-                      onAddRow={(initialProps) => engine.addDatabaseRow(activePage.id, initialProps)}
+                      onAddRow={(initialProps, options) =>
+                        engine.addDatabaseRow(activePage.id, initialProps, options)
+                      }
                       onUpdateRow={(rowId, propId, value) => {
                         engine.updateDatabaseRow(activePage.id, rowId, propId, value);
                         setInboxRefreshTick((t) => t + 1);
@@ -2085,6 +2345,9 @@ export default function App() {
                     onUpdateSourceDbProperty={(sourcePageId, propId, patch) =>
                       engine.updateDatabaseProperty(sourcePageId, propId, patch)
                     }
+                    onEnsureSourceDbRowPage={(sourcePageId, rowId) =>
+                      engine.ensureDatabaseRowPage(sourcePageId, rowId)
+                    }
                     onUpdatePageMeta={(patch) => engine.updatePageMeta(renderedSplitPage.id, patch)}
                     onSplitBlock={(blockId, start, end) =>
                       engine.splitBlockAtOffset(renderedSplitPage.id, blockId, start, end)
@@ -2153,8 +2416,8 @@ export default function App() {
                         allPages={engine.workspace.pages}
                         readOnly={Boolean(renderedSplitPage.isReadOnly)}
                         authorName={effectiveViewerName === 'Ken' ? 'Ken Smith' : effectiveViewerName}
-                        onAddRow={(initialProps) =>
-                          engine.addDatabaseRow(renderedSplitPage.id, initialProps)
+                        onAddRow={(initialProps, options) =>
+                          engine.addDatabaseRow(renderedSplitPage.id, initialProps, options)
                         }
                         onUpdateRow={(rowId, propId, value) => {
                           engine.updateDatabaseRow(renderedSplitPage.id, rowId, propId, value);
@@ -2393,11 +2656,30 @@ export default function App() {
 
       <OfflineIndicator simulatedOffline={engine.isOfflineSimulated} />
 
+      {shouldShowAmbientOrb(activeView) && (
+        <JarvisFloatingOrb
+          agentName={jarvisRuntime.persona.agentName || 'Jarvis'}
+          mode={jarvisRuntime.orbMode}
+          isRecordingStt={jarvisRuntime.isRecordingStt}
+          liveConnected={jarvisRuntime.liveConnected}
+          sendingTurn={jarvisRuntime.sendingTurn}
+          errorBanner={jarvisRuntime.errorBanner}
+          analyserRef={jarvisRuntime.analyserRef}
+          onPrimaryOrbClick={jarvisRuntime.handleOrbPrimaryClick}
+          onToggleLiveVoice={() => void jarvisRuntime.toggleLiveVoiceSession()}
+          onOpenAgentScreen={() => navigateToView('jarvis-agent')}
+          onQuickSendText={(text) => jarvisRuntime.submitMessageTurn(text, 'text')}
+          onDismissError={() => jarvisRuntime.setErrorBanner(null)}
+        />
+      )}
+
       {commandToast && (
         <div
           role="status"
           data-testid="command-action-toast"
-          className="folio-aero-popover fixed right-5 bottom-5 z-50 rounded-2xl border border-black/[0.1] bg-[#37352F] px-3.5 py-2 text-xs font-medium text-white shadow-lg dark:border-white/[0.12] dark:bg-[#222220] dark:text-[#F1F1EF]"
+          className={`folio-aero-popover fixed bottom-5 z-50 rounded-2xl border border-black/[0.1] bg-[#37352F] px-3.5 py-2 text-xs font-medium text-white shadow-lg transition-all dark:border-white/[0.12] dark:bg-[#222220] dark:text-[#F1F1EF] ${
+            shouldShowAmbientOrb(activeView) ? 'right-28' : 'right-5'
+          }`}
         >
           {commandToast}
         </div>

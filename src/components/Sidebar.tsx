@@ -121,6 +121,8 @@ interface SidebarProps {
   onOpenTemplates: () => void;
   onOpenOnboarding: () => void;
   onOpenSettings: (tab?: 'mcp' | 'routes' | 'ai' | 'automations' | 'vault') => void;
+  onSelectJarvisAgent?: () => void;
+  jarvisAgentName?: string;
   authUser?: AuthUserProfile | null;
   onOpenAuth?: () => void;
   onLogout?: () => void;
@@ -211,6 +213,8 @@ export function Sidebar({
   onOpenTemplates,
   onOpenOnboarding,
   onOpenSettings,
+  onSelectJarvisAgent,
+  jarvisAgentName = 'Agent',
   authUser = null,
   onOpenAuth,
   onLogout,
@@ -877,6 +881,25 @@ export function Sidebar({
               <MessageSquarePlus className="h-3.5 w-3.5" />
             </button>
           </div>
+
+          {onSelectJarvisAgent && (
+            <button
+              type="button"
+              data-testid="sidebar-jarvis-btn"
+              onClick={() => {
+                onSelectJarvisAgent();
+                onCloseMobile();
+              }}
+              className={`flex h-[31px] w-full items-center gap-2.5 rounded-lg px-2.5 transition-colors ${
+                activeView === 'jarvis-agent'
+                  ? 'bg-black/[0.07] font-semibold text-[#2F2E2B] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
+                  : 'text-[#5A5852] hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#B4B3AE] dark:hover:bg-white/[0.055] dark:hover:text-[#F1F1EF]'
+              }`}
+            >
+              <Bot className="h-4 w-4 shrink-0 opacity-85" />
+              <span className="truncate">{jarvisAgentName}</span>
+            </button>
+          )}
         </nav>
 
         {/* 4. Scrollable Click-to-Collapse Content Folders */}

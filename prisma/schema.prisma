@@ -1124,4 +1124,110 @@ model ProposalApplicationReceipt {
   @@index([targetPageId, createdAt])
 }
 
+// ---------------------------------------------------------------------------
+// Built-In Jarvis Voice & Action Agent Harness (Claude Code Spec: SQL Sessions,
+// Context Compaction Checkpoints, Cross-Session Memory & Vector RAG Chunks)
+// Strictly additive tables — preserves zero-downtime SQLite rollout compatibility
+// ---------------------------------------------------------------------------
+
+model JarvisPersona {
+  id            String   @id @default("default")
+  workspaceId   String   @default("default")
+  agentName     String   @default("Jarvis")
+  isNamedByUser Boolean  @default(false)
+  userName      String   @default("Ken")
+  voiceName     String   @default("Charon") // Charon | Puck | Fenrir | Kore | Zephyr
+  personaPrompt String   @default("Calm, sharp, loyal executive engineering partner inside Folio.")
+  googleEmail   String?
+  updatedAt     DateTime @updatedAt
+
+  @@index([workspaceId])
+}
+
+model JarvisSession {
+  id                  String                       @id @default(cuid())
+  workspaceId         String                       @default("default")
+  userEmail           String                       @default("local@folio.workspace")
+  title               String                       @default("New Session")
+  activePageId        String?
+  activeProjectId     String?
+  tokenEstimate       Int                          @default(0)
+  tokenBudget         Int                          @default(12000)
+  compactionCount     Int                          @default(0)
+  archived            Boolean                      @default(false)
+  createdAt           DateTime                     @default(now())
+  updatedAt           DateTime                     @updatedAt
+  turns               JarvisTurn[]
+  compactionSnapshots JarvisCompactionCheckpoint[]
+
+  @@index([workspaceId, archived, updatedAt])
+  @@index([userEmail, updatedAt])
+}
+
+model JarvisTurn {
+  id              String        @id @default(cuid())
+  sessionId       String
+  session         JarvisSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  role            String        // user | assistant | system
+  modality        String        @default("text") // text | voice | live
+  content         String
+  toolCallsJson   String        @default("[]")
+  citationsJson   String        @default("[]")
+  tokenEstimate   Int           @default(0)
+  compactedInId   String?
+  createdAt       DateTime      @default(now())
+
+  @@index([sessionId, createdAt])
+  @@index([sessionId, compactedInId])
+}
+
+model JarvisCompactionCheckpoint {
+  id                  String        @id @default(cuid())
+  sessionId           String
+  session             JarvisSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  summaryMarkdown     String
+  preservedFactsJson  String        @default("[]")
+  turnsCompactedCount Int           @default(0)
+  tokensBefore        Int           @default(0)
+  tokensAfter         Int           @default(0)
+  createdAt           DateTime      @default(now())
+
+  @@index([sessionId, createdAt])
+}
+
+model JarvisMemoryItem {
+  id              String   @id @default(cuid())
+  workspaceId     String   @default("default")
+  category        String   @default("fact") // identity | preference | project | decision | episodic
+  memoryKey       String
+  content         String
+  importance      Int      @default(3) // 1..5
+  pinned          Boolean  @default(false)
+  sourceSessionId String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@unique([workspaceId, memoryKey])
+  @@index([workspaceId, pinned, importance, updatedAt])
+}
+
+model JarvisEmbeddingChunk {
+  id          String   @id @default(cuid())
+  workspaceId String   @default("default")
+  sourceType  String   // page | memory | compaction
+  sourceId    String
+  chunkIndex  Int      @default(0)
+  title       String
+  chunkText   String
+  contentHash String
+  modelName   String   @default("gemini-embedding-2")
+  dimensions  Int      @default(0)
+  vectorJson  String   @default("[]")
+  updatedAt   DateTime @updatedAt
+
+  @@unique([workspaceId, sourceType, sourceId, chunkIndex])
+  @@index([workspaceId, sourceType, updatedAt])
+}
+
+
 

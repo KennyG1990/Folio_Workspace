@@ -214,8 +214,9 @@ export function evaluateRollupProperty(
 }
 
 /**
- * Returns a shallow clone of `row` with `rollup` columns pre-evaluated into `row.properties`
- * so `evaluateDatabaseFormula` can reference `prop("Rollup Name")` directly with zero eval.
+ * Returns a shallow clone of `row` with `rollup`, `relation`, `created_time`, and
+ * `last_edited_time` columns pre-evaluated into `row.properties` so `evaluateDatabaseFormula`
+ * can reference `prop("Rollup Name")`, `count(prop("Relation"))`, etc. directly with zero eval.
  */
 export function buildRowFormulaContext(
   row: DatabaseRow,
@@ -224,15 +225,30 @@ export function buildRowFormulaContext(
   visited?: Set<string>,
   depth = 0
 ): DatabaseRow {
-  if (!allPages) return row;
-  const rollupProps = database.properties.filter((p) => p.type === 'rollup');
-  if (rollupProps.length === 0) return row;
-
   const enrichedProps: Record<string, PropertyValue> = { ...row.properties };
-  for (const rp of rollupProps) {
-    const res = evaluateRollupProperty(rp, row, database, allPages, visited ?? new Set(), depth);
-    enrichedProps[rp.id] = res.raw;
+  let mutated = false;
+
+  for (const prop of database.properties) {
+    if (prop.type === 'created_time' && !enrichedProps[prop.id] && row.createdAt) {
+      enrichedProps[prop.id] = new Date(row.createdAt).toISOString().slice(0, 10);
+      mutated = true;
+    } else if (prop.type === 'last_edited_time' && !enrichedProps[prop.id] && row.updatedAt) {
+      enrichedProps[prop.id] = new Date(row.updatedAt).toISOString().slice(0, 10);
+      mutated = true;
+    } else if (prop.type === 'rollup' && allPages) {
+      const res = evaluateRollupProperty(prop, row, database, allPages, visited ?? new Set(), depth);
+      enrichedProps[prop.id] = res.raw;
+      mutated = true;
+    } else if (prop.type === 'relation' && allPages) {
+      const resolved = resolveRelatedRows(prop, row, allPages);
+      if (resolved.targetDb) {
+        enrichedProps[prop.id] = resolved.rows.map((r) => getRowDisplayTitle(r, resolved.targetDb!));
+        mutated = true;
+      }
+    }
   }
+
+  if (!mutated) return row;
   return {
     ...row,
     properties: enrichedProps,

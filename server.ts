@@ -47,9 +47,25 @@ import {
   consumeNotionOAuthState,
   createNotionAuthorizeUrl,
   disconnectNotionAccount,
-  fetchFullNotionWorkspace,
+  fetchNotionWorkspacesBatch,
   getNotionConnectionStatus,
 } from './src/server/notionConnector';
+import {
+  checkAndRecordJarvisQuota,
+  compactJarvisSessionNow,
+  ensureJarvisPersonaAndSeedMemory,
+  getJarvisSessionDetail,
+  getServerGeminiClient,
+  handleJarvisLiveWebSocketConnection,
+  JARVIS_MODELS,
+  runJarvisTurn,
+  syncJarvisSemanticIndex,
+  synthesizeJarvisSpeech,
+  transcribeJarvisAudio,
+  upsertJarvisMemory,
+  verifyFirebaseGoogleIdToken,
+} from './src/server/jarvisEngine';
+import { JARVIS_VOICE_OPTIONS, type JarvisVoiceName } from './src/lib/jarvisHarness';
 import { maskSecretHint, parseWorkflowYaml } from './src/lib/folioActions';
 import {
   computeLocalSmartContext,
@@ -679,7 +695,7 @@ async function bootstrapServer() {
   }
   app.use(
     express.json({
-      limit: '16mb',
+      limit: '50mb',
       verify: (req, _res, buf) => {
         (req as Request & { rawBody?: string }).rawBody = buf.toString('utf8');
       },
@@ -927,7 +943,7 @@ async function bootstrapServer() {
 
   const pushSyncSchema = z.object({
     workspaceId: z.string().default('default'),
-    envelopes: z.array(envelopeSchema).max(200),
+    envelopes: z.array(envelopeSchema).max(1000),
   });
 
   let syncPushChain: Promise<void> = Promise.resolve();
@@ -5830,13 +5846,20 @@ async function bootstrapServer() {
 
   app.get(['/auth/notion/callback', '/auth/notion/callback/'], handleNotionOAuthCallback);
 
-  app.delete('/api/notion/connection', async (_req, res) => {
-    await disconnectNotionAccount(prisma);
-    res.json({ disconnected: true });
+  app.delete('/api/notion/connection', async (req, res) => {
+    const workspaceId =
+      typeof req.query.workspaceId === 'string' && req.query.workspaceId.trim()
+        ? req.query.workspaceId.trim().slice(0, 120)
+        : typeof req.body?.workspaceId === 'string' && req.body.workspaceId.trim()
+          ? req.body.workspaceId.trim().slice(0, 120)
+          : undefined;
+    await disconnectNotionAccount(prisma, workspaceId);
+    res.json({ disconnected: true, workspaceId: workspaceId ?? null });
   });
 
   const fetchNotionWorkspaceSchema = z.object({
-    maxPages: z.number().int().min(10).max(500).optional(),
+    workspaceIds: z.array(z.string().min(1).max(120)).max(200).optional(),
+    maxPages: z.number().int().min(10).max(5000).optional(),
     includeRowBodies: z.boolean().optional(),
   });
 
@@ -5847,8 +5870,12 @@ async function bootstrapServer() {
       return;
     }
     try {
-      const snapshot = await fetchFullNotionWorkspace(prisma, parsed.data);
-      res.json({ snapshot });
+      const batch = await fetchNotionWorkspacesBatch(prisma, parsed.data);
+      res.json({
+        snapshot: batch.snapshot,
+        snapshots: batch.snapshots,
+        failedWorkspaces: batch.failedWorkspaces,
+      });
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Unable to fetch Notion workspace.',
@@ -9889,6 +9916,472 @@ async function bootstrapServer() {
     });
   });
 
+  // ---------------------------------------------------------------------------
+  // 16J. BUILT-IN JARVIS VOICE & WORKSPACE AGENT HARNESS (/api/jarvis/*)
+  // ---------------------------------------------------------------------------
+  async function resolveJarvisCaller(req: Request): Promise<
+    | { ok: true; email: string; name: string; googleVerified: boolean }
+    | { ok: false; status: number; error: string }
+  > {
+    const rawGoogleHeader = req.headers['x-google-id-token'];
+    const googleToken =
+      typeof rawGoogleHeader === 'string' && rawGoogleHeader.trim()
+        ? rawGoogleHeader.trim()
+        : '';
+    if (googleToken) {
+      const verified = await verifyFirebaseGoogleIdToken(googleToken);
+      if (!verified.ok) {
+        return { ok: false, status: 401, error: verified.error };
+      }
+      return {
+        ok: true,
+        email: verified.identity.email,
+        name: verified.identity.name,
+        googleVerified: true,
+      };
+    }
+
+    const folioSession = await authenticateUserRequest(prisma, req);
+    if (folioSession) {
+      return {
+        ok: true,
+        email: folioSession.user.email,
+        name: folioSession.user.displayName,
+        googleVerified: false,
+      };
+    }
+
+    return {
+      ok: true,
+      email: 'local@folio.workspace',
+      name: 'Ken',
+      googleVerified: false,
+    };
+  }
+
+  const jarvisGoogleAuthSchema = z.object({
+    idToken: z.string().min(20).max(8192),
+  });
+
+  app.post('/api/jarvis/google-auth', async (req, res) => {
+    const parsed = jarvisGoogleAuthSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Valid Google ID token is required.' });
+      return;
+    }
+    const verified = await verifyFirebaseGoogleIdToken(parsed.data.idToken);
+    if (!verified.ok) {
+      res.status(401).json({ error: verified.error });
+      return;
+    }
+
+    const persona = await ensureJarvisPersonaAndSeedMemory(prisma, 'default');
+    const firstName = verified.identity.name.split(/\s+/)[0] || persona.userName;
+    const updatedPersona = await prisma.jarvisPersona.update({
+      where: { id: 'default' },
+      data: {
+        googleEmail: verified.identity.email,
+        userName: persona.userName === 'Ken' || !persona.userName ? firstName : persona.userName,
+      },
+    });
+
+    await upsertJarvisMemory(prisma, {
+      workspaceId: 'default',
+      category: 'identity',
+      memoryKey: 'google_account',
+      content: `${verified.identity.name} <${verified.identity.email}>`,
+      importance: 5,
+      pinned: true,
+    });
+
+    const quota = checkAndRecordJarvisQuota(verified.identity.email, 0);
+    res.json({
+      ok: true,
+      googleIdentity: verified.identity,
+      persona: {
+        agentName: updatedPersona.agentName,
+        isNamedByUser: updatedPersona.isNamedByUser,
+        userName: updatedPersona.userName,
+        voiceName: updatedPersona.voiceName,
+        personaPrompt: updatedPersona.personaPrompt,
+        googleEmail: updatedPersona.googleEmail,
+      },
+      freeTierGemini: {
+        enabled: getServerGeminiClient().ok,
+        models: JARVIS_MODELS,
+        remainingDailyTokens: quota.remainingDailyTokens,
+        dailyLimit: quota.dailyLimit,
+      },
+    });
+  });
+
+  app.get('/api/jarvis/bootstrap', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+
+    const persona = await ensureJarvisPersonaAndSeedMemory(prisma, 'default');
+    let sessions = await prisma.jarvisSession.findMany({
+      where: { workspaceId: 'default', archived: false },
+      orderBy: { updatedAt: 'desc' },
+      take: 25,
+    });
+
+    if (sessions.length === 0) {
+      const initial = await prisma.jarvisSession.create({
+        data: {
+          workspaceId: 'default',
+          userEmail: caller.email,
+          title: 'Workspace Session 1',
+        },
+      });
+      sessions = [initial];
+    }
+
+    const activeSession = await getJarvisSessionDetail(prisma, sessions[0].id);
+    const [memories, totalStoredChunks, consentedPageCount] = await Promise.all([
+      prisma.jarvisMemoryItem.findMany({
+        where: { workspaceId: 'default' },
+        orderBy: [{ pinned: 'desc' }, { importance: 'desc' }, { updatedAt: 'desc' }],
+        take: 40,
+      }),
+      prisma.jarvisEmbeddingChunk.count({ where: { workspaceId: 'default' } }),
+      prisma.agentDocumentIndex.count({ where: { workspaceId: 'default' } }),
+    ]);
+
+    const geminiStatus = getServerGeminiClient();
+    const quota = checkAndRecordJarvisQuota(caller.email, 0);
+
+    res.json({
+      ok: true,
+      persona,
+      caller: {
+        email: caller.email,
+        name: caller.name,
+        googleVerified: caller.googleVerified,
+      },
+      sessions: sessions.map((s) => ({
+        id: s.id,
+        title: s.title,
+        tokenEstimate: s.tokenEstimate,
+        tokenBudget: s.tokenBudget,
+        compactionCount: s.compactionCount,
+        activeProjectId: s.activeProjectId,
+        updatedAt: s.updatedAt.toISOString(),
+      })),
+      activeSession,
+      memories: memories.map((m) => ({
+        id: m.id,
+        category: m.category,
+        memoryKey: m.memoryKey,
+        content: m.content,
+        importance: m.importance,
+        pinned: m.pinned,
+        updatedAt: m.updatedAt.toISOString(),
+      })),
+      indexStats: {
+        totalStoredChunks,
+        consentedPageCount,
+        embeddingModel: JARVIS_MODELS.embedding,
+      },
+      freeTierGemini: {
+        configured: geminiStatus.ok,
+        models: JARVIS_MODELS,
+        remainingDailyTokens: quota.remainingDailyTokens,
+        dailyLimit: quota.dailyLimit,
+      },
+    });
+  });
+
+  const jarvisPersonaPatchSchema = z.object({
+    agentName: z.string().trim().min(1).max(32).optional(),
+    userName: z.string().trim().min(1).max(32).optional(),
+    voiceName: z.enum(['Charon', 'Puck', 'Fenrir', 'Kore', 'Zephyr']).optional(),
+    personaPrompt: z.string().trim().min(4).max(500).optional(),
+  });
+
+  app.put('/api/jarvis/persona', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const parsed = jarvisPersonaPatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid persona fields.' });
+      return;
+    }
+    await ensureJarvisPersonaAndSeedMemory(prisma, 'default');
+    const updated = await prisma.jarvisPersona.update({
+      where: { id: 'default' },
+      data: {
+        agentName: parsed.data.agentName,
+        isNamedByUser: parsed.data.agentName ? true : undefined,
+        userName: parsed.data.userName,
+        voiceName: parsed.data.voiceName,
+        personaPrompt: parsed.data.personaPrompt,
+      },
+    });
+    if (parsed.data.agentName) {
+      await upsertJarvisMemory(prisma, {
+        workspaceId: 'default',
+        category: 'identity',
+        memoryKey: 'agent_name',
+        content: parsed.data.agentName,
+        importance: 5,
+        pinned: true,
+      });
+    }
+    if (parsed.data.userName) {
+      await upsertJarvisMemory(prisma, {
+        workspaceId: 'default',
+        category: 'identity',
+        memoryKey: 'user_name',
+        content: parsed.data.userName,
+        importance: 5,
+        pinned: true,
+      });
+    }
+    res.json({
+      ok: true,
+      persona: {
+        agentName: updated.agentName,
+        isNamedByUser: updated.isNamedByUser,
+        userName: updated.userName,
+        voiceName: updated.voiceName,
+        personaPrompt: updated.personaPrompt,
+        googleEmail: updated.googleEmail,
+      },
+    });
+  });
+
+  app.post('/api/jarvis/sessions', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const titleRaw = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 64) : '';
+    const count = await prisma.jarvisSession.count({ where: { workspaceId: 'default' } });
+    const created = await prisma.jarvisSession.create({
+      data: {
+        workspaceId: 'default',
+        userEmail: caller.email,
+        title: titleRaw || `Session ${count + 1}`,
+      },
+    });
+    const detail = await getJarvisSessionDetail(prisma, created.id);
+    res.status(201).json({ ok: true, session: detail });
+  });
+
+  app.get('/api/jarvis/sessions/:id', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const detail = await getJarvisSessionDetail(prisma, req.params.id);
+    if (!detail) {
+      res.status(404).json({ error: 'Session not found.' });
+      return;
+    }
+    res.json({ ok: true, session: detail });
+  });
+
+  app.delete('/api/jarvis/sessions/:id', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    await prisma.jarvisSession.deleteMany({ where: { id: req.params.id } });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/jarvis/sessions/:id/compact', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const exists = await prisma.jarvisSession.findUnique({ where: { id: req.params.id } });
+    if (!exists) {
+      res.status(404).json({ error: 'Session not found.' });
+      return;
+    }
+    const result = await compactJarvisSessionNow(prisma, req.params.id, true);
+    const updatedSession = await getJarvisSessionDetail(prisma, req.params.id);
+    res.json({
+      ok: true,
+      ...result,
+      session: updatedSession,
+    });
+  });
+
+  const jarvisMemoryCreateSchema = z.object({
+    category: z.enum(['identity', 'preference', 'project', 'decision', 'episodic', 'fact']).default('fact'),
+    memoryKey: z.string().trim().min(1).max(64),
+    content: z.string().trim().min(1).max(1200),
+    importance: z.number().int().min(1).max(5).optional(),
+    pinned: z.boolean().optional(),
+  });
+
+  app.post('/api/jarvis/memories', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const parsed = jarvisMemoryCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Valid memoryKey and content are required.' });
+      return;
+    }
+    const saved = await upsertJarvisMemory(prisma, {
+      workspaceId: 'default',
+      ...parsed.data,
+    });
+    res.status(201).json({ ok: true, memory: saved });
+  });
+
+  app.delete('/api/jarvis/memories/:id', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    await prisma.jarvisMemoryItem.deleteMany({ where: { id: req.params.id } });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/jarvis/index-sync', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const stats = await syncJarvisSemanticIndex(prisma, 'default');
+    res.json({ ok: true, ...stats });
+  });
+
+  const jarvisTurnSchema = z.object({
+    sessionId: z.string().max(120).optional(),
+    message: z.string().trim().min(1).max(6000),
+    modality: z.enum(['text', 'voice']).optional(),
+    activeView: z.string().max(64).optional(),
+    activePageId: z.string().max(160).nullable().optional(),
+    workspaceEntities: z
+      .array(
+        z.object({
+          id: z.string().max(160),
+          title: z.string().max(240),
+          icon: z.string().max(24),
+          pageType: z.enum(['page', 'database']),
+          objectType: z.string().max(48).nullable().optional(),
+          status: z.string().max(80).optional(),
+          owner: z.string().max(80).optional(),
+          outcome: z.string().max(400).optional(),
+          nextAction: z.string().max(400).optional(),
+          openTaskCount: z.number().int().min(0).max(10000).optional(),
+          totalTaskCount: z.number().int().min(0).max(10000).optional(),
+          blockSnippet: z.string().max(600).optional(),
+        })
+      )
+      .max(80)
+      .optional(),
+  });
+
+  app.post('/api/jarvis/turn', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const parsed = jarvisTurnSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid Jarvis turn request payload.' });
+      return;
+    }
+    const result = await runJarvisTurn(prisma, {
+      workspaceId: 'default',
+      sessionId: parsed.data.sessionId,
+      userEmail: caller.email,
+      message: parsed.data.message,
+      modality: parsed.data.modality,
+      activeView: parsed.data.activeView,
+      activePageId: parsed.data.activePageId,
+      workspaceEntities: parsed.data.workspaceEntities,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    const sessionDetail = await getJarvisSessionDetail(prisma, result.sessionId);
+    res.json({
+      ...result,
+      session: sessionDetail,
+    });
+  });
+
+  const jarvisSttSchema = z.object({
+    audioBase64: z.string().min(32).max(12_000_000),
+    mimeType: z.string().max(80).default('audio/webm'),
+  });
+
+  app.post('/api/jarvis/stt', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const parsed = jarvisSttSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Valid audioBase64 payload is required for transcription.' });
+      return;
+    }
+    const result = await transcribeJarvisAudio(
+      caller.email,
+      parsed.data.audioBase64,
+      parsed.data.mimeType
+    );
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, transcript: result.transcript });
+  });
+
+  const jarvisTtsSchema = z.object({
+    text: z.string().trim().min(1).max(2000),
+    voiceName: z.string().max(32).optional(),
+  });
+
+  app.post('/api/jarvis/tts', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const parsed = jarvisTtsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Non-empty text is required for speech synthesis.' });
+      return;
+    }
+    const voice: JarvisVoiceName =
+      parsed.data.voiceName &&
+      (JARVIS_VOICE_OPTIONS as readonly string[]).includes(parsed.data.voiceName)
+        ? (parsed.data.voiceName as JarvisVoiceName)
+        : 'Charon';
+    const result = await synthesizeJarvisSpeech(caller.email, parsed.data.text, voice);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json(result);
+  });
+
   // Express error boundary for API routes so database/runtime errors return JSON 500
   // instead of crashing the HTTP + WebSocket server process.
   app.use('/api', (err: unknown, req: Request, res: Response, _next: NextFunction) => {
@@ -9931,9 +10424,24 @@ async function bootstrapServer() {
   }
 
   // ---------------------------------------------------------------------------
-  // 18. WEBSOCKET COLLABORATION SERVER (/ws/collab, coexisting with Vite WS)
+  // 18. WEBSOCKET COLLABORATION (/ws/collab) & JARVIS LIVE VOICE (/ws/jarvis-live)
   // ---------------------------------------------------------------------------
   const wss = new WebSocketServer({ noServer: true });
+  const jarvisLiveWss = new WebSocketServer({ noServer: true });
+
+  jarvisLiveWss.on('connection', (ws, req) => {
+    ws.on('error', () => {
+      // Ignore abrupt client socket resets
+    });
+    void handleJarvisLiveWebSocketConnection(prisma, ws, req).catch((err) => {
+      console.error('[Jarvis Live WS Error]:', err);
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+    });
+  });
 
   httpServer.on('upgrade', (req, socket, head) => {
     socket.on('error', () => {
@@ -9962,6 +10470,13 @@ async function bootstrapServer() {
     if (pathname === '/ws/collab') {
       wss.handleUpgrade(req, socket, head, (ws) => {
         wss.emit('connection', ws, req);
+      });
+      return;
+    }
+
+    if (pathname === '/ws/jarvis-live') {
+      jarvisLiveWss.handleUpgrade(req, socket, head, (ws) => {
+        jarvisLiveWss.emit('connection', ws, req);
       });
       return;
     }
