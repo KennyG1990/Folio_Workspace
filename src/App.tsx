@@ -4,6 +4,13 @@ import { usePresenceTransition } from './hooks/usePresenceTransition';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { PageBreadcrumbBar } from './components/PageBreadcrumbBar';
+import { DayNightTransitionVeil } from './components/DayNightTransitionVeil';
+import {
+  INITIAL_DAY_NIGHT_TRANSITION_STATE,
+  advanceDayNightTransition,
+  completeDayNightTransitionIfCurrent,
+  type DayNightTransitionState,
+} from './lib/dayNightTransition';
 import { BlockEditor } from './components/BlockEditor';
 import { DatabaseView } from './components/DatabaseView';
 import { QuickSearchModal } from './components/QuickSearchModal';
@@ -188,6 +195,29 @@ export default function App() {
     const saved = localStorage.getItem('folio_theme');
     return saved ? saved === 'dark' : true;
   });
+  const [dayNightTransition, setDayNightTransition] = useState<DayNightTransitionState>(
+    INITIAL_DAY_NIGHT_TRANSITION_STATE
+  );
+
+  const handleToggleDarkMode = () => {
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    setDarkMode((prevDark) => {
+      const nextDark = !prevDark;
+      setDayNightTransition((prevTransition) =>
+        advanceDayNightTransition(prevTransition, {
+          fromDark: prevDark,
+          toDark: nextDark,
+          prefersReducedMotion,
+          nowMs: Date.now(),
+        })
+      );
+      return nextDark;
+    });
+  };
 
   useEffect(() => {
     const root = document.documentElement;
@@ -199,6 +229,27 @@ export default function App() {
       localStorage.setItem('folio_theme', 'light');
     }
   }, [darkMode]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (!dayNightTransition.active || !dayNightTransition.direction) {
+      root.classList.remove('folio-theme-shifting');
+      root.removeAttribute('data-theme-transition');
+      return;
+    }
+
+    root.classList.add('folio-theme-shifting');
+    root.setAttribute('data-theme-transition', dayNightTransition.direction);
+
+    const activeRunId = dayNightTransition.runId;
+    const timer = window.setTimeout(() => {
+      setDayNightTransition((cur) => completeDayNightTransitionIfCurrent(cur, activeRunId));
+    }, dayNightTransition.durationMs);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [dayNightTransition]);
 
   // Bootstrap self-hosted auth session via HttpOnly cookie or server status
   useEffect(() => {
@@ -1326,7 +1377,7 @@ export default function App() {
               );
             }
           }}
-          onToggleDarkMode={() => setDarkMode((d) => !d)}
+          onToggleDarkMode={handleToggleDarkMode}
           onDuplicatePage={() => {
             if (activePage) engine.duplicatePage(activePage.id);
           }}
@@ -2173,7 +2224,7 @@ export default function App() {
           engine.createPage({ pageType });
           setActiveView('page');
         }}
-        onToggleDarkMode={() => setDarkMode((d) => !d)}
+        onToggleDarkMode={handleToggleDarkMode}
         onOpenSettings={(tab) => setSettingsModal({ open: true, tab })}
         onExecuteCommand={handleExecuteCommandAction}
       />
@@ -2291,6 +2342,8 @@ export default function App() {
           {commandToast}
         </div>
       )}
+
+      <DayNightTransitionVeil state={dayNightTransition} />
     </div>
   );
 }

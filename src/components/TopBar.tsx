@@ -460,6 +460,30 @@ export function TopBar({
                       className={`h-3.5 w-3.5 ${page.isFavorite ? 'fill-amber-400 text-amber-500' : ''}`}
                     />
                   </button>
+
+                  <button
+                    type="button"
+                    data-testid="topbar-day-night-btn"
+                    onClick={onToggleDarkMode}
+                    aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
+                    title={darkMode ? 'Sunrise to light mode' : 'Sunset to dark mode'}
+                    className="relative flex h-7 w-7 items-center justify-center overflow-hidden rounded-lg text-[#787774] transition-colors hover:bg-white hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+                  >
+                    <Sun
+                      className={`folio-theme-dial-icon absolute h-3.5 w-3.5 text-amber-500 ${
+                        darkMode
+                          ? 'scale-100 rotate-0 opacity-100'
+                          : 'scale-50 rotate-90 opacity-0'
+                      }`}
+                    />
+                    <Moon
+                      className={`folio-theme-dial-icon absolute h-3.5 w-3.5 text-indigo-500 dark:text-indigo-300 ${
+                        darkMode
+                          ? 'scale-50 -rotate-90 opacity-0'
+                          : 'scale-100 rotate-0 opacity-100'
+                      }`}
+                    />
+                  </button>
                 </div>
               </>
             )}
@@ -965,15 +989,29 @@ export function TopBar({
             )}
           </>
         ) : (
-          /* Non-page views: quiet theme toggle */
+          /* Non-page views: animated celestial day/night toggle */
           <button
             type="button"
+            data-testid="topbar-day-night-btn"
             onClick={onToggleDarkMode}
             aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
-            title={darkMode ? 'Light mode' : 'Dark mode'}
-            className="flex h-7.5 w-7.5 items-center justify-center rounded-lg text-[#787774] transition-colors hover:bg-black/[0.06] hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+            title={darkMode ? 'Sunrise to light mode' : 'Sunset to dark mode'}
+            className="relative flex h-7.5 w-7.5 items-center justify-center overflow-hidden rounded-lg text-[#787774] transition-colors hover:bg-black/[0.06] hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
           >
-            {darkMode ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+            <Sun
+              className={`folio-theme-dial-icon absolute h-3.5 w-3.5 text-amber-400 ${
+                darkMode
+                  ? 'scale-100 rotate-0 opacity-100'
+                  : 'scale-50 rotate-90 opacity-0'
+              }`}
+            />
+            <Moon
+              className={`folio-theme-dial-icon absolute h-3.5 w-3.5 text-indigo-500 dark:text-indigo-300 ${
+                darkMode
+                  ? 'scale-50 -rotate-90 opacity-0'
+                  : 'scale-100 rotate-0 opacity-100'
+              }`}
+            />
           </button>
         )}
       </div>
