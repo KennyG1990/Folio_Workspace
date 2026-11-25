@@ -2990,7 +2990,7 @@ export function DatabaseView({
             aria-hidden={peekPresence.isExiting ? true : undefined}
             data-testid="database-side-peek-sheet"
             data-presence-stage={peekPresence.stage}
-            className={`folio-peek-right mt-4 flex flex-col border-t border-black/[0.08] bg-white pt-3 lg:mt-0 lg:shrink-0 lg:border-t-0 lg:border-l lg:pl-7 lg:pr-2 lg:pt-0 dark:border-white/[0.08] dark:bg-[#191919] ${
+            className={`folio-peek-right folio-aero-peek mt-4 flex flex-col border-t border-black/[0.08] bg-white pt-3 lg:mt-0 lg:shrink-0 lg:border-t-0 lg:border-l lg:pl-7 lg:pr-2 lg:pt-0 dark:border-white/[0.08] dark:bg-[#191919] ${
               peekExpanded ? 'lg:w-[66%]' : 'lg:w-[50%]'
             } ${
               peekPresence.stage === 'entered'

@@ -15,6 +15,41 @@
     --notion-ink: #2c2b28;
     --notion-muted: #757470;
     --notion-border: rgba(55, 53, 47, 0.075);
+
+    /* Windows 7 Harmony (Day) Aero Glass tokens */
+    --aero-sidebar-bg:
+      linear-gradient(136deg, rgba(255, 255, 255, 0.42) 0%, rgba(255, 255, 255, 0.06) 34%, transparent 58%),
+      linear-gradient(156deg, rgba(255, 255, 255, 0.58) 0%, rgba(228, 244, 255, 0.46) 52%, rgba(236, 253, 245, 0.54) 100%);
+    --aero-window-bg:
+      linear-gradient(138deg, rgba(255, 255, 255, 0.36) 0%, rgba(255, 255, 255, 0.04) 32%, transparent 56%),
+      linear-gradient(164deg, rgba(255, 255, 255, 0.66) 0%, rgba(240, 249, 255, 0.58) 52%, rgba(246, 252, 255, 0.65) 100%);
+    --aero-topbar-bg: linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.56) 0%,
+      rgba(238, 248, 255, 0.28) 100%
+    );
+    --aero-pathbar-bg: rgba(255, 255, 255, 0.28);
+    --aero-card-bg:
+      linear-gradient(138deg, rgba(255, 255, 255, 0.34) 0%, transparent 48%),
+      linear-gradient(150deg, rgba(255, 255, 255, 0.68) 0%, rgba(236, 247, 255, 0.50) 100%);
+    --aero-popover-bg: linear-gradient(
+      155deg,
+      rgba(255, 255, 255, 0.90) 0%,
+      rgba(238, 247, 255, 0.84) 100%
+    );
+    --aero-border: rgba(255, 255, 255, 0.82);
+    --aero-card-border: rgba(255, 255, 255, 0.84);
+    --aero-divider: rgba(255, 255, 255, 0.58);
+    --aero-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.96),
+      inset 1px 0 0 rgba(255, 255, 255, 0.64),
+      0 20px 46px -12px rgba(12, 38, 74, 0.20),
+      0 2px 10px rgba(12, 38, 74, 0.08);
+    --aero-card-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.92),
+      inset 1px 0 0 rgba(255, 255, 255, 0.50),
+      0 10px 28px -8px rgba(12, 38, 74, 0.12),
+      0 1px 4px rgba(12, 38, 74, 0.05);
   }
 
   .dark {
@@ -26,6 +61,40 @@
     --notion-ink: #ecebe7;
     --notion-muted: #9b9a97;
     --notion-border: rgba(255, 255, 255, 0.08);
+
+    /* Windows Vista Aurora (Night) Aero Glass tokens */
+    --aero-sidebar-bg:
+      linear-gradient(136deg, rgba(255, 255, 255, 0.12) 0%, rgba(186, 230, 253, 0.03) 32%, transparent 56%),
+      linear-gradient(156deg, rgba(14, 26, 44, 0.56) 0%, rgba(9, 18, 32, 0.46) 52%, rgba(11, 26, 40, 0.54) 100%);
+    --aero-window-bg:
+      linear-gradient(138deg, rgba(255, 255, 255, 0.09) 0%, rgba(186, 230, 253, 0.025) 30%, transparent 54%),
+      linear-gradient(164deg, rgba(13, 22, 36, 0.64) 0%, rgba(9, 16, 28, 0.56) 54%, rgba(12, 22, 36, 0.63) 100%);
+    --aero-topbar-bg: linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.10) 0%,
+      rgba(14, 25, 42, 0.22) 100%
+    );
+    --aero-pathbar-bg: rgba(9, 17, 30, 0.26);
+    --aero-card-bg:
+      linear-gradient(138deg, rgba(255, 255, 255, 0.08) 0%, transparent 46%),
+      linear-gradient(150deg, rgba(20, 34, 54, 0.56) 0%, rgba(12, 21, 36, 0.46) 100%);
+    --aero-popover-bg: linear-gradient(
+      155deg,
+      rgba(18, 29, 46, 0.90) 0%,
+      rgba(12, 20, 34, 0.86) 100%
+    );
+    --aero-border: rgba(186, 230, 253, 0.28);
+    --aero-card-border: rgba(186, 230, 253, 0.22);
+    --aero-divider: rgba(186, 230, 253, 0.15);
+    --aero-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.30),
+      inset 1px 0 0 rgba(186, 230, 253, 0.14),
+      0 22px 50px -12px rgba(2, 6, 18, 0.68),
+      0 2px 12px rgba(0, 0, 0, 0.40);
+    --aero-card-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.20),
+      inset 1px 0 0 rgba(186, 230, 253, 0.10),
+      0 12px 30px -8px rgba(2, 6, 18, 0.48);
   }
 
   html,
@@ -206,6 +275,16 @@ html.folio-theme-shifting *::after {
     940ms,
     940ms,
     940ms !important;
+  transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1) !important;
+}
+
+/* Synchronize Aero wallpaper cross-fade with the 3.0s Dawn/Dusk transition */
+html.folio-theme-shifting .folio-aero-wallpaper-img,
+html.folio-theme-shifting .folio-aero-fallback-day,
+html.folio-theme-shifting .folio-aero-fallback-night {
+  transition-property: opacity !important;
+  transition-duration: 3000ms !important;
+  transition-delay: 0ms !important;
   transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1) !important;
 }
 
@@ -413,5 +492,133 @@ html.folio-theme-shifting *::after {
   animation: folioSunRiseArc 3000ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
   will-change: transform, opacity;
 }
+
+/* ==========================================================================
+   Windows Vista / Windows 7 Aero Glass Mode (`html.folio-aero-glass`)
+   Plane 0: Luminous Aurora / Harmony Scenic Depth Layer
+   Plane 1: Translucent Frosted Glass Panes, Specular Bevels & Softened Edges
+   ========================================================================== */
+
+.folio-aero-fallback-day {
+  background:
+    radial-gradient(68% 58% at 84% 16%, rgba(110, 231, 183, 0.52) 0%, transparent 68%),
+    radial-gradient(72% 62% at 18% 82%, rgba(56, 189, 248, 0.56) 0%, transparent 70%),
+    radial-gradient(50% 45% at 54% 48%, rgba(255, 255, 255, 0.72) 0%, transparent 72%),
+    linear-gradient(135deg, #bae6fd 0%, #dbeafe 45%, #d1fae5 100%);
+}
+
+.folio-aero-fallback-night {
+  background:
+    radial-gradient(66% 54% at 80% 24%, rgba(16, 185, 129, 0.42) 0%, transparent 66%),
+    radial-gradient(74% 58% at 22% 76%, rgba(14, 165, 233, 0.40) 0%, transparent 68%),
+    radial-gradient(52% 48% at 56% 52%, rgba(59, 130, 246, 0.28) 0%, transparent 70%),
+    linear-gradient(145deg, #040b1a 0%, #081c34 48%, #05262e 100%);
+}
+
+.folio-aero-ambient-scrim {
+  background: radial-gradient(
+    90% 85% at 50% 50%,
+    transparent 35%,
+    rgba(8, 22, 46, 0.08) 100%
+  );
+}
+
+.dark .folio-aero-ambient-scrim {
+  background: radial-gradient(
+    90% 85% at 50% 50%,
+    rgba(4, 10, 22, 0.06) 20%,
+    rgba(2, 6, 16, 0.28) 100%
+  );
+}
+
+/* Outer frame lets the Aero background frame & peek between floating glass windows */
+html.folio-aero-glass .folio-aero-shell {
+  background: transparent !important;
+}
+
+@media (min-width: 1024px) {
+  html.folio-aero-glass .folio-aero-shell {
+    padding: 12px;
+    gap: 12px;
+  }
+}
+
+/* Frosted Glass Sidebar Window */
+html.folio-aero-glass .folio-aero-sidebar {
+  background: var(--aero-sidebar-bg) !important;
+  backdrop-filter: blur(24px) saturate(185%);
+  -webkit-backdrop-filter: blur(24px) saturate(185%);
+  border: 1px solid var(--aero-border) !important;
+  box-shadow: var(--aero-shadow);
+}
+
+@media (min-width: 1024px) {
+  html.folio-aero-glass .folio-aero-sidebar {
+    border-radius: 22px;
+  }
+}
+
+/* Main Forward Workspace Glass Window */
+html.folio-aero-glass .folio-aero-window {
+  position: relative;
+  background: var(--aero-window-bg) !important;
+  backdrop-filter: blur(26px) saturate(180%);
+  -webkit-backdrop-filter: blur(26px) saturate(180%);
+  border: 1px solid var(--aero-border);
+  box-shadow: var(--aero-shadow);
+}
+
+@media (min-width: 1024px) {
+  html.folio-aero-glass .folio-aero-window {
+    border-radius: 22px;
+  }
+}
+
+/* Translucent Aero Title Bar & Path Bar inside the main glass window */
+html.folio-aero-glass .folio-aero-topbar {
+  background: var(--aero-topbar-bg) !important;
+  backdrop-filter: blur(18px) saturate(170%);
+  -webkit-backdrop-filter: blur(18px) saturate(170%);
+  border-bottom: 1px solid var(--aero-divider);
+}
+
+html.folio-aero-glass .folio-aero-pathbar {
+  background: var(--aero-pathbar-bg) !important;
+  backdrop-filter: blur(14px) saturate(160%);
+  -webkit-backdrop-filter: blur(14px) saturate(160%);
+  border-bottom: 1px solid var(--aero-divider) !important;
+}
+
+/* Docked Side-Peek & Right Drawers in Aero Glass */
+html.folio-aero-glass .folio-aero-peek {
+  background: var(--aero-card-bg) !important;
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  border-color: var(--aero-border) !important;
+  box-shadow: inset 1px 0 0 rgba(255, 255, 255, 0.22);
+}
+
+/* Forward Cards, Surface Islands, Popovers, Menus & Dialogs */
+html.folio-aero-glass .folio-aero-card,
+html.folio-aero-glass main section[class*="rounded-"] {
+  background: var(--aero-card-bg) !important;
+  backdrop-filter: blur(18px) saturate(170%);
+  -webkit-backdrop-filter: blur(18px) saturate(170%);
+  border: 1px solid var(--aero-card-border) !important;
+  box-shadow: var(--aero-card-shadow);
+  border-radius: 20px;
+}
+
+html.folio-aero-glass .folio-aero-popover,
+html.folio-aero-glass [role="menu"],
+html.folio-aero-glass [role="dialog"] {
+  background: var(--aero-popover-bg) !important;
+  backdrop-filter: blur(26px) saturate(185%);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
+  border: 1px solid var(--aero-border) !important;
+  box-shadow: var(--aero-shadow);
+  border-radius: 20px;
+}
+
 
 

@@ -86,7 +86,7 @@ export function PageBreadcrumbBar({
           aria-current="page"
           data-testid="breadcrumb-current-page"
           title={seg.title}
-          className="inline-flex max-w-[240px] items-center gap-1.5 truncate rounded-md px-1.5 py-0.5 font-medium text-[#2F2E2B] dark:text-[#ECEBE8]"
+          className="inline-flex max-w-[240px] items-center gap-1.5 truncate rounded-lg px-2 py-0.5 font-medium text-[#2F2E2B] dark:text-[#ECEBE8]"
         >
           {seg.icon && (
             <span aria-hidden="true" className="shrink-0 text-[12px] leading-none opacity-90">
@@ -110,7 +110,7 @@ export function PageBreadcrumbBar({
         }
         title={`Jump to ${seg.title}`}
         onClick={() => activateSegment(seg)}
-        className="inline-flex max-w-[190px] items-center gap-1.5 truncate rounded-md px-1.5 py-0.5 text-[#757470] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#2F2E2B] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2383E2]/45 dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-[#F1F1EF]"
+        className="inline-flex max-w-[190px] items-center gap-1.5 truncate rounded-lg px-2 py-0.5 text-[#757470] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#2F2E2B] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2383E2]/45 dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-[#F1F1EF]"
       >
         {seg.kind === 'home' ? (
           <Home className="h-3 w-3 shrink-0 opacity-80" />
@@ -130,7 +130,7 @@ export function PageBreadcrumbBar({
     <nav
       aria-label="Page hierarchy"
       data-testid="macos-breadcrumb-bar"
-      className="flex h-8 shrink-0 items-center justify-between gap-3 border-b border-black/[0.05] bg-[#FBFBFA]/90 px-3.5 text-[12px] backdrop-blur-xs dark:border-white/[0.06] dark:bg-[#1C1C1B]/90"
+      className="folio-aero-pathbar flex h-8 shrink-0 items-center justify-between gap-3 border-b border-black/[0.05] bg-[#FBFBFA]/90 px-3.5 text-[12px] backdrop-blur-xs dark:border-white/[0.06] dark:bg-[#1C1C1B]/90"
     >
       <ol className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto sm:overflow-visible">
         {layout.leading.map((seg, idx) => (

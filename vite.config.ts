@@ -85,6 +85,33 @@ export default defineConfig(() => {
           type: 'module',
         },
       }),
+      // When DISABLE_HMR=true (AI Studio preview), Vite's HMR WebSocket is disabled,
+      // so vite-plugin-pwa's `@vite-plugin-pwa/pwa-entry-point-loaded` throws
+      // `SendBeforeConnectError: send was called before connect`. Replace that HMR
+      // bootstrap in dev HTML with direct HTTP dev-sw registration while keeping
+      // `/manifest.webmanifest` and `/dev-sw.js?dev-sw` active.
+      {
+        name: 'pwa-safe-dev-register-without-hmr',
+        apply: 'serve',
+        transformIndexHtml: {
+          order: 'post',
+          handler(html: string): string {
+            if (process.env.DISABLE_HMR !== 'true') {
+              return html;
+            }
+            return html.replace(
+              /<script id="vite-plugin-pwa:register-dev-sw"[\s\S]*?<\/script>/,
+              `<script id="vite-plugin-pwa:register-dev-sw" type="module">
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/dev-sw.js?dev-sw', { scope: '/', type: 'module' }).catch(() => {});
+  });
+}
+</script>`
+            );
+          },
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

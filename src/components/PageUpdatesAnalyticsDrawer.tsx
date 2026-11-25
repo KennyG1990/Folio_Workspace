@@ -140,7 +140,7 @@ export function PageUpdatesAnalyticsDrawer({
     <aside
       aria-label="Page updates and analytics"
       data-testid="page-updates-analytics-drawer"
-      className="flex h-full w-[380px] shrink-0 flex-col overflow-hidden border-l border-black/[0.08] bg-white text-[#37352F] dark:border-white/[0.08] dark:bg-[#191919] dark:text-[#E6E5E1]"
+      className="folio-aero-peek flex h-full w-[380px] shrink-0 flex-col overflow-hidden border-l border-black/[0.08] bg-white text-[#37352F] dark:border-white/[0.08] dark:bg-[#191919] dark:text-[#E6E5E1]"
     >
       {/* Tabs Bar with Collapse Button (matches Notion 021616_f8ea6352.png) */}
       <div

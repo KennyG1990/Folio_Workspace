@@ -690,7 +690,7 @@ export function Sidebar({
         aria-hidden={sidebarPresence.isExiting ? true : undefined}
         data-presence-stage={sidebarPresence.stage}
         style={{ ['--sidebar-w' as string]: `${width}px` }}
-        className={`folio-drawer-left fixed inset-y-0 left-0 z-40 flex w-[264px] shrink-0 select-none flex-col border-r border-black/[0.06] bg-[#F6F6F4] dark:border-white/[0.07] dark:bg-[#1E1E1D] lg:w-[var(--sidebar-w)] ${
+        className={`folio-drawer-left folio-aero-sidebar fixed inset-y-0 left-0 z-40 flex w-[264px] shrink-0 select-none flex-col overflow-hidden rounded-r-2xl border-r border-black/[0.06] bg-[#F6F6F4] dark:border-white/[0.07] dark:bg-[#1E1E1D] lg:w-[var(--sidebar-w)] lg:rounded-none ${
           sidebarPresence.isExiting ? '' : 'lg:relative'
         } ${sidebarMotionClass}`}
       >
@@ -1372,6 +1372,19 @@ export function Sidebar({
             </button>
             <button
               type="button"
+              data-testid="sidebar-hubs-import-notion-btn"
+              onClick={() => {
+                onOpenImport();
+                setHubsOpen(false);
+                onCloseMobile();
+              }}
+              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+            >
+              <Upload className="h-3.5 w-3.5 opacity-75" />
+              <span>Connect &amp; Import Notion</span>
+            </button>
+            <button
+              type="button"
               data-testid="sidebar-daily-notes-btn"
               onClick={() => {
                 onSelectDailyNotes();
@@ -1630,7 +1643,7 @@ export function Sidebar({
               className="flex h-8.5 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <Upload className="h-3.5 w-3.5 text-[#787774]" />
-              <span>Import Notion / Obsidian</span>
+              <span>Connect &amp; Import Notion</span>
             </button>
 
             <button

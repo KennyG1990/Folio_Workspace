@@ -18,6 +18,7 @@ export type CommandActionId =
   | 'new-page'
   | 'new-db'
   | 'readonly'
+  | 'glass'
   | 'help';
 
 export type CommandActionCategory = 'page' | 'workspace' | 'view' | 'history' | 'share';
@@ -193,6 +194,15 @@ export const COMMAND_ACTIONS: CommandActionItem[] = [
     category: 'page',
     requiresActivePage: true,
     aliases: ['delete', 'remove', 'archive'],
+  },
+  {
+    id: 'glass',
+    command: '/glass',
+    label: 'Toggle Aero glass panels',
+    description: 'Switch translucent Windows Vista / 7 frosted glass panels and scenic backdrop on or off.',
+    category: 'view',
+    requiresActivePage: false,
+    aliases: ['aero', 'vista', 'windows 7', 'frosted', 'translucent', 'backdrop'],
   },
   {
     id: 'help',

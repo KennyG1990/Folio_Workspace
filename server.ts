@@ -42,6 +42,14 @@ import {
   listWorkspaceSecrets,
   upsertWorkspaceSecret,
 } from './src/server/secretsVault';
+import {
+  completeNotionOAuthCallback,
+  consumeNotionOAuthState,
+  createNotionAuthorizeUrl,
+  disconnectNotionAccount,
+  fetchFullNotionWorkspace,
+  getNotionConnectionStatus,
+} from './src/server/notionConnector';
 import { maskSecretHint, parseWorkflowYaml } from './src/lib/folioActions';
 import {
   computeLocalSmartContext,
@@ -5728,6 +5736,124 @@ async function bootstrapServer() {
   app.delete('/api/github/connection', async (_req, res) => {
     await prisma.gitHubConnection.deleteMany({ where: { id: 'default' } });
     res.json({ disconnected: true });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 9B-2. NOTION OAUTH 2.0 & FULL WORKSPACE SNAPSHOT CONNECTOR
+  // ---------------------------------------------------------------------------
+  app.get('/api/notion/status', async (req, res) => {
+    const status = await getNotionConnectionStatus(prisma, req);
+    res.json({ status });
+  });
+
+  app.get('/api/notion/oauth/url', (req, res) => {
+    try {
+      const payload = createNotionAuthorizeUrl(req);
+      res.json(payload);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Notion OAuth is not configured.',
+      });
+    }
+  });
+
+  const handleNotionOAuthCallback = async (req: Request, res: Response) => {
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+    const errParam =
+      typeof req.query.error_description === 'string'
+        ? req.query.error_description
+        : typeof req.query.error === 'string'
+          ? req.query.error
+          : '';
+
+    const sendNotionPopupHtml = (ok: boolean, message: string, workspaceName?: string) => {
+      const safeMsg = escapeHtml(message);
+      const payloadJson = JSON.stringify(
+        ok
+          ? {
+              type: 'OAUTH_AUTH_SUCCESS',
+              provider: 'notion',
+              workspaceName: workspaceName || 'Notion Workspace',
+            }
+          : {
+              type: 'OAUTH_AUTH_ERROR',
+              provider: 'notion',
+              error: message,
+            }
+      ).replace(/</g, '\\u003c');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.send(`<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Folio Notion Connection</title></head>
+  <body style="font-family:system-ui,-apple-system,sans-serif;padding:32px;color:#37352F;background:#FFFFFF;">
+    <h2 style="margin:0 0 8px;">${ok ? 'Notion Connected to Folio' : 'Notion Connection Failed'}</h2>
+    <p style="margin:0;color:#787774;font-size:14px;">${safeMsg}</p>
+    <script>
+      if (window.opener) {
+        window.opener.postMessage(${payloadJson}, '*');
+        setTimeout(function() { window.close(); }, 350);
+      }
+    </script>
+  </body>
+</html>`);
+    };
+
+    if (errParam) {
+      sendNotionPopupHtml(false, errParam);
+      return;
+    }
+
+    const stateMeta = state ? consumeNotionOAuthState(state) : null;
+    if (!code || !stateMeta) {
+      sendNotionPopupHtml(
+        false,
+        'Invalid or expired OAuth session. Please click Connect Notion Workspace again from Folio.'
+      );
+      return;
+    }
+
+    try {
+      const meta = await completeNotionOAuthCallback(prisma, code, stateMeta.redirectUri);
+      sendNotionPopupHtml(
+        true,
+        `Connected "${meta.workspaceName}". Returning to Folio automatically.`,
+        meta.workspaceName
+      );
+    } catch (err) {
+      sendNotionPopupHtml(
+        false,
+        err instanceof Error ? err.message : 'Unable to complete Notion OAuth exchange.'
+      );
+    }
+  };
+
+  app.get(['/auth/notion/callback', '/auth/notion/callback/'], handleNotionOAuthCallback);
+
+  app.delete('/api/notion/connection', async (_req, res) => {
+    await disconnectNotionAccount(prisma);
+    res.json({ disconnected: true });
+  });
+
+  const fetchNotionWorkspaceSchema = z.object({
+    maxPages: z.number().int().min(10).max(500).optional(),
+    includeRowBodies: z.boolean().optional(),
+  });
+
+  app.post('/api/notion/fetch-workspace', async (req, res) => {
+    const parsed = fetchNotionWorkspaceSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid Notion workspace fetch parameters.' });
+      return;
+    }
+    try {
+      const snapshot = await fetchFullNotionWorkspace(prisma, parsed.data);
+      res.json({ snapshot });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to fetch Notion workspace.',
+      });
+    }
   });
 
   app.get('/api/github/repos', async (_req, res) => {

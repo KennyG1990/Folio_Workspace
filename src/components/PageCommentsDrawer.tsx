@@ -149,7 +149,7 @@ export const PageCommentsDrawer: React.FC<PageCommentsDrawerProps> = ({
   return (
     <aside
       aria-label="Page discussions and inline comments"
-      className="fixed inset-y-0 right-0 z-40 w-full max-w-sm lg:static lg:z-auto lg:w-[360px] lg:max-w-none lg:shrink-0 bg-white dark:bg-neutral-900 border-l border-neutral-200 dark:border-neutral-800 shadow-xl lg:shadow-none flex flex-col"
+      className="folio-aero-peek fixed inset-y-0 right-0 z-40 w-full max-w-sm lg:static lg:z-auto lg:w-[360px] lg:max-w-none lg:shrink-0 bg-white dark:bg-neutral-900 border-l border-neutral-200 dark:border-neutral-800 shadow-xl lg:shadow-none flex flex-col"
     >
       <div className="flex items-center justify-between px-5 py-4 border-b border-neutral-200 dark:border-neutral-800">
         <div>

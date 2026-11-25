@@ -2867,7 +2867,7 @@ export function BlockEditor({
                                       showTemporaryNotice(`Mirrored synced block to "${destTitle}"`);
                                     }
                                   }}
-                                  className="h-6 rounded border border-[#D9730D]/30 bg-white px-2 text-[11px] text-[#37352F] outline-none dark:bg-[#2A231C] dark:text-[#E6E5E1]"
+                                  className="h-6 max-w-[180px] shrink-0 truncate rounded border border-[#D9730D]/30 bg-white px-2 text-[11px] text-[#37352F] outline-none dark:bg-[#2A231C] dark:text-[#E6E5E1]"
                                 >
                                   <option value="">Mirror to page...</option>
                                   {otherPages.map((op) => (
