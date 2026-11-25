@@ -150,5 +150,268 @@
   .folio-peek-swap {
     animation: none !important;
   }
+
+  html.folio-theme-shifting,
+  html.folio-theme-shifting *,
+  html.folio-theme-shifting *::before,
+  html.folio-theme-shifting *::after {
+    transition-duration: 1ms !important;
+    transition-delay: 0ms !important;
+  }
+
+  .folio-sky-wash-dusk,
+  .folio-sky-wash-dawn,
+  .folio-starfield-dusk,
+  .folio-starfield-dawn,
+  .folio-celestial-sun-dusk,
+  .folio-celestial-sun-dawn,
+  .folio-celestial-moon-dusk,
+  .folio-celestial-moon-dawn {
+    animation: none !important;
+    opacity: 0 !important;
+  }
 }
+
+/* Multi-second real Day <-> Night workspace surface, border & ink transition (3.0s).
+   Surfaces & borders glide over the full 3000ms while ink/icons cross the mid-tone
+   luminance boundary crisply (460ms @ 940ms delay) so text never washes out mid-fade. */
+html.folio-theme-shifting,
+html.folio-theme-shifting *,
+html.folio-theme-shifting *::before,
+html.folio-theme-shifting *::after {
+  transition-property:
+    background-color,
+    border-color,
+    outline-color,
+    box-shadow,
+    color,
+    text-decoration-color,
+    fill,
+    stroke !important;
+  transition-duration:
+    3000ms,
+    3000ms,
+    3000ms,
+    3000ms,
+    460ms,
+    460ms,
+    460ms,
+    460ms !important;
+  transition-delay:
+    0ms,
+    0ms,
+    0ms,
+    0ms,
+    940ms,
+    940ms,
+    940ms,
+    940ms !important;
+  transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1) !important;
+}
+
+/* Smooth celestial dial rotation inside TopBar Day/Night button */
+.folio-theme-dial-icon {
+  transition:
+    transform 850ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 650ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform, opacity;
+}
+
+/* Dusk (Day -> Night): Golden hour amber -> rose dusk -> twilight indigo -> calm night */
+@keyframes folioDuskSkyWash {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -12px, 0) scale(1.02);
+  }
+  28% {
+    opacity: 0.92;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  64% {
+    opacity: 0.72;
+    transform: translate3d(0, 6px, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(1);
+  }
+}
+
+.folio-sky-wash-dusk {
+  background:
+    radial-gradient(90% 55% at 82% 6%, rgba(251, 146, 60, 0.20) 0%, rgba(244, 114, 182, 0.12) 38%, rgba(79, 70, 229, 0.14) 72%, transparent 100%),
+    linear-gradient(180deg, rgba(30, 27, 75, 0.16) 0%, rgba(251, 146, 60, 0.06) 45%, transparent 100%);
+  animation: folioDuskSkyWash 3000ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: opacity, transform;
+}
+
+/* Dawn (Night -> Day): Pre-dawn indigo -> rose-gold break -> warm morning sunlight -> clear day */
+@keyframes folioDawnSkyWash {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(1.02);
+  }
+  26% {
+    opacity: 0.88;
+    transform: translate3d(0, 4px, 0) scale(1);
+  }
+  62% {
+    opacity: 0.78;
+    transform: translate3d(0, -2px, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -10px, 0) scale(1);
+  }
+}
+
+.folio-sky-wash-dawn {
+  background:
+    radial-gradient(92% 58% at 82% 8%, rgba(253, 186, 116, 0.26) 0%, rgba(251, 113, 133, 0.13) 40%, rgba(99, 102, 241, 0.10) 74%, transparent 100%),
+    linear-gradient(180deg, rgba(254, 215, 170, 0.20) 0%, rgba(254, 243, 199, 0.10) 48%, transparent 100%);
+  animation: folioDawnSkyWash 3000ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: opacity, transform;
+}
+
+@keyframes folioStarfieldDusk {
+  0%, 18% {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  58% {
+    opacity: 0.85;
+    transform: translate3d(0, 0, 0);
+  }
+  85% {
+    opacity: 0.55;
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -2px, 0);
+  }
+}
+
+@keyframes folioStarfieldDawn {
+  0% {
+    opacity: 0.75;
+    transform: translate3d(0, 0, 0);
+  }
+  45% {
+    opacity: 0.28;
+    transform: translate3d(0, -4px, 0);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -10px, 0);
+  }
+}
+
+.folio-starfield-dusk {
+  animation: folioStarfieldDusk 3000ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: opacity, transform;
+}
+
+.folio-starfield-dawn {
+  animation: folioStarfieldDawn 3000ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: opacity, transform;
+}
+
+/* Celestial Sun & Moon Horizon Arcs (strictly transform + opacity) */
+@keyframes folioSunSetArc {
+  0% {
+    opacity: 0;
+    transform: translate3d(-24px, -6px, 0) scale(0.92);
+  }
+  16% {
+    opacity: 0.95;
+    transform: translate3d(-12px, 4px, 0) scale(1);
+  }
+  56% {
+    opacity: 0.65;
+    transform: translate3d(22px, 48px, 0) scale(0.9);
+  }
+  78%, 100% {
+    opacity: 0;
+    transform: translate3d(42px, 84px, 0) scale(0.78);
+  }
+}
+
+@keyframes folioMoonRiseArc {
+  0%, 28% {
+    opacity: 0;
+    transform: translate3d(-38px, 68px, 0) scale(0.82) rotate(-18deg);
+  }
+  62% {
+    opacity: 0.95;
+    transform: translate3d(-4px, 6px, 0) scale(1) rotate(0deg);
+  }
+  84% {
+    opacity: 0.82;
+    transform: translate3d(4px, 0, 0) scale(1) rotate(2deg);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(8px, -4px, 0) scale(0.96) rotate(4deg);
+  }
+}
+
+@keyframes folioMoonSetArc {
+  0% {
+    opacity: 0;
+    transform: translate3d(-8px, -2px, 0) scale(0.95) rotate(0deg);
+  }
+  14% {
+    opacity: 0.9;
+    transform: translate3d(0, 4px, 0) scale(1) rotate(4deg);
+  }
+  52% {
+    opacity: 0.45;
+    transform: translate3d(28px, 52px, 0) scale(0.88) rotate(16deg);
+  }
+  76%, 100% {
+    opacity: 0;
+    transform: translate3d(44px, 82px, 0) scale(0.76) rotate(22deg);
+  }
+}
+
+@keyframes folioSunRiseArc {
+  0%, 24% {
+    opacity: 0;
+    transform: translate3d(-40px, 74px, 0) scale(0.8);
+  }
+  60% {
+    opacity: 0.96;
+    transform: translate3d(-6px, 8px, 0) scale(1.04);
+  }
+  84% {
+    opacity: 0.82;
+    transform: translate3d(4px, -2px, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(10px, -6px, 0) scale(0.96);
+  }
+}
+
+.folio-celestial-sun-dusk {
+  animation: folioSunSetArc 3000ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.folio-celestial-moon-dusk {
+  animation: folioMoonRiseArc 3000ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.folio-celestial-moon-dawn {
+  animation: folioMoonSetArc 3000ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.folio-celestial-sun-dawn {
+  animation: folioSunRiseArc 3000ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
 
