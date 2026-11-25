@@ -15,6 +15,7 @@ import {
   History,
   Home,
   KeyRound,
+  Layers,
   LayoutGrid,
   Library,
   Lock,
@@ -57,6 +58,7 @@ interface TopBarProps {
   sidebarOpen: boolean;
   editorMode: 'blocks' | 'markdown';
   darkMode: boolean;
+  aeroGlassMode?: boolean;
   wsConnected: boolean;
   collaborators: CollaboratorPresence[];
   selfClientId: string | null;
@@ -95,6 +97,7 @@ interface TopBarProps {
   onToggleMcpExposed: () => void;
   onToggleReadOnly?: () => void;
   onToggleDarkMode: () => void;
+  onToggleAeroGlass?: () => void;
   onDuplicatePage: () => void;
   onTrashPage: () => void;
   onImportMarkdown: (md: string) => void;
@@ -107,6 +110,7 @@ export function TopBar({
   sidebarOpen,
   editorMode,
   darkMode,
+  aeroGlassMode = true,
   wsConnected,
   collaborators,
   selfClientId,
@@ -141,6 +145,7 @@ export function TopBar({
   onToggleMcpExposed,
   onToggleReadOnly,
   onToggleDarkMode,
+  onToggleAeroGlass,
   onDuplicatePage,
   onTrashPage,
   onImportMarkdown,
@@ -190,7 +195,7 @@ export function TopBar({
   };
 
   return (
-    <header className="sticky top-0 z-20 flex h-11 shrink-0 items-center justify-between gap-4 bg-white/95 px-3.5 backdrop-blur-sm dark:bg-[#191918]/95">
+    <header className="folio-aero-topbar sticky top-0 z-20 flex h-11 shrink-0 items-center justify-between gap-4 bg-white/95 px-3.5 backdrop-blur-sm dark:bg-[#191918]/95">
       {/* Left: Sidebar toggle + Breadcrumb Trail */}
       <div className="flex min-w-0 items-center gap-1">
         {!sidebarOpen && (
@@ -199,7 +204,7 @@ export function TopBar({
             onClick={onToggleSidebar}
             aria-label="Open sidebar"
             title="Open sidebar (Ctrl+\)"
-            className="flex h-7.5 w-7.5 shrink-0 items-center justify-center rounded-lg text-[#787774] hover:bg-black/[0.06] hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+            className="flex h-7.5 w-7.5 shrink-0 items-center justify-center rounded-xl text-[#787774] hover:bg-black/[0.06] hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
           >
             <PanelLeft className="h-4 w-4" />
           </button>
@@ -461,13 +466,36 @@ export function TopBar({
                     />
                   </button>
 
+                  {onToggleAeroGlass && (
+                    <button
+                      type="button"
+                      data-testid="topbar-glass-toggle-btn"
+                      onClick={onToggleAeroGlass}
+                      aria-pressed={aeroGlassMode}
+                      aria-label={aeroGlassMode ? 'Turn off glass panels' : 'Turn on glass panels'}
+                      title={
+                        aeroGlassMode
+                          ? 'Glass panels On — click for classic solid surfaces'
+                          : 'Glass panels Off — click for Aero glass panels'
+                      }
+                      className={`inline-flex h-7 items-center gap-1 rounded-xl px-2 text-[11.5px] font-medium whitespace-nowrap shrink-0 transition-all ${
+                        aeroGlassMode
+                          ? 'bg-sky-500/15 text-sky-700 shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] hover:bg-sky-500/22 dark:bg-sky-400/18 dark:text-sky-200 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.22)] dark:hover:bg-sky-400/26'
+                          : 'text-[#787774] hover:bg-white hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white'
+                      }`}
+                    >
+                      <Layers className="h-3.5 w-3.5 shrink-0" />
+                      <span>Glass</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     data-testid="topbar-day-night-btn"
                     onClick={onToggleDarkMode}
                     aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
                     title={darkMode ? 'Sunrise to light mode' : 'Sunset to dark mode'}
-                    className="relative flex h-7 w-7 items-center justify-center overflow-hidden rounded-lg text-[#787774] transition-colors hover:bg-white hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+                    className="relative flex h-7 w-7 items-center justify-center overflow-hidden rounded-xl text-[#787774] transition-colors hover:bg-white hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
                   >
                     <Sun
                       className={`folio-theme-dial-icon absolute h-3.5 w-3.5 text-amber-500 ${
@@ -807,13 +835,31 @@ export function TopBar({
                     </span>
                   </button>
 
+                  {onToggleAeroGlass && (
+                    <label className="flex cursor-pointer items-center justify-between rounded-xl px-2 py-1.5 text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]">
+                      <span className="flex items-center gap-2">
+                        <Layers className="h-3.5 w-3.5 text-[#787774]" />
+                        <span>Glass panels</span>
+                      </span>
+                      <input
+                        type="checkbox"
+                        data-testid="menu-glass-mode-toggle"
+                        checked={aeroGlassMode}
+                        onChange={() => {
+                          onToggleAeroGlass();
+                        }}
+                        className="h-3.5 w-3.5 accent-[#2383E2]"
+                      />
+                    </label>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => {
                       onToggleDarkMode();
                       setMenuOpen(false);
                     }}
-                    className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+                    className="flex w-full items-center justify-between rounded-xl px-2 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
                   >
                     <span className="flex items-center gap-2">
                       {darkMode ? (
@@ -989,30 +1035,55 @@ export function TopBar({
             )}
           </>
         ) : (
-          /* Non-page views: animated celestial day/night toggle */
-          <button
-            type="button"
-            data-testid="topbar-day-night-btn"
-            onClick={onToggleDarkMode}
-            aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
-            title={darkMode ? 'Sunrise to light mode' : 'Sunset to dark mode'}
-            className="relative flex h-7.5 w-7.5 items-center justify-center overflow-hidden rounded-lg text-[#787774] transition-colors hover:bg-black/[0.06] hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
-          >
-            <Sun
-              className={`folio-theme-dial-icon absolute h-3.5 w-3.5 text-amber-400 ${
-                darkMode
-                  ? 'scale-100 rotate-0 opacity-100'
-                  : 'scale-50 rotate-90 opacity-0'
-              }`}
-            />
-            <Moon
-              className={`folio-theme-dial-icon absolute h-3.5 w-3.5 text-indigo-500 dark:text-indigo-300 ${
-                darkMode
-                  ? 'scale-50 -rotate-90 opacity-0'
-                  : 'scale-100 rotate-0 opacity-100'
-              }`}
-            />
-          </button>
+          /* Non-page views: Aero Glass toggle + animated celestial day/night toggle */
+          <div className="flex items-center gap-1 rounded-2xl bg-black/[0.025] p-0.5 dark:bg-white/[0.04]">
+            {onToggleAeroGlass && (
+              <button
+                type="button"
+                data-testid="topbar-glass-toggle-btn"
+                onClick={onToggleAeroGlass}
+                aria-pressed={aeroGlassMode}
+                aria-label={aeroGlassMode ? 'Turn off glass panels' : 'Turn on glass panels'}
+                title={
+                  aeroGlassMode
+                    ? 'Glass panels On — click for classic solid surfaces'
+                    : 'Glass panels Off — click for Aero glass panels'
+                }
+                className={`inline-flex h-7 items-center gap-1 rounded-xl px-2.5 text-[11.5px] font-medium whitespace-nowrap shrink-0 transition-all ${
+                  aeroGlassMode
+                    ? 'bg-sky-500/15 text-sky-700 shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] hover:bg-sky-500/22 dark:bg-sky-400/18 dark:text-sky-200 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.22)] dark:hover:bg-sky-400/26'
+                    : 'text-[#787774] hover:bg-white hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white'
+                }`}
+              >
+                <Layers className="h-3.5 w-3.5 shrink-0" />
+                <span>Glass</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              data-testid="topbar-day-night-btn"
+              onClick={onToggleDarkMode}
+              aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
+              title={darkMode ? 'Sunrise to light mode' : 'Sunset to dark mode'}
+              className="relative flex h-7 w-7 items-center justify-center overflow-hidden rounded-xl text-[#787774] transition-colors hover:bg-white hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.08] dark:hover:text-white"
+            >
+              <Sun
+                className={`folio-theme-dial-icon absolute h-3.5 w-3.5 text-amber-400 ${
+                  darkMode
+                    ? 'scale-100 rotate-0 opacity-100'
+                    : 'scale-50 rotate-90 opacity-0'
+                }`}
+              />
+              <Moon
+                className={`folio-theme-dial-icon absolute h-3.5 w-3.5 text-indigo-500 dark:text-indigo-300 ${
+                  darkMode
+                    ? 'scale-50 -rotate-90 opacity-0'
+                    : 'scale-100 rotate-0 opacity-100'
+                }`}
+              />
+            </button>
+          </div>
         )}
       </div>
     </header>

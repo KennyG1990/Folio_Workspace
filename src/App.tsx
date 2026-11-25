@@ -5,6 +5,13 @@ import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { PageBreadcrumbBar } from './components/PageBreadcrumbBar';
 import { DayNightTransitionVeil } from './components/DayNightTransitionVeil';
+import { AeroBackdropLayer } from './components/AeroBackdropLayer';
+import {
+  FOLIO_AERO_GLASS_STORAGE_KEY,
+  parseAeroGlassStorageValue,
+  resolveAeroGlassRootAttributes,
+  serializeAeroGlassStorageValue,
+} from './lib/aeroGlassMode';
 import {
   INITIAL_DAY_NIGHT_TRANSITION_STATE,
   advanceDayNightTransition,
@@ -195,9 +202,29 @@ export default function App() {
     const saved = localStorage.getItem('folio_theme');
     return saved ? saved === 'dark' : true;
   });
+  const [aeroGlassMode, setAeroGlassMode] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      return parseAeroGlassStorageValue(localStorage.getItem(FOLIO_AERO_GLASS_STORAGE_KEY));
+    } catch {
+      return true;
+    }
+  });
   const [dayNightTransition, setDayNightTransition] = useState<DayNightTransitionState>(
     INITIAL_DAY_NIGHT_TRANSITION_STATE
   );
+
+  const aeroGlassAttrs = resolveAeroGlassRootAttributes(aeroGlassMode, darkMode);
+
+  const handleToggleAeroGlass = () => {
+    setAeroGlassMode((prev) => {
+      const next = !prev;
+      showCommandToast(
+        next ? 'Aero glass panels enabled' : 'Switched to classic solid panels'
+      );
+      return next;
+    });
+  };
 
   const handleToggleDarkMode = () => {
     const prefersReducedMotion =
@@ -229,6 +256,24 @@ export default function App() {
       localStorage.setItem('folio_theme', 'light');
     }
   }, [darkMode]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.toggle(aeroGlassAttrs.rootClassName, aeroGlassAttrs.active);
+    if (aeroGlassAttrs.active) {
+      root.setAttribute('data-aero-variant', aeroGlassAttrs.backdropVariant);
+    } else {
+      root.removeAttribute('data-aero-variant');
+    }
+    try {
+      localStorage.setItem(
+        FOLIO_AERO_GLASS_STORAGE_KEY,
+        serializeAeroGlassStorageValue(aeroGlassMode)
+      );
+    } catch {
+      // Ignore storage quota failure
+    }
+  }, [aeroGlassAttrs.active, aeroGlassAttrs.backdropVariant, aeroGlassAttrs.rootClassName, aeroGlassMode]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -643,6 +688,10 @@ export default function App() {
       case 'redo': {
         if (engine.redo()) showCommandToast('Redid workspace edit');
         else showCommandToast('Nothing to redo');
+        return;
+      }
+      case 'glass': {
+        handleToggleAeroGlass();
         return;
       }
       default:
@@ -1198,7 +1247,13 @@ export default function App() {
     .sort((a, b) => b.updatedAt - a.updatedAt);
 
   return (
-    <div className="flex h-screen w-full overflow-hidden bg-white text-[#37352F] dark:bg-[#191919] dark:text-[#E6E5E1]">
+    <>
+      <AeroBackdropLayer
+        enabled={aeroGlassMode}
+        darkMode={darkMode}
+        variant={aeroGlassAttrs.backdropVariant}
+      />
+      <div className="folio-aero-shell relative z-10 flex h-screen w-full overflow-hidden bg-white text-[#37352F] dark:bg-[#191919] dark:text-[#E6E5E1]">
       <Sidebar
         workspaceName={engine.workspace.workspaceName}
         pages={engine.workspace.pages}
@@ -1289,7 +1344,7 @@ export default function App() {
         onLogout={handleLogout}
       />
 
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      <div className="folio-aero-window relative z-10 flex min-w-0 flex-1 flex-col overflow-hidden">
         <TopBar
           page={activePage}
           pages={engine.workspace.pages}
@@ -1297,6 +1352,7 @@ export default function App() {
           sidebarOpen={sidebarOpen}
           editorMode={editorMode}
           darkMode={darkMode}
+          aeroGlassMode={aeroGlassMode}
           wsConnected={engine.wsConnected}
           collaborators={engine.collaborators}
           selfClientId={engine.selfClientId}
@@ -1378,6 +1434,7 @@ export default function App() {
             }
           }}
           onToggleDarkMode={handleToggleDarkMode}
+          onToggleAeroGlass={handleToggleAeroGlass}
           onDuplicatePage={() => {
             if (activePage) engine.duplicatePage(activePage.id);
           }}
@@ -1429,6 +1486,7 @@ export default function App() {
               }}
               onReviewProposal={handleReviewProposal}
               onRefreshProposals={refreshContinuityState}
+              onOpenImport={() => setImportOpen(true)}
             />
           ) : activeView === 'library' ? (
             <LibraryView
@@ -1909,7 +1967,7 @@ export default function App() {
                 aria-hidden={splitPresence.isExiting ? true : undefined}
                 aria-label={`Side peek: ${renderedSplitPage.title || 'Untitled'}`}
                 style={{ width: `${splitPaneWidthPct}%` }}
-                className={`folio-peek-right flex h-full min-w-[320px] shrink-0 flex-col overflow-hidden border-l border-black/[0.07] bg-white lg:border-l-0 dark:border-white/[0.08] dark:bg-[#191919] ${
+                className={`folio-peek-right folio-aero-peek flex h-full min-w-[320px] shrink-0 flex-col overflow-hidden border-l border-black/[0.07] bg-white lg:border-l-0 dark:border-white/[0.08] dark:bg-[#191919] ${
                   splitPresence.stage === 'entered'
                     ? 'folio-peek-right-entered'
                     : splitPresence.stage === 'exiting'
@@ -2245,8 +2303,10 @@ export default function App() {
             engine.setActivePageId(res.pageIds[0]);
           }
           setActiveView('page');
+          const attachmentSuffix =
+            res.attachmentsSaved > 0 ? `, ${res.attachmentsSaved} verified attachments` : '';
           showCommandToast(
-            `Imported KotOR Project Pack (${res.pageIds.length} pages, ${res.attachmentsSaved} SHA-256 attachments)`
+            `Imported ${report.projectName} (${res.pageIds.length} item${res.pageIds.length === 1 ? '' : 's'}${attachmentSuffix})`
           );
           return res;
         }}
@@ -2337,13 +2397,14 @@ export default function App() {
         <div
           role="status"
           data-testid="command-action-toast"
-          className="fixed right-5 bottom-5 z-50 rounded-lg border border-black/[0.1] bg-[#37352F] px-3.5 py-2 text-xs font-medium text-white shadow-lg dark:border-white/[0.12] dark:bg-[#E6E5E1] dark:text-[#191919]"
+          className="folio-aero-popover fixed right-5 bottom-5 z-50 rounded-2xl border border-black/[0.1] bg-[#37352F] px-3.5 py-2 text-xs font-medium text-white shadow-lg dark:border-white/[0.12] dark:bg-[#222220] dark:text-[#F1F1EF]"
         >
           {commandToast}
         </div>
       )}
 
       <DayNightTransitionVeil state={dayNightTransition} />
-    </div>
+      </div>
+    </>
   );
 }

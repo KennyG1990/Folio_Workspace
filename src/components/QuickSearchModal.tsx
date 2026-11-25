@@ -10,6 +10,7 @@ import {
   GlobeLock,
   HelpCircle,
   Keyboard,
+  Layers,
   Lock,
   Moon,
   Search,
@@ -926,10 +927,20 @@ export function QuickSearchModal({
                       <button
                         type="button"
                         onClick={() => {
+                          onExecuteCommand?.('glass');
+                          onClose();
+                        }}
+                        className="flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+                      >
+                        <Layers className="h-3.5 w-3.5 text-sky-500" /> Toggle Aero Glass Panels
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
                           onToggleDarkMode();
                           onClose();
                         }}
-                        className="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+                        className="flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
                       >
                         <Moon className="h-3.5 w-3.5 text-[#787774]" /> Toggle Light / Dark Theme
                       </button>

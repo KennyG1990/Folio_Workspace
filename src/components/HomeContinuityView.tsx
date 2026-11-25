@@ -13,6 +13,7 @@ import {
   RotateCcw,
   ShieldAlert,
   Sparkles,
+  Upload,
   X,
 } from 'lucide-react';
 import type {
@@ -63,6 +64,7 @@ interface HomeContinuityViewProps {
   openCommentThreads?: PageCommentThreadRecord[];
   unreadMentions?: WorkspaceNotificationRecord[];
   onOpenCommentsOnPage?: (pageId: string, projectId?: string | null) => void;
+  onOpenImport?: () => void;
 }
 
 interface PersistedHomeTriageState {
@@ -127,6 +129,7 @@ export function HomeContinuityView({
   openCommentThreads = [],
   unreadMentions = [],
   onOpenCommentsOnPage,
+  onOpenImport,
 }: HomeContinuityViewProps) {
   const [triage, setTriage] = useState<PersistedHomeTriageState>(() => loadHomeTriageState());
   const [scopeProjectId, setScopeProjectId] = useState<string>('all');
@@ -419,6 +422,18 @@ export function HomeContinuityView({
             </select>
           )}
 
+          {onOpenImport && (
+            <button
+              type="button"
+              data-testid="home-import-notion-btn"
+              onClick={onOpenImport}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[12px] font-medium text-[#5A5852] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#2C2B28] dark:text-[#C8C7C3] dark:hover:bg-white/[0.07] dark:hover:text-[#F1F1EF]"
+            >
+              <Upload className="h-3.5 w-3.5 opacity-80" />
+              Import from Notion
+            </button>
+          )}
+
           <button
             type="button"
             data-testid="home-create-project-btn"
@@ -463,6 +478,17 @@ export function HomeContinuityView({
                 <Sparkles className="h-3.5 w-3.5 text-[#2383E2]" />
                 Load Sample Projects
               </button>
+              {onOpenImport && (
+                <button
+                  type="button"
+                  data-testid="empty-import-notion-btn"
+                  onClick={onOpenImport}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-black/[0.08] bg-white px-4 text-xs font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.03] dark:border-white/[0.1] dark:bg-[#282828] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+                >
+                  <Upload className="h-3.5 w-3.5 text-[#0F7B6C]" />
+                  Import from Notion
+                </button>
+              )}
             </div>
           </div>
         </section>
@@ -487,7 +513,7 @@ export function HomeContinuityView({
                 </button>
               </div>
 
-              <div className="flex flex-col justify-between gap-4 rounded-2xl border border-black/[0.06] bg-[#F7F7F5]/90 px-5 py-4 sm:flex-row sm:items-center dark:border-white/[0.07] dark:bg-[#202020]">
+              <div className="folio-aero-card flex flex-col justify-between gap-4 rounded-2xl border border-black/[0.06] bg-[#F7F7F5]/90 px-5 py-4 sm:flex-row sm:items-center dark:border-white/[0.07] dark:bg-[#202020]">
                 <div className="min-w-0 space-y-1">
                   <div className="flex min-w-0 items-center gap-1.5 text-[12px] text-[#757470] dark:text-[#9B9A97]">
                     <button
@@ -546,7 +572,7 @@ export function HomeContinuityView({
                       onClick={() =>
                         onOpenPage(rp.id, resolveOwningProjectId(rp.id, pages))
                       }
-                      className="group flex flex-col justify-between rounded-2xl border border-black/[0.055] bg-[#FBFBFA] p-3.5 text-left transition-colors hover:bg-[#F3F3F0] dark:border-white/[0.065] dark:bg-[#202020] dark:hover:bg-[#272727]"
+                      className="folio-aero-card group flex flex-col justify-between rounded-2xl border border-black/[0.055] bg-[#FBFBFA] p-3.5 text-left transition-colors hover:bg-[#F3F3F0] dark:border-white/[0.065] dark:bg-[#202020] dark:hover:bg-[#272727]"
                     >
                       <span className="text-lg leading-none">{rp.icon || '📄'}</span>
                       <div className="mt-3 min-w-0">
@@ -608,11 +634,11 @@ export function HomeContinuityView({
             </div>
 
             {combinedNeedsMe.length === 0 ? (
-              <div className="rounded-2xl border border-black/[0.055] bg-[#FBFBFA] px-5 py-5 text-[13px] text-[#757470] dark:border-white/[0.065] dark:bg-[#202020] dark:text-[#9B9A97]">
+              <div className="folio-aero-card rounded-2xl border border-black/[0.055] bg-[#FBFBFA] px-5 py-5 text-[13px] text-[#757470] dark:border-white/[0.065] dark:bg-[#202020] dark:text-[#9B9A97]">
                 All caught up — nothing is waiting on your review right now.
               </div>
             ) : (
-              <div className="divide-y divide-black/[0.055] overflow-hidden rounded-2xl border border-black/[0.06] bg-[#FBFBFA] dark:divide-white/[0.065] dark:border-white/[0.07] dark:bg-[#202020]">
+              <div className="folio-aero-card divide-y divide-black/[0.055] overflow-hidden rounded-2xl border border-black/[0.06] bg-[#FBFBFA] dark:divide-white/[0.065] dark:border-white/[0.07] dark:bg-[#202020]">
                 {combinedNeedsMe.map((item) => {
                   const signalKind = (item as { signalKind?: 'comment_thread' | 'mention' })
                     .signalKind;
@@ -952,7 +978,7 @@ export function HomeContinuityView({
             </div>
 
             {model.changedGroups.length === 0 ? (
-              <div className="rounded-2xl border border-black/[0.055] bg-[#FBFBFA] px-5 py-5 text-[13px] text-[#757470] dark:border-white/[0.065] dark:bg-[#202020] dark:text-[#9B9A97]">
+              <div className="folio-aero-card rounded-2xl border border-black/[0.055] bg-[#FBFBFA] px-5 py-5 text-[13px] text-[#757470] dark:border-white/[0.065] dark:bg-[#202020] dark:text-[#9B9A97]">
                 Everything is up to date since your last check-in.
               </div>
             ) : (
@@ -961,7 +987,7 @@ export function HomeContinuityView({
                   <div
                     key={group.projectId}
                     data-testid={`changed-group-${group.projectId}`}
-                    className="overflow-hidden rounded-2xl border border-black/[0.06] bg-[#FBFBFA] dark:border-white/[0.07] dark:bg-[#202020]"
+                    className="folio-aero-card overflow-hidden rounded-2xl border border-black/[0.06] bg-[#FBFBFA] dark:border-white/[0.07] dark:bg-[#202020]"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.055] bg-black/[0.015] px-4 py-2.5 sm:px-5 dark:border-white/[0.065] dark:bg-white/[0.02]">
                       <div className="flex flex-wrap items-center gap-2">
