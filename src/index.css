@@ -598,12 +598,10 @@ html.folio-aero-glass .folio-aero-peek {
   box-shadow: inset 1px 0 0 rgba(255, 255, 255, 0.22);
 }
 
-/* Forward Cards, Surface Islands, Popovers, Menus & Dialogs */
+/* Forward Cards & Surface Islands (outer window already blurs Plane 0; avoid nested Gaussian blur thrashing) */
 html.folio-aero-glass .folio-aero-card,
 html.folio-aero-glass main section[class*="rounded-"] {
   background: var(--aero-card-bg) !important;
-  backdrop-filter: blur(18px) saturate(170%);
-  -webkit-backdrop-filter: blur(18px) saturate(170%);
   border: 1px solid var(--aero-card-border) !important;
   box-shadow: var(--aero-card-shadow);
   border-radius: 20px;

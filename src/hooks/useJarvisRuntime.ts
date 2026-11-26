@@ -15,6 +15,11 @@ import type {
   JarvisWorkspaceEntityDigest,
 } from '../lib/jarvisHarness';
 import type { JarvisOrbMode } from '../lib/jarvisOrbPhysics';
+import {
+  detectReactiveAppearanceChange,
+  type JarvisEnvironmentTelemetry,
+  type JarvisUiEventRecord,
+} from '../lib/jarvisOmniscience';
 
 export interface JarvisSessionSummary {
   id: string;
@@ -79,13 +84,23 @@ function pcm16Base64ToFloat32(base64: string): Float32Array {
 export interface UseJarvisRuntimeOptions {
   activeView: string;
   activePageId: string | null;
+  darkMode: boolean;
+  aeroGlassMode: boolean;
+  environmentTelemetry: JarvisEnvironmentTelemetry;
+  privateVaultTitles: string[];
   workspaceEntities: JarvisWorkspaceEntityDigest[];
   onExecuteClientActions: (actions: JarvisClientAction[]) => void;
 }
 
+const AMBIENT_REACTIONS_STORAGE_KEY = 'folio_jarvis_ambient_reactions_v1';
+
 export function useJarvisRuntime({
   activeView,
   activePageId,
+  darkMode,
+  aeroGlassMode,
+  environmentTelemetry,
+  privateVaultTitles,
   workspaceEntities,
   onExecuteClientActions,
 }: UseJarvisRuntimeOptions) {
@@ -125,6 +140,17 @@ export function useJarvisRuntime({
 
   const [orbMode, setOrbMode] = useState<JarvisOrbMode>('idle');
   const [voiceEnabled, setVoiceEnabled] = useState<boolean>(true);
+  const [ambientReactionsEnabled, setAmbientReactionsEnabled] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      const saved = localStorage.getItem(AMBIENT_REACTIONS_STORAGE_KEY);
+      return saved === null ? true : saved !== '0';
+    } catch {
+      return true;
+    }
+  });
+  const [ambientCommentBubble, setAmbientCommentBubble] = useState<string | null>(null);
+  const [recentUiEvents, setRecentUiEvents] = useState<JarvisUiEventRecord[]>([]);
   const [sendingTurn, setSendingTurn] = useState(false);
   const [isRecordingStt, setIsRecordingStt] = useState(false);
   const [liveConnected, setLiveConnected] = useState(false);
@@ -142,9 +168,22 @@ export function useJarvisRuntime({
   const liveWsRef = useRef<WebSocket | null>(null);
   const liveInputCtxRef = useRef<AudioContext | null>(null);
   const liveNextStartTimeRef = useRef<number>(0);
+  const prevAppearanceRef = useRef<{ darkMode: boolean; aeroGlassMode: boolean }>({
+    darkMode,
+    aeroGlassMode,
+  });
+  const suppressSelfAppearanceUntilRef = useRef<number>(0);
+  const ambientBubbleClearTimerRef = useRef<number | null>(null);
 
   const workspaceEntitiesRef = useRef(workspaceEntities);
   workspaceEntitiesRef.current = workspaceEntities;
+  const environmentTelemetryRef = useRef(environmentTelemetry);
+  environmentTelemetryRef.current = {
+    ...environmentTelemetry,
+    recentUiEvents,
+  };
+  const privateVaultTitlesRef = useRef(privateVaultTitles);
+  privateVaultTitlesRef.current = privateVaultTitles;
   const onExecuteActionsRef = useRef(onExecuteClientActions);
   onExecuteActionsRef.current = onExecuteClientActions;
 
@@ -298,12 +337,144 @@ export function useJarvisRuntime({
     [buildAuthHeaders, ensurePlaybackAudioGraph, stopCurrentSpeech, voiceEnabled]
   );
 
+  const showTransientAmbientBubble = useCallback((text: string) => {
+    setAmbientCommentBubble(text);
+    if (ambientBubbleClearTimerRef.current !== null) {
+      window.clearTimeout(ambientBubbleClearTimerRef.current);
+    }
+    ambientBubbleClearTimerRef.current = window.setTimeout(() => {
+      setAmbientCommentBubble(null);
+      ambientBubbleClearTimerRef.current = null;
+    }, 6800);
+  }, []);
+
+  const dismissAmbientComment = useCallback(() => {
+    if (ambientBubbleClearTimerRef.current !== null) {
+      window.clearTimeout(ambientBubbleClearTimerRef.current);
+      ambientBubbleClearTimerRef.current = null;
+    }
+    setAmbientCommentBubble(null);
+  }, []);
+
+  // Watch live Daytime/Nighttime & Aero Glass toggles and proactively comment when user changes them
+  useEffect(() => {
+    const prev = prevAppearanceRef.current;
+    const event = detectReactiveAppearanceChange(
+      prev,
+      { darkMode, aeroGlassMode },
+      persona.userName || 'Ken'
+    );
+    prevAppearanceRef.current = { darkMode, aeroGlassMode };
+    if (!event) return;
+
+    const uiRecord: JarvisUiEventRecord = {
+      kind: event.eventType === 'glass_changed' ? 'glass' : 'theme',
+      summary: event.humanSummary,
+      atIso: new Date().toISOString(),
+    };
+    setRecentUiEvents((prevList) => [...prevList.slice(-9), uiRecord]);
+
+    // Keep live WS session synchronized with latest visual state if connected
+    if (liveWsRef.current && liveWsRef.current.readyState === WebSocket.OPEN) {
+      liveWsRef.current.send(
+        JSON.stringify({
+          type: 'update_context',
+          workspaceEntities: workspaceEntitiesRef.current,
+          environmentTelemetry: {
+            ...environmentTelemetryRef.current,
+            themeMode: event.themeMode,
+            aeroGlassEnabled: event.aeroGlassEnabled,
+            aeroVariant: event.aeroVariant,
+            recentUiEvents: [...environmentTelemetryRef.current.recentUiEvents.slice(-9), uiRecord],
+          },
+        })
+      );
+    }
+
+    // Skip autonomous reaction if Jarvis himself just triggered the UI toggle or if user disabled ambient reactions
+    if (
+      !ambientReactionsEnabled ||
+      Date.now() < suppressSelfAppearanceUntilRef.current ||
+      sendingTurn ||
+      isRecordingStt ||
+      liveConnected
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const debounceTimer = window.setTimeout(async () => {
+      if (cancelled) return;
+      try {
+        const headers = await buildAuthHeaders();
+        const res = await fetch('/api/jarvis/react-event', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            sessionId: activeSession?.id,
+            eventType: event.eventType,
+            humanSummary: event.humanSummary,
+            fallbackComment: event.fallbackComment,
+            activeView,
+            environmentTelemetry: {
+              ...environmentTelemetryRef.current,
+              themeMode: event.themeMode,
+              aeroGlassEnabled: event.aeroGlassEnabled,
+              aeroVariant: event.aeroVariant,
+            },
+          }),
+        });
+        if (cancelled) return;
+        const data = (await res.json()) as {
+          ok?: boolean;
+          throttled?: boolean;
+          comment?: string;
+          voiceName?: JarvisVoiceName;
+        };
+        const spokenComment = (data.comment || event.fallbackComment).trim();
+        if (spokenComment) {
+          showTransientAmbientBubble(spokenComment);
+          if (!data.throttled) {
+            void speakReplyWithVisualizer(
+              spokenComment,
+              data.voiceName || persona.voiceName || 'Charon'
+            );
+          }
+        }
+      } catch {
+        if (!cancelled) {
+          showTransientAmbientBubble(event.fallbackComment);
+        }
+      }
+    }, 950);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(debounceTimer);
+    };
+  }, [
+    activeSession?.id,
+    activeView,
+    aeroGlassMode,
+    ambientReactionsEnabled,
+    buildAuthHeaders,
+    darkMode,
+    isRecordingStt,
+    liveConnected,
+    persona.userName,
+    persona.voiceName,
+    sendingTurn,
+    showTransientAmbientBubble,
+    speakReplyWithVisualizer,
+  ]);
+
   const submitMessageTurn = useCallback(
     async (rawMessage: string, modality: 'text' | 'voice' = 'text'): Promise<boolean> => {
       const clean = rawMessage.trim();
       if (!clean || sendingTurn) return false;
       setSendingTurn(true);
       setErrorBanner(null);
+      dismissAmbientComment();
       setOrbMode('thinking');
 
       try {
@@ -317,6 +488,8 @@ export function useJarvisRuntime({
             modality,
             activeView,
             activePageId,
+            environmentTelemetry: environmentTelemetryRef.current,
+            privateVaultTitles: privateVaultTitlesRef.current,
             workspaceEntities: workspaceEntitiesRef.current,
           }),
         });
@@ -351,7 +524,15 @@ export function useJarvisRuntime({
           setLastTokenBreakdown(data.tokenBreakdown);
         }
         if (Array.isArray(data.clientActions) && data.clientActions.length > 0) {
-          onExecuteActionsRef.current(data.clientActions as JarvisClientAction[]);
+          const actions = data.clientActions as JarvisClientAction[];
+          if (
+            actions.some(
+              (a) => a.type === 'set_ui_preferences' && (a.theme || a.aeroGlass)
+            )
+          ) {
+            suppressSelfAppearanceUntilRef.current = Date.now() + 2200;
+          }
+          onExecuteActionsRef.current(actions);
         }
 
         setSendingTurn(false);
@@ -377,6 +558,7 @@ export function useJarvisRuntime({
       activeSession?.id,
       activeView,
       buildAuthHeaders,
+      dismissAmbientComment,
       persona.voiceName,
       sendingTurn,
       speakReplyWithVisualizer,
@@ -529,6 +711,7 @@ export function useJarvisRuntime({
             type: 'init_context',
             sessionId: activeSession?.id,
             workspaceEntities: workspaceEntitiesRef.current,
+            environmentTelemetry: environmentTelemetryRef.current,
           })
         );
       };
@@ -812,6 +995,19 @@ export function useJarvisRuntime({
     });
   }, [isRecordingStt, liveConnected, stopCurrentSpeech]);
 
+  const toggleAmbientReactions = useCallback(() => {
+    setAmbientReactionsEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(AMBIENT_REACTIONS_STORAGE_KEY, next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      if (!next) dismissAmbientComment();
+      return next;
+    });
+  }, [dismissAmbientComment]);
+
   return {
     persona,
     setPersona,
@@ -825,6 +1021,9 @@ export function useJarvisRuntime({
     lastTokenBreakdown,
     orbMode,
     voiceEnabled,
+    ambientReactionsEnabled,
+    ambientCommentBubble,
+    environmentTelemetry: environmentTelemetryRef.current,
     sendingTurn,
     isRecordingStt,
     liveConnected,
@@ -850,6 +1049,8 @@ export function useJarvisRuntime({
     handleAddMemory,
     handleDeleteMemory,
     toggleVoiceMute,
+    toggleAmbientReactions,
+    dismissAmbientComment,
   };
 }
 

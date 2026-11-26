@@ -21,6 +21,7 @@ import {
   computeDeterministicLocalEmbedding,
   estimateTokens,
   extractIdentityUpdatesFromUtterance,
+  JARVIS_ALLOWED_VIEWS,
   JARVIS_VOICE_OPTIONS,
   planContextCompaction,
   rankHybridRagChunks,
@@ -36,6 +37,24 @@ import {
   type JarvisVoiceName,
   type JarvisWorkspaceEntityDigest,
 } from '../lib/jarvisHarness';
+import {
+  evaluateJarvisSecurityBoundary,
+  extractAlwaysOnMemoriesFromUtterance,
+  formatOmniscientWorkspaceTelemetry,
+  type JarvisEnvironmentTelemetry,
+} from '../lib/jarvisOmniscience';
+import {
+  normalizeMeetingSynthesisPayload,
+  validateMeetingSynthesisInput,
+  type MeetingSynthesisInput,
+  type MeetingSynthesisResult,
+} from '../lib/meetingAndPersonaEngine';
+import {
+  buildDeterministicStartFreshPlan,
+  normalizeStartFreshPlan,
+  validateStartFreshInput,
+  type StartFreshWorkspacePlan,
+} from '../lib/saasSuiteEngine';
 
 // Free-tier-eligible Gemini models per @google/genai source-of-truth
 export const JARVIS_MODELS = {
@@ -708,6 +727,78 @@ export function buildJarvisFunctionDeclarations(forLiveApi = false): FunctionDec
       },
     },
     {
+      name: 'set_ui_preferences',
+      description:
+        'Changes Folio live visual & layout controls immediately: Daytime (light) vs Nighttime (dark) theme, Aero Glass translucent panels vs solid panels, sidebar open/collapsed, blocks vs markdown editor, full-width page mode, or split side-peek.',
+      ...nonBlocking,
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          theme: {
+            type: Type.STRING,
+            description: 'Set workspace lighting: "day", "night", or "toggle".',
+          },
+          aeroGlass: {
+            type: Type.STRING,
+            description: 'Set Aero Glass panels: "on", "off", or "toggle".',
+          },
+          sidebar: {
+            type: Type.STRING,
+            description: 'Set left sidebar: "open", "collapsed", or "toggle".',
+          },
+          editorMode: {
+            type: Type.STRING,
+            description: 'Set page editor mode: "blocks" or "markdown".',
+          },
+          fullWidth: {
+            type: Type.BOOLEAN,
+            description: 'Enable or disable full-width layout on the open page.',
+          },
+          splitPeek: {
+            type: Type.STRING,
+            description: 'Open or close split side-peek: "open" or "close".',
+          },
+          splitPageId: {
+            type: Type.STRING,
+            description: 'Optional pageId to open inside split side-peek.',
+          },
+        },
+      },
+    },
+    {
+      name: 'navigate_view',
+      description:
+        'Switches Folio to any top-level screen or hub view immediately.',
+      ...nonBlocking,
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          view: {
+            type: Type.STRING,
+            description: `One of: ${JARVIS_ALLOWED_VIEWS.join(', ')}.`,
+          },
+        },
+        required: ['view'],
+      },
+    },
+    {
+      name: 'open_workspace_modal',
+      description:
+        'Opens a Folio productivity modal or drawer (search, help, quick-capture, templates, import, history, comments, or updates).',
+      ...nonBlocking,
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          modal: {
+            type: Type.STRING,
+            description:
+              'One of: search, help, quick-capture, templates, import, history, comments, updates.',
+          },
+        },
+        required: ['modal'],
+      },
+    },
+    {
       name: 'open_project',
       description:
         'Opens a Folio project in the live workspace viewport and retrieves its current status, outcome, and open tasks so you can summarize it for the user.',
@@ -745,19 +836,43 @@ export function buildJarvisFunctionDeclarations(forLiveApi = false): FunctionDec
       },
     },
     {
-      name: 'navigate_view',
+      name: 'create_project',
       description:
-        'Switches the top-level Folio workspace view (home, projects, library, meetings, or daily-notes).',
+        'Creates a new typed Folio Project with status, owner, outcome, next action, and optional starter Markdown, then opens it.',
       ...nonBlocking,
       parameters: {
         type: Type.OBJECT,
         properties: {
-          view: {
+          title: {
             type: Type.STRING,
-            description: 'One of: home, projects, library, meetings, daily-notes.',
+            description: 'Title of the new project.',
+          },
+          status: {
+            type: Type.STRING,
+            description: 'Project status (e.g. "Active", "Planning", "In Progress").',
+          },
+          owner: {
+            type: Type.STRING,
+            description: 'Project owner name.',
+          },
+          outcome: {
+            type: Type.STRING,
+            description: 'Target outcome or goal statement.',
+          },
+          nextAction: {
+            type: Type.STRING,
+            description: 'Immediate next concrete engineering or operational step.',
+          },
+          icon: {
+            type: Type.STRING,
+            description: 'Optional emoji icon (default "🚀").',
+          },
+          initialMarkdown: {
+            type: Type.STRING,
+            description: 'Optional starter Markdown body (tasks, headings, notes).',
           },
         },
-        required: ['view'],
+        required: ['title'],
       },
     },
     {
@@ -775,6 +890,14 @@ export function buildJarvisFunctionDeclarations(forLiveApi = false): FunctionDec
             type: Type.STRING,
             description: 'Either "page" or "database".',
           },
+          parentId: {
+            type: Type.STRING,
+            description: 'Optional parent page/project ID.',
+          },
+          icon: {
+            type: Type.STRING,
+            description: 'Optional emoji icon.',
+          },
           initialMarkdown: {
             type: Type.STRING,
             description: 'Optional starter Markdown content for the new page.',
@@ -784,16 +907,72 @@ export function buildJarvisFunctionDeclarations(forLiveApi = false): FunctionDec
       },
     },
     {
+      name: 'update_page_properties',
+      description:
+        'Updates a consented page or project properties: rename title, change icon, favorite/unfavorite, update status/owner/outcome/nextAction, or move/restore a single page in Trash.',
+      ...nonBlocking,
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          pageId: {
+            type: Type.STRING,
+            description: 'Target pageId (defaults to currently open page if omitted).',
+          },
+          pageQuery: {
+            type: Type.STRING,
+            description: 'Optional title keywords to match a page if pageId is omitted.',
+          },
+          title: {
+            type: Type.STRING,
+            description: 'New title for the page/project.',
+          },
+          icon: {
+            type: Type.STRING,
+            description: 'New emoji icon.',
+          },
+          favorite: {
+            type: Type.BOOLEAN,
+            description: 'Pin/unpin page in Favorites.',
+          },
+          moveToTrash: {
+            type: Type.BOOLEAN,
+            description: 'Move this single page to Trash (recoverable via Undo/Trash).',
+          },
+          restoreFromTrash: {
+            type: Type.BOOLEAN,
+            description: 'Restore a trashed page.',
+          },
+          status: {
+            type: Type.STRING,
+            description: 'Updated project/object status.',
+          },
+          owner: {
+            type: Type.STRING,
+            description: 'Updated owner.',
+          },
+          outcome: {
+            type: Type.STRING,
+            description: 'Updated outcome summary.',
+          },
+          nextAction: {
+            type: Type.STRING,
+            description: 'Updated next step.',
+          },
+        },
+      },
+    },
+    {
       name: 'append_block',
       description:
-        'Appends a new content block (todo, bullet, paragraph, h2, or callout) to the currently open Folio page or a specified pageId.',
+        'Appends a new content block (paragraph, todo, h1, h2, h3, bullet, numbered, quote, callout, code, or divider) to the open page or a specified pageId.',
       ...nonBlocking,
       parameters: {
         type: Type.OBJECT,
         properties: {
           blockType: {
             type: Type.STRING,
-            description: 'One of: paragraph, todo, bullet, h2, callout.',
+            description:
+              'One of: paragraph, todo, h1, h2, h3, bullet, numbered, quote, callout, code, divider.',
           },
           content: {
             type: Type.STRING,
@@ -808,8 +987,32 @@ export function buildJarvisFunctionDeclarations(forLiveApi = false): FunctionDec
       },
     },
     {
+      name: 'toggle_todo_item',
+      description:
+        'Checks off or unchecks a matching to-do item on a project or page.',
+      ...nonBlocking,
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          todoQuery: {
+            type: Type.STRING,
+            description: 'Text or keywords matching the to-do item to check/uncheck.',
+          },
+          checked: {
+            type: Type.BOOLEAN,
+            description: 'True to mark completed, false to mark open (defaults to true).',
+          },
+          pageId: {
+            type: Type.STRING,
+            description: 'Optional pageId containing the to-do.',
+          },
+        },
+        required: ['todoQuery'],
+      },
+    },
+    {
       name: 'add_database_row',
-      description: 'Adds a new task or item row to the active Folio database.',
+      description: 'Adds a new task or item row to a Folio database.',
       ...nonBlocking,
       parameters: {
         type: Type.OBJECT,
@@ -831,9 +1034,36 @@ export function buildJarvisFunctionDeclarations(forLiveApi = false): FunctionDec
       },
     },
     {
+      name: 'update_database_row',
+      description: 'Updates the status or title of an existing row in a Folio database.',
+      ...nonBlocking,
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          rowQuery: {
+            type: Type.STRING,
+            description: 'Title keywords of the database row to update.',
+          },
+          status: {
+            type: Type.STRING,
+            description: 'New status value (e.g. "Done", "In Progress", "Blocked").',
+          },
+          title: {
+            type: Type.STRING,
+            description: 'Optional updated row title.',
+          },
+          pageId: {
+            type: Type.STRING,
+            description: 'Optional database pageId.',
+          },
+        },
+        required: ['rowQuery'],
+      },
+    },
+    {
       name: 'switch_database_view',
       description:
-        'Switches the layout of the currently open Folio database (table, board, list, calendar, timeline, gallery, or form).',
+        'Switches the layout of a Folio database (table, board, list, calendar, timeline, gallery, or form) or toggles spatial canvas mode on a page.',
       ...nonBlocking,
       parameters: {
         type: Type.OBJECT,
@@ -842,25 +1072,110 @@ export function buildJarvisFunctionDeclarations(forLiveApi = false): FunctionDec
             type: Type.STRING,
             description: 'One of: table, board, list, calendar, timeline, gallery, form.',
           },
+          canvasMode: {
+            type: Type.BOOLEAN,
+            description: 'Optional boolean to enable/disable infinite spatial canvas mode.',
+          },
+          pageId: {
+            type: Type.STRING,
+            description: 'Optional target pageId.',
+          },
         },
-        required: ['layout'],
+      },
+    },
+    {
+      name: 'quick_capture',
+      description:
+        'Captures a quick note, todo, or link directly into Daily Inbox, Today Daily Note, or a project.',
+      ...nonBlocking,
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          content: {
+            type: Type.STRING,
+            description: 'Text to capture.',
+          },
+          captureMode: {
+            type: Type.STRING,
+            description: 'One of: note, todo, link.',
+          },
+          destination: {
+            type: Type.STRING,
+            description: 'Target destination: "inbox", "daily_today", or "project:<pageId>".',
+          },
+        },
+        required: ['content'],
+      },
+    },
+    {
+      name: 'dispatch_agent_handoff',
+      description:
+        'Posts a structured task handoff or issue thread onto the Folio Agent Board for downstream engineering agents.',
+      ...nonBlocking,
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          handoffTitle: {
+            type: Type.STRING,
+            description: 'Short title for the Agent Board thread.',
+          },
+          handoffBody: {
+            type: Type.STRING,
+            description: 'Markdown specification or instructions for the handoff.',
+          },
+          priority: {
+            type: Type.STRING,
+            description: 'One of: low, medium, high.',
+          },
+        },
+        required: ['handoffTitle', 'handoffBody'],
+      },
+    },
+    {
+      name: 'undo_redo_workspace',
+      description: 'Triggers Folio workspace Undo or Redo.',
+      ...nonBlocking,
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          direction: {
+            type: Type.STRING,
+            description: 'Either "undo" or "redo".',
+          },
+        },
+        required: ['direction'],
+      },
+    },
+    {
+      name: 'get_workspace_executive_summary',
+      description:
+        'Retrieves the live whole-workspace executive rollup (all projects, tasks, blockers, databases, specs, and visual Day/Night + Aero Glass telemetry).',
+      ...nonBlocking,
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          includeDetails: {
+            type: Type.BOOLEAN,
+            description: 'Set true to include full project and doc details.',
+          },
+        },
       },
     },
     {
       name: 'save_memory',
       description:
-        'Saves an important fact, user preference, or project decision into cross-session SQL memory.',
+        'Saves an important fact, user mod/project, preference, or architectural decision into Always-On cross-session SQL memory.',
       ...nonBlocking,
       parameters: {
         type: Type.OBJECT,
         properties: {
           category: {
             type: Type.STRING,
-            description: 'One of: identity, preference, project, decision, episodic.',
+            description: 'One of: identity, preference, project, decision, episodic, fact.',
           },
           memoryKey: {
             type: Type.STRING,
-            description: 'Short snake_case identifier for this memory (e.g. "preferred_stack").',
+            description: 'Short snake_case identifier for this memory (e.g. "mod_ai_live").',
           },
           content: {
             type: Type.STRING,
@@ -868,7 +1183,7 @@ export function buildJarvisFunctionDeclarations(forLiveApi = false): FunctionDec
           },
           pinned: {
             type: Type.BOOLEAN,
-            description: 'Set true for critical identity or workflow rules.',
+            description: 'Set true for critical identity, active mods/projects, or workflow rules.',
           },
         },
         required: ['memoryKey', 'content'],
@@ -888,6 +1203,30 @@ export function buildJarvisFunctionDeclarations(forLiveApi = false): FunctionDec
           },
         },
         required: ['query'],
+      },
+    },
+    {
+      name: 'schedule_today_block',
+      description:
+        'Schedules a time-blocked deep-work focus block onto the Home Today Timeline (Sunsama-style daily planner).',
+      ...nonBlocking,
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          title: {
+            type: Type.STRING,
+            description: 'Focus task or deliverable title to schedule today.',
+          },
+          durationMinutes: {
+            type: Type.NUMBER,
+            description: 'Duration in minutes (30, 45, 60, 90, or 120). Defaults to 60.',
+          },
+          startHour: {
+            type: Type.NUMBER,
+            description: 'Optional preferred 24-hour start time (e.g. 14 for 2:00 PM).',
+          },
+        },
+        required: ['title'],
       },
     },
   ];
@@ -1114,14 +1453,96 @@ export interface RunJarvisTurnInput {
   activeView?: string;
   activePageId?: string | null;
   workspaceEntities?: JarvisWorkspaceEntityDigest[];
+  environmentTelemetry?: JarvisEnvironmentTelemetry | null;
+  privateVaultTitles?: string[];
 }
 
 /**
- * Executes a full Claude Code-spec compiled turn:
- * 1. Deterministic fast-extraction of spoken identity updates + hybrid RAG indexing/retrieval
- * 2. Prompt Compiler (`compileJarvisPrompt`) within strict token budget
- * 3. `gemini-4-hydrogen` tool-calling loop executing server SQL mutations & emitting validated UI `clientActions`
- * 4. Turn persistence + automatic context compaction checkpointing
+ * Background Always-On LLM Memory Distiller:
+ * Extracts subtle durable cross-session facts, external mods/tools, preferences, or project decisions
+ * after a turn completes without adding latency to the user's spoken reply.
+ */
+async function distillAndPersistTurnMemoriesAsync(
+  prisma: PrismaClient,
+  workspaceId: string,
+  sessionId: string,
+  userMessage: string,
+  assistantReply: string
+): Promise<void> {
+  if (userMessage.length < 28) return;
+  const geminiRes = getServerGeminiClient();
+  if (!geminiRes.ok) return;
+
+  try {
+    const resp = await geminiRes.ai.models.generateContent({
+      model: JARVIS_MODELS.reasoning,
+      contents: `Analyze this user message and assistant reply. Extract ONLY genuinely durable cross-session facts about the user's projects, mods, external tools/services, architecture decisions, or personal preferences (0 to 2 items max; return an empty array for routine navigation/status questions).\n\nUSER: ${userMessage.slice(0, 1200)}\nASSISTANT: ${assistantReply.slice(0, 800)}`,
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              category: {
+                type: Type.STRING,
+                description: 'One of: preference, project, decision, fact.',
+              },
+              memoryKey: {
+                type: Type.STRING,
+                description: 'Concise snake_case key, e.g. "mod_ai_live" or "preferred_lighting".',
+              },
+              content: {
+                type: Type.STRING,
+                description: 'Single clear factual sentence.',
+              },
+              pinned: {
+                type: Type.BOOLEAN,
+                description: 'True if core project/mod or enduring user rule.',
+              },
+            },
+            required: ['category', 'memoryKey', 'content'],
+          },
+        },
+      },
+    });
+    const parsed = JSON.parse((resp.text ?? '[]').trim()) as unknown;
+    if (!Array.isArray(parsed)) return;
+    const allowedCats = new Set(['preference', 'project', 'decision', 'fact', 'identity']);
+    for (const raw of parsed.slice(0, 2)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const rec = raw as Record<string, unknown>;
+      const key = typeof rec.memoryKey === 'string' ? rec.memoryKey.trim() : '';
+      const content = typeof rec.content === 'string' ? rec.content.trim() : '';
+      const cat =
+        typeof rec.category === 'string' && allowedCats.has(rec.category)
+          ? (rec.category as JarvisMemoryRecord['category'])
+          : 'fact';
+      if (key.length >= 3 && content.length >= 8) {
+        await upsertJarvisMemory(prisma, {
+          workspaceId,
+          category: cat,
+          memoryKey: key,
+          content,
+          importance: rec.pinned ? 5 : 4,
+          pinned: Boolean(rec.pinned),
+          sourceSessionId: sessionId,
+        });
+      }
+    }
+  } catch {
+    // Non-blocking background memory distillation ignores transient upstream errors
+  }
+}
+
+/**
+ * Executes a full Claude Code-spec + Player2-command-bus compiled turn:
+ * 1. Deterministic security boundary firewall (`evaluateJarvisSecurityBoundary`)
+ * 2. Synchronous Always-On memory extraction + spoken identity updates + hybrid RAG retrieval
+ * 3. Omniscient Prompt Compiler (`compileJarvisPrompt`) with live Day/Night + Aero Glass + Workspace Rollup
+ * 4. `gemini-4-hydrogen` tool-calling loop executing SQL mutations & emitting validated UI `clientActions`
+ * 5. Turn persistence + rolling context compaction + async post-turn memory distillation
  */
 export async function runJarvisTurn(
   prisma: PrismaClient,
@@ -1131,6 +1552,7 @@ export async function runJarvisTurn(
       ok: true;
       sessionId: string;
       reply: string;
+      blockedBySecurityPolicy?: boolean;
       persona: JarvisPersonaState;
       clientActions: JarvisClientAction[];
       citations: JarvisCitation[];
@@ -1146,18 +1568,7 @@ export async function runJarvisTurn(
     return { ok: false, status: 400, error: 'Message cannot be empty.' };
   }
 
-  const quota = checkAndRecordJarvisQuota(input.userEmail, 0);
-  if (!quota.allowed) {
-    return { ok: false, status: 429, error: quota.reason || 'Rate limit exceeded.' };
-  }
-
-  const geminiRes = getServerGeminiClient();
-  if (!geminiRes.ok) {
-    return { ok: false, status: geminiRes.status, error: geminiRes.error };
-  }
-
   let persona = await ensureJarvisPersonaAndSeedMemory(prisma, workspaceId);
-  const clientActions: JarvisClientAction[] = [];
 
   // 1. Ensure or load active SQLite session
   let sessionId = input.sessionId?.trim() || '';
@@ -1179,7 +1590,120 @@ export async function runJarvisTurn(
     sessionId = createdSession.id;
   }
 
-  // 2. Deterministic identity fast-path (so "Your name is Jarvis" updates SQL immediately before/with LLM)
+  // 2. Hard Deterministic Security Boundary Firewall (blocks E2EE vault, credentials, API secrets, wipes, scripts)
+  const securityVerdict = evaluateJarvisSecurityBoundary(
+    userMessage,
+    input.privateVaultTitles && input.privateVaultTitles.length > 0
+      ? input.privateVaultTitles
+      : ['Personal Security Vault']
+  );
+  if (!securityVerdict.allowed) {
+    const refusalText =
+      securityVerdict.safeRefusalReply ||
+      "I can't touch E2EE Vault credentials, account passwords, server secrets, or destructive workspace wipes.";
+    const uTok = estimateTokens(userMessage);
+    const aTok = estimateTokens(refusalText);
+    await runJarvisWrite(async () => {
+      await prisma.jarvisTurn.create({
+        data: {
+          sessionId,
+          role: 'user',
+          modality: input.modality || 'text',
+          content: userMessage,
+          tokenEstimate: uTok,
+        },
+      });
+      await prisma.jarvisTurn.create({
+        data: {
+          sessionId,
+          role: 'assistant',
+          modality: input.modality || 'text',
+          content: refusalText,
+          toolCallsJson: '[]',
+          citationsJson: '[]',
+          tokenEstimate: aTok,
+        },
+      });
+      await prisma.jarvisSession.update({
+        where: { id: sessionId },
+        data: { tokenEstimate: { increment: uTok + aTok } },
+      });
+    });
+    const memRows = await prisma.jarvisMemoryItem.findMany({
+      where: { workspaceId },
+      orderBy: [{ pinned: 'desc' }, { importance: 'desc' }, { updatedAt: 'desc' }],
+      take: 40,
+    });
+    return {
+      ok: true,
+      sessionId,
+      reply: refusalText,
+      blockedBySecurityPolicy: true,
+      persona,
+      clientActions: [],
+      citations: [],
+      tokenBreakdown: {
+        identityTokens: 0,
+        memoryTokens: 0,
+        workspaceTokens: 0,
+        ragTokens: 0,
+        compactionTokens: 0,
+        recentTurnsTokens: uTok + aTok,
+        totalTokens: uTok + aTok,
+        budgetTokens: 12000,
+        utilizationPct: 1,
+      },
+      compacted: false,
+      memories: memRows.map((m) => ({
+        id: m.id,
+        category: (m.category as JarvisMemoryRecord['category']) || 'fact',
+        memoryKey: m.memoryKey,
+        content: m.content,
+        importance: m.importance,
+        pinned: m.pinned,
+        updatedAt: m.updatedAt.toISOString(),
+      })),
+    };
+  }
+
+  const quota = checkAndRecordJarvisQuota(input.userEmail, 0);
+  if (!quota.allowed) {
+    return { ok: false, status: 429, error: quota.reason || 'Rate limit exceeded.' };
+  }
+
+  const geminiRes = getServerGeminiClient();
+  if (!geminiRes.ok) {
+    return { ok: false, status: geminiRes.status, error: geminiRes.error };
+  }
+
+  const clientActions: JarvisClientAction[] = [];
+
+  // 3. Synchronous Always-On Memory Extraction (captures mods like AI Live + Player Two, preferences, rules)
+  const autoExtractedMemories = extractAlwaysOnMemoriesFromUtterance(userMessage);
+  for (const mem of autoExtractedMemories) {
+    await upsertJarvisMemory(prisma, {
+      workspaceId,
+      category: mem.category,
+      memoryKey: mem.memoryKey,
+      content: mem.content,
+      importance: mem.importance,
+      pinned: mem.pinned,
+      sourceSessionId: sessionId,
+    });
+  }
+  if (input.environmentTelemetry) {
+    await upsertJarvisMemory(prisma, {
+      workspaceId,
+      category: 'episodic',
+      memoryKey: 'last_visual_environment',
+      content: `Workspace lighting is ${input.environmentTelemetry.themeMode === 'day' ? 'Daytime (Light)' : 'Nighttime (Dark)'} with Aero Glass ${input.environmentTelemetry.aeroGlassEnabled ? `ON (${input.environmentTelemetry.aeroVariant})` : 'OFF (solid panels)'}.`,
+      importance: 2,
+      pinned: false,
+      sourceSessionId: sessionId,
+    });
+  }
+
+  // 4. Deterministic identity fast-path (so "Your name is Jarvis" updates SQL immediately before/with LLM)
   const idUpdates = extractIdentityUpdatesFromUtterance(userMessage);
   if (idUpdates.agentName || idUpdates.userName) {
     const nextAgentName = idUpdates.agentName || persona.agentName;
@@ -1232,14 +1756,14 @@ export async function runJarvisTurn(
     }
   }
 
-  // 3. Sync consented semantic index (await on cold empty DB; 60s-throttled background delta sync thereafter)
+  // 5. Sync consented semantic index (await on cold empty DB; 60s-throttled background delta sync thereafter)
   const existingChunkCount = await prisma.jarvisEmbeddingChunk.count({
     where: { workspaceId },
   });
   if (existingChunkCount === 0) {
     lastBackgroundIndexSyncAt = Date.now();
     await syncJarvisSemanticIndex(prisma, workspaceId);
-  } else if (Date.now() - lastBackgroundIndexSyncAt > 60_000) {
+  } else if (autoExtractedMemories.length > 0 || Date.now() - lastBackgroundIndexSyncAt > 60_000) {
     lastBackgroundIndexSyncAt = Date.now();
     void syncJarvisSemanticIndex(prisma, workspaceId).catch(() => {});
   }
@@ -1285,13 +1809,14 @@ export async function runJarvisTurn(
   const activePageDigest =
     (input.activePageId ? entities.find((e) => e.id === input.activePageId) : null) ?? null;
 
-  // 4. Run Prompt Compiler
+  // 6. Run Omniscient Prompt Compiler
   const compiled = compileJarvisPrompt({
     persona,
     memories,
     activeView: input.activeView || 'home',
     activePage: activePageDigest,
     workspaceEntities: entities,
+    environmentTelemetry: input.environmentTelemetry ?? null,
     rankedRagChunks,
     latestCompaction,
     recentTurns,
@@ -1497,8 +2022,38 @@ export async function runJarvisTurn(
               snippet: h.chunkText.slice(0, 380),
             })),
           };
+        } else if (call.name === 'get_workspace_executive_summary') {
+          toolResult = {
+            ok: true,
+            executiveSummary: formatOmniscientWorkspaceTelemetry(
+              entities,
+              input.environmentTelemetry ?? null
+            ),
+          };
+        } else if (call.name === 'update_page_properties') {
+          const explicitId = typeof args.pageId === 'string' ? args.pageId.trim() : '';
+          const queryStr = typeof args.pageQuery === 'string' ? args.pageQuery.trim() : '';
+          const resolvedPage =
+            entities.find((e) => e.id === explicitId) ??
+            (queryStr ? resolveWorkspaceTargetEntity(queryStr, entities) : null) ??
+            activePageDigest;
+          const valid = validateJarvisClientAction({
+            type: 'update_page_properties',
+            ...args,
+            pageId: resolvedPage?.id || explicitId || undefined,
+          });
+          if (valid.ok) {
+            clientActions.push(valid.action);
+            toolResult = {
+              ok: true,
+              updatedPageId: valid.action.pageId || 'active',
+              queuedAction: valid.action,
+            };
+          } else {
+            toolResult = { ok: false, error: valid.error };
+          }
         } else {
-          // Direct UI mutation tools: navigate_view, create_page, append_block, add_database_row, switch_database_view
+          // Direct Player2-style UI & workspace command tools
           const valid = validateJarvisClientAction({
             type: call.name as JarvisClientAction['type'],
             ...args,
@@ -1553,7 +2108,7 @@ export async function runJarvisTurn(
     compiled.tokenBreakdown.totalTokens + assistantTurnTokens
   );
 
-  // 6. Persist both turns into SQLite & update session title if still generic
+  // 7. Persist both turns into SQLite & update session title if still generic
   const nextSessionTokens =
     (sessionRow?.tokenEstimate ?? 0) + userTurnTokens + assistantTurnTokens;
 
@@ -1589,7 +2144,18 @@ export async function runJarvisTurn(
     });
   });
 
-  // 7. Auto-compact if session crossed threshold
+  // 8. Kick off non-blocking Always-On LLM fact distillation for subtle cross-session facts
+  if (autoExtractedMemories.length === 0) {
+    void distillAndPersistTurnMemoriesAsync(
+      prisma,
+      workspaceId,
+      sessionId,
+      userMessage,
+      finalReplyText
+    );
+  }
+
+  // 9. Auto-compact if session crossed threshold
   const compactionResult = await compactJarvisSessionNow(prisma, sessionId, false);
 
   const refreshedMemories = await prisma.jarvisMemoryItem.findMany({
@@ -1621,6 +2187,89 @@ export async function runJarvisTurn(
       pinned: m.pinned,
       updatedAt: m.updatedAt.toISOString(),
     })),
+  };
+}
+
+const reactiveCooldownMap = new Map<string, number>();
+
+/**
+ * Generates a natural, 1-sentence reactive spoken remark when the user changes Folio's live
+ * environment (e.g. toggling Daytime / Nighttime or Aero Glass), coalesced with a per-user cooldown.
+ */
+export async function runJarvisReactiveEvent(
+  prisma: PrismaClient,
+  input: {
+    workspaceId?: string;
+    sessionId?: string;
+    userEmail: string;
+    eventType: 'theme_changed' | 'glass_changed' | 'appearance_changed';
+    humanSummary: string;
+    fallbackComment: string;
+    activeView?: string;
+    environmentTelemetry?: JarvisEnvironmentTelemetry | null;
+  }
+): Promise<{
+  ok: true;
+  throttled: boolean;
+  comment: string;
+  voiceName: JarvisVoiceName;
+}> {
+  const workspaceId = input.workspaceId || 'default';
+  const persona = await ensureJarvisPersonaAndSeedMemory(prisma, workspaceId);
+
+  if (input.environmentTelemetry) {
+    await upsertJarvisMemory(prisma, {
+      workspaceId,
+      category: 'episodic',
+      memoryKey: 'last_visual_environment',
+      content: `Workspace lighting is ${input.environmentTelemetry.themeMode === 'day' ? 'Daytime (Light)' : 'Nighttime (Dark)'} with Aero Glass ${input.environmentTelemetry.aeroGlassEnabled ? `ON (${input.environmentTelemetry.aeroVariant})` : 'OFF (solid panels)'}.`,
+      importance: 2,
+      pinned: false,
+      sourceSessionId: input.sessionId || null,
+    });
+  }
+
+  const now = Date.now();
+  const prevAt = reactiveCooldownMap.get(input.userEmail) ?? 0;
+  if (now - prevAt < 2800) {
+    return {
+      ok: true,
+      throttled: true,
+      comment: input.fallbackComment,
+      voiceName: persona.voiceName,
+    };
+  }
+  reactiveCooldownMap.set(input.userEmail, now);
+
+  let comment = input.fallbackComment;
+  const quota = checkAndRecordJarvisQuota(input.userEmail, 0);
+  const geminiRes = getServerGeminiClient();
+
+  if (quota.allowed && geminiRes.ok) {
+    try {
+      const resp = await geminiRes.ai.models.generateContent({
+        model: JARVIS_MODELS.reasoning,
+        contents: `Live UI Event inside Folio (current view: ${input.activeView || 'workspace'}): ${input.humanSummary}\n\nRespond as ${persona.agentName} speaking aloud to ${persona.userName} in ONE short, natural, observational sentence (max 20 words) noticing the visual change (e.g. noticing Daytime vs Nighttime or Aero Glass). No markdown, no quotes.`,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          systemInstruction: `You are ${persona.agentName}, ${persona.userName}'s observant Jarvis-style partner inside Folio. Be warm, crisp, and understated—never robotic or verbose.`,
+        },
+      });
+      const candidate = (resp.text ?? '').replace(/\s+/g, ' ').replace(/^["']|["']$/g, '').trim();
+      if (candidate.length >= 6 && candidate.length <= 200) {
+        comment = candidate;
+      }
+      checkAndRecordJarvisQuota(input.userEmail, estimateTokens(comment) + 45);
+    } catch {
+      comment = input.fallbackComment;
+    }
+  }
+
+  return {
+    ok: true,
+    throttled: false,
+    comment,
+    voiceName: persona.voiceName,
   };
 }
 
@@ -1784,6 +2433,7 @@ export async function handleJarvisLiveWebSocketConnection(
 
   let activeSessionId = '';
   let workspaceEntities: JarvisWorkspaceEntityDigest[] = [];
+  let liveEnvironmentTelemetry: JarvisEnvironmentTelemetry | null = null;
   let userTranscriptBuffer = '';
   let modelTranscriptBuffer = '';
   let liveSessionClosed = false;
@@ -1793,10 +2443,10 @@ export async function handleJarvisLiveWebSocketConnection(
     .join('\n');
 
   const systemInstruction = [
-    `You are ${persona.agentName}, a Jarvis-style real-time voice & workspace execution agent inside Folio.`,
+    `You are ${persona.agentName}, a hyper-aware Jarvis-style real-time voice & Player2-style direct execution agent inside Folio.`,
     `Address the user as ${persona.userName}. Keep spoken responses crisp, natural, and helpful.`,
-    `If the user gives you a name (e.g. "Your name is Jarvis") or updates their name, call set_agent_identity.`,
-    `When the user asks to open or work on a project or page, call open_project or open_page and summarize it.`,
+    `You know Folio's live visual state (Daytime vs Nighttime, Aero Glass vs solid panels) and every active project, database, and spec—call get_workspace_executive_summary anytime you need the full live workspace rollup, and call set_ui_preferences, navigate_view, open_project, create_project, toggle_todo_item, or other tools to execute commands directly.`,
+    `Never touch private E2EE Security Vault keys/pages, account passwords, or permanent bulk wipes.`,
     memorySummary ? `Persistent Cross-Session Memories:\n${memorySummary}` : '',
   ]
     .filter(Boolean)
@@ -1949,6 +2599,14 @@ export async function handleJarvisLiveWebSocketConnection(
               } else {
                 resultPayload = { ok: false, error: 'Project or page not found in directory.' };
               }
+            } else if (call.name === 'get_workspace_executive_summary') {
+              resultPayload = {
+                ok: true,
+                executiveSummary: formatOmniscientWorkspaceTelemetry(
+                  workspaceEntities,
+                  liveEnvironmentTelemetry
+                ),
+              };
             } else if (call.name === 'save_memory') {
               const key = typeof args.memoryKey === 'string' ? args.memoryKey : 'live_note';
               const val = typeof args.content === 'string' ? args.content : '';
@@ -1989,7 +2647,7 @@ export async function handleJarvisLiveWebSocketConnection(
           });
         }
 
-        // Persist completed live turn transcripts into SQLite session
+        // Persist completed live turn transcripts + Always-On memories into SQLite session
         if (content?.turnComplete && activeSessionId) {
           const uText = userTranscriptBuffer.trim();
           const mText = modelTranscriptBuffer.trim();
@@ -1997,6 +2655,19 @@ export async function handleJarvisLiveWebSocketConnection(
           modelTranscriptBuffer = '';
           if (uText || mText) {
             const sid = activeSessionId;
+            if (uText) {
+              for (const mem of extractAlwaysOnMemoriesFromUtterance(uText)) {
+                void upsertJarvisMemory(prisma, {
+                  workspaceId,
+                  category: mem.category,
+                  memoryKey: mem.memoryKey,
+                  content: mem.content,
+                  importance: mem.importance,
+                  pinned: mem.pinned,
+                  sourceSessionId: sid,
+                }).catch(() => {});
+              }
+            }
             void runJarvisWrite(async () => {
               if (uText) {
                 await prisma.jarvisTurn.create({
@@ -2057,12 +2728,15 @@ export async function handleJarvisLiveWebSocketConnection(
   clientWs.on('message', (raw) => {
     try {
       const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
-      if (msg.type === 'init_context') {
+      if (msg.type === 'init_context' || msg.type === 'update_context') {
         if (typeof msg.sessionId === 'string' && msg.sessionId.trim()) {
           activeSessionId = msg.sessionId.trim();
         }
         if (Array.isArray(msg.workspaceEntities)) {
           workspaceEntities = msg.workspaceEntities as JarvisWorkspaceEntityDigest[];
+        }
+        if (msg.environmentTelemetry && typeof msg.environmentTelemetry === 'object') {
+          liveEnvironmentTelemetry = msg.environmentTelemetry as JarvisEnvironmentTelemetry;
         }
         return;
       }
@@ -2106,3 +2780,289 @@ export async function handleJarvisLiveWebSocketConnection(
       .catch(() => {});
   });
 }
+
+/**
+ * Granola-style Meeting Listener & Action Extractor (`gemini-4-hydrogen` with `gemini-3.1-flash-lite` failover).
+ * Merges rough jotted notes with captured speech transcript into an executive summary, locked decisions,
+ * and concrete follow-up action items ready for Folio projects and Today time-blocking.
+ */
+export async function synthesizeMeetingNotesWithGemini(
+  userEmail: string,
+  rawInput: MeetingSynthesisInput
+): Promise<
+  | { ok: true; synthesis: MeetingSynthesisResult }
+  | { ok: false; status: number; error: string }
+> {
+  const validated = validateMeetingSynthesisInput(rawInput);
+  if (!validated.ok) {
+    return { ok: false, status: 400, error: validated.error };
+  }
+
+  const quota = checkAndRecordJarvisQuota(userEmail, 0);
+  if (!quota.allowed) {
+    return { ok: false, status: 429, error: quota.reason || 'Rate limit exceeded.' };
+  }
+
+  const geminiRes = getServerGeminiClient();
+  if (!geminiRes.ok) {
+    return { ok: false, status: geminiRes.status, error: geminiRes.error };
+  }
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      title: {
+        type: Type.STRING,
+        description: 'Clear, natural meeting title in plain English.',
+      },
+      executiveSummary: {
+        type: Type.STRING,
+        description: 'Concise 2-3 sentence summary of what was discussed and agreed.',
+      },
+      keyDecisions: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description: 'Concrete decisions or agreements reached during the meeting.',
+      },
+      keyTakeaways: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description: 'Important context, constraints, or numbers mentioned.',
+      },
+      actionItems: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            title: {
+              type: Type.STRING,
+              description: 'Actionable task starting with a clear verb.',
+            },
+            owner: {
+              type: Type.STRING,
+              description: 'Person responsible (e.g. Ken, Client, Team).',
+            },
+            dueHint: {
+              type: Type.STRING,
+              description: 'Plain-English deadline or timeframe (e.g. Thursday 3 PM, Friday).',
+            },
+            durationMinutes: {
+              type: Type.INTEGER,
+              description: 'Estimated focus block duration in minutes (15, 30, 45, 60, or 90).',
+            },
+            priority: {
+              type: Type.STRING,
+              description: 'Priority level: Urgent, High, Medium, or Low.',
+            },
+          },
+          required: ['title', 'owner', 'dueHint', 'durationMinutes', 'priority'],
+        },
+        description: 'Concrete follow-up action items promised during the meeting.',
+      },
+    },
+    required: ['title', 'executiveSummary', 'keyDecisions', 'keyTakeaways', 'actionItems'],
+  };
+
+  const promptText = [
+    `Meeting title hint: ${validated.meetingTitle}`,
+    validated.projectName ? `Project context: ${validated.projectName}` : '',
+    validated.roughNotes ? `User's rough jotted notes:\n${validated.roughNotes}` : '',
+    validated.transcript ? `Captured call/meeting transcript:\n${validated.transcript}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const systemInstruction =
+    'You are an executive meeting synthesizer like Granola. Combine the user’s rough jotted notes with the spoken transcript into a calm, accurate, plain-English summary, locked decisions, and concrete follow-up action items. Never invent facts that were not mentioned.';
+
+  const callModel = async (modelName: string): Promise<GenerateContentResponse> => {
+    return geminiRes.ai.models.generateContent({
+      model: modelName,
+      contents: promptText,
+      config: {
+        systemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema,
+        ...(modelName === JARVIS_MODELS.reasoning
+          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+          : {}),
+      },
+    });
+  };
+
+  try {
+    let response: GenerateContentResponse;
+    try {
+      response = await callModel(JARVIS_MODELS.reasoning);
+    } catch (primaryErr) {
+      const msg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+      if (/429|503|UNAVAILABLE|RESOURCE_EXHAUSTED/i.test(msg)) {
+        response = await callModel(JARVIS_MODELS.reasoningFallback);
+      } else {
+        throw primaryErr;
+      }
+    }
+
+    const rawText = (response.text ?? '{}').trim();
+    const parsed = JSON.parse(rawText) as unknown;
+    const synthesis = normalizeMeetingSynthesisPayload(parsed, validated.meetingTitle);
+    checkAndRecordJarvisQuota(
+      userEmail,
+      estimateTokens(promptText) + estimateTokens(rawText) + 80
+    );
+    return { ok: true, synthesis };
+  } catch (err) {
+    const formatted = formatGeminiApiError(err);
+    return { ok: false, status: formatted.status, error: formatted.message };
+  }
+}
+
+/**
+ * "Start Fresh with Jarvis" 30-second workspace builder (`gemini-4-hydrogen` + `ThinkingLevel.LOW`
+ * with `gemini-3.1-flash-lite` failover). Turns two plain-English answers into clean projects,
+ * actionable tasks, a shareable intake board title, and protected Today focus blocks.
+ */
+export async function generateStartFreshWorkspacePlanWithGemini(
+  userEmail: string,
+  rawBody: Record<string, unknown>
+): Promise<
+  | { ok: true; plan: StartFreshWorkspacePlan }
+  | { ok: false; status: number; error: string }
+> {
+  const validated = validateStartFreshInput(rawBody);
+  if (!validated.ok) {
+    return { ok: false, status: 400, error: validated.error };
+  }
+
+  const quota = checkAndRecordJarvisQuota(userEmail, 0);
+  if (!quota.allowed) {
+    return { ok: false, status: 429, error: quota.reason || 'Rate limit exceeded.' };
+  }
+
+  const geminiRes = getServerGeminiClient();
+  if (!geminiRes.ok) {
+    return { ok: false, status: geminiRes.status, error: geminiRes.error };
+  }
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      welcomeHeadline: {
+        type: Type.STRING,
+        description: 'Warm, plain-English headline welcoming the user to their clean workspace.',
+      },
+      jarvisSpokenSummary: {
+        type: Type.STRING,
+        description: 'Conversational 1-2 sentence spoken confirmation from Jarvis.',
+      },
+      intakeBoardTitle: {
+        type: Type.STRING,
+        description: 'Plain-English title for a shareable intake board matching their work.',
+      },
+      projects: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            title: { type: Type.STRING },
+            icon: { type: Type.STRING },
+            outcome: { type: Type.STRING },
+            nextAction: { type: Type.STRING },
+            tasks: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  priority: { type: Type.STRING },
+                  durationMinutes: { type: Type.INTEGER },
+                },
+                required: ['title', 'priority', 'durationMinutes'],
+              },
+            },
+          },
+          required: ['title', 'icon', 'outcome', 'nextAction', 'tasks'],
+        },
+      },
+      todayFocusBlocks: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            title: { type: Type.STRING },
+            projectTitle: { type: Type.STRING },
+            startMinutes: { type: Type.INTEGER },
+            durationMinutes: { type: Type.INTEGER },
+            priority: { type: Type.STRING },
+          },
+          required: ['title', 'projectTitle', 'startMinutes', 'durationMinutes', 'priority'],
+        },
+      },
+    },
+    required: [
+      'welcomeHeadline',
+      'jarvisSpokenSummary',
+      'intakeBoardTitle',
+      'projects',
+      'todayFocusBlocks',
+    ],
+  };
+
+  const promptText = [
+    `Workspace persona style: ${validated.input.personaId}`,
+    `User's 1-2 main projects right now: ${validated.input.projectsAnswer}`,
+    `#1 thing to move forward today: ${
+      validated.input.todayFocusAnswer || 'Pick the single highest-impact first step.'
+    }`,
+  ].join('\n');
+
+  const systemInstruction =
+    'You are Jarvis setting up a brand-new, calm, clutter-free workspace in 30 seconds. Use warm, everyday plain English (zero developer jargon unless persona is software). Create 1 or 2 focused projects based strictly on what the user shared, 2-3 clear tasks per project, a single emoji character for each project icon (e.g. 💼, 🏠, 🎬, 🚀), a matching intake board title, and 2 realistic Today focus blocks (startMinutes between 540 and 960).';
+
+  const callModelWithTimeout = async (
+    modelName: string,
+    timeoutMs: number
+  ): Promise<GenerateContentResponse> => {
+    return Promise.race([
+      geminiRes.ai.models.generateContent({
+        model: modelName,
+        contents: promptText,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema,
+          ...(modelName === JARVIS_MODELS.reasoning
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
+        },
+      }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error(`Model ${modelName} timed out after ${timeoutMs}ms`)), timeoutMs)
+      ),
+    ]);
+  };
+
+  try {
+    let response: GenerateContentResponse;
+    try {
+      response = await callModelWithTimeout(JARVIS_MODELS.reasoning, 9000);
+    } catch {
+      response = await callModelWithTimeout(JARVIS_MODELS.reasoningFallback, 9000);
+    }
+
+    const rawText = (response.text ?? '{}').trim();
+    const parsed = JSON.parse(rawText) as Record<string, unknown>;
+    const plan = normalizeStartFreshPlan(parsed, validated.input);
+    checkAndRecordJarvisQuota(
+      userEmail,
+      estimateTokens(promptText) + estimateTokens(rawText) + 80
+    );
+    return { ok: true, plan };
+  } catch {
+    return {
+      ok: true,
+      plan: buildDeterministicStartFreshPlan(validated.input),
+    };
+  }
+}
+

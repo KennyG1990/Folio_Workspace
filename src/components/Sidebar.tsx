@@ -70,6 +70,14 @@ import {
 } from '../lib/googleCalendar';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { PWAInstallButton } from './PWAInstallBanner';
+import {
+  DEFAULT_PERSONA_PREFERENCES,
+  formatPlainEnglishSyncLabel,
+  resolveVisibleHubIds,
+  WORKSPACE_PERSONAS,
+  type WorkspacePersonaId,
+  type WorkspacePersonaPreferences,
+} from '../lib/meetingAndPersonaEngine';
 
 interface SidebarProps {
   workspaceName: string;
@@ -126,6 +134,9 @@ interface SidebarProps {
   authUser?: AuthUserProfile | null;
   onOpenAuth?: () => void;
   onLogout?: () => void;
+  personaPrefs?: WorkspacePersonaPreferences;
+  onChangePersona?: (personaId: WorkspacePersonaId) => void;
+  onToggleDeveloperTools?: (enabled: boolean) => void;
 }
 
 interface SidebarSectionVisibility {
@@ -218,6 +229,9 @@ export function Sidebar({
   authUser = null,
   onOpenAuth,
   onLogout,
+  personaPrefs = DEFAULT_PERSONA_PREFERENCES,
+  onChangePersona,
+  onToggleDeveloperTools,
 }: SidebarProps) {
   const sidebarPresence = usePresenceTransition(isOpen, 175);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({
@@ -648,13 +662,18 @@ export function Sidebar({
     );
   };
 
-  const syncSummary = honestSyncSummary
+  const rawSyncSummary = honestSyncSummary
     ? honestSyncSummary.headline
     : syncStatus === 'offline'
       ? `Offline · ${pendingCount} queued`
       : syncStatus === 'syncing'
-        ? 'Syncing E2EE'
-        : 'E2EE Synced';
+        ? 'Saving changes...'
+        : 'Private & saved';
+  const syncSummary = formatPlainEnglishSyncLabel(rawSyncSummary);
+  const visibleHubSet = useMemo(
+    () => new Set(resolveVisibleHubIds(personaPrefs.developerToolsEnabled)),
+    [personaPrefs.developerToolsEnabled]
+  );
 
   const spaceDisplayLabel =
     authUser?.displayName
@@ -848,39 +867,6 @@ export function Sidebar({
             <Calendar className="h-4 w-4 shrink-0 opacity-85" />
             <span>Meetings</span>
           </button>
-
-          <div
-            className={`group flex h-[31px] w-full items-center justify-between rounded-lg pr-1.5 transition-colors ${
-              activeView === 'agent-board'
-                ? 'bg-black/[0.07] font-semibold text-[#2F2E2B] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
-                : 'text-[#5A5852] hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#B4B3AE] dark:hover:bg-white/[0.055] dark:hover:text-[#F1F1EF]'
-            }`}
-          >
-            <button
-              type="button"
-              onClick={() => {
-                onSelectAgentBoard();
-                onCloseMobile();
-              }}
-              className="flex h-full min-w-0 flex-1 items-center gap-2.5 px-2.5 text-left"
-            >
-              <MessageCircle className="h-4 w-4 shrink-0 opacity-85" />
-              <span className="truncate">Chat &amp; Handoffs</span>
-            </button>
-            <button
-              type="button"
-              data-testid="sidebar-quick-capture-btn"
-              onClick={() => {
-                onOpenQuickCapture();
-                onCloseMobile();
-              }}
-              aria-label="Quick capture note or handoff"
-              title="Quick capture"
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#787774] opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100 hover:bg-black/[0.07] hover:text-[#2F2E2B] dark:hover:bg-white/[0.1] dark:hover:text-white"
-            >
-              <MessageSquarePlus className="h-3.5 w-3.5" />
-            </button>
-          </div>
 
           {onSelectJarvisAgent && (
             <button
@@ -1382,17 +1368,47 @@ export function Sidebar({
             <div className="px-2.5 py-1 text-[11px] font-medium text-[#787774] dark:text-[#8E8D89]">
               Knowledge &amp; Planning
             </div>
+            {visibleHubSet.has('agent-board') && (
+              <button
+                type="button"
+                data-testid="sidebar-hubs-agent-board-btn"
+                onClick={() => {
+                  onSelectAgentBoard();
+                  setHubsOpen(false);
+                  onCloseMobile();
+                }}
+                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              >
+                <MessageCircle className="h-3.5 w-3.5 opacity-75" />
+                <span>Chat &amp; Handoffs</span>
+              </button>
+            )}
             <button
               type="button"
+              data-testid="sidebar-quick-capture-btn"
               onClick={() => {
-                onCreatePage(null, 'database');
+                onOpenQuickCapture();
                 setHubsOpen(false);
+                onCloseMobile();
               }}
               className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
-              <Database className="h-3.5 w-3.5 opacity-75" />
-              <span>New board / database</span>
+              <MessageSquarePlus className="h-3.5 w-3.5 opacity-75" />
+              <span>Quick capture</span>
             </button>
+            {visibleHubSet.has('new-board') && (
+              <button
+                type="button"
+                onClick={() => {
+                  onCreatePage(null, 'database');
+                  setHubsOpen(false);
+                }}
+                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              >
+                <Database className="h-3.5 w-3.5 opacity-75" />
+                <span>New board / database</span>
+              </button>
+            )}
             <button
               type="button"
               data-testid="sidebar-hubs-import-notion-btn"
@@ -1419,142 +1435,164 @@ export function Sidebar({
               <CalendarDays className="h-3.5 w-3.5 opacity-75" />
               <span>Daily Notes</span>
             </button>
-            <button
-              type="button"
-              data-testid="sidebar-typed-objects-btn"
-              onClick={() => {
-                onSelectTypedObjects();
-                setHubsOpen(false);
-                onCloseMobile();
-              }}
-              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-            >
-              <Shapes className="h-3.5 w-3.5 opacity-75" />
-              <span>Typed Objects</span>
-            </button>
-            <button
-              type="button"
-              data-testid="sidebar-knowledge-graph-btn"
-              onClick={() => {
-                onSelectKnowledgeGraph();
-                setHubsOpen(false);
-                onCloseMobile();
-              }}
-              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-            >
-              <GitBranch className="h-3.5 w-3.5 opacity-75" />
-              <span>Knowledge Graph</span>
-            </button>
-            <button
-              type="button"
-              data-testid="sidebar-llm-wiki-btn"
-              onClick={() => {
-                onSelectLlmWiki();
-                setHubsOpen(false);
-                onCloseMobile();
-              }}
-              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-            >
-              <BookMarked className="h-3.5 w-3.5 opacity-75" />
-              <span>LLM Wiki</span>
-            </button>
-            <button
-              type="button"
-              data-testid="sidebar-notebooklm-btn"
-              onClick={() => {
-                onSelectNotebookLm();
-                setHubsOpen(false);
-                onCloseMobile();
-              }}
-              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-            >
-              <BookOpen className="h-3.5 w-3.5 opacity-75" />
-              <span>NotebookLM Library</span>
-            </button>
+            {visibleHubSet.has('typed-objects') && (
+              <button
+                type="button"
+                data-testid="sidebar-typed-objects-btn"
+                onClick={() => {
+                  onSelectTypedObjects();
+                  setHubsOpen(false);
+                  onCloseMobile();
+                }}
+                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              >
+                <Shapes className="h-3.5 w-3.5 opacity-75" />
+                <span>Typed Objects</span>
+              </button>
+            )}
+            {visibleHubSet.has('knowledge-graph') && (
+              <button
+                type="button"
+                data-testid="sidebar-knowledge-graph-btn"
+                onClick={() => {
+                  onSelectKnowledgeGraph();
+                  setHubsOpen(false);
+                  onCloseMobile();
+                }}
+                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              >
+                <GitBranch className="h-3.5 w-3.5 opacity-75" />
+                <span>Knowledge Graph</span>
+              </button>
+            )}
+            {visibleHubSet.has('llm-wiki') && (
+              <button
+                type="button"
+                data-testid="sidebar-llm-wiki-btn"
+                onClick={() => {
+                  onSelectLlmWiki();
+                  setHubsOpen(false);
+                  onCloseMobile();
+                }}
+                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              >
+                <BookMarked className="h-3.5 w-3.5 opacity-75" />
+                <span>LLM Wiki</span>
+              </button>
+            )}
+            {visibleHubSet.has('notebooklm') && (
+              <button
+                type="button"
+                data-testid="sidebar-notebooklm-btn"
+                onClick={() => {
+                  onSelectNotebookLm();
+                  setHubsOpen(false);
+                  onCloseMobile();
+                }}
+                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              >
+                <BookOpen className="h-3.5 w-3.5 opacity-75" />
+                <span>NotebookLM Library</span>
+              </button>
+            )}
 
             <div className="my-1.5 border-t border-black/[0.06] dark:border-white/[0.08]" />
             <div className="px-2.5 py-1 text-[11px] font-medium text-[#787774] dark:text-[#8E8D89]">
-              Engineering &amp; Infrastructure
+              {personaPrefs.developerToolsEnabled
+                ? 'Engineering & Infrastructure'
+                : 'Workspace & Settings'}
             </div>
 
-            <button
-              type="button"
-              data-testid="sidebar-readiness-btn"
-              onClick={() => {
-                onSelectActiveProjectReadiness();
-                setHubsOpen(false);
-                onCloseMobile();
-              }}
-              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-            >
-              <ShieldCheck className="h-3.5 w-3.5 opacity-75" />
-              <span>Active-Project Readiness</span>
-            </button>
-            <button
-              type="button"
-              data-testid="sidebar-github-hub-btn"
-              onClick={() => {
-                onSelectGitHubHub();
-                setHubsOpen(false);
-                onCloseMobile();
-              }}
-              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-            >
-              <GitBranch className="h-3.5 w-3.5 opacity-75" />
-              <span>GitHub &amp; Actions</span>
-            </button>
-            <button
-              type="button"
-              data-testid="sidebar-enterprise-hub-btn"
-              onClick={() => {
-                onSelectEnterpriseHub();
-                setHubsOpen(false);
-                onCloseMobile();
-              }}
-              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-            >
-              <Sliders className="h-3.5 w-3.5 opacity-75" />
-              <span>Automations &amp; Storage</span>
-            </button>
-            <button
-              type="button"
-              data-testid="sidebar-ext-db-btn"
-              onClick={() => {
-                onSelectExternalDatabases();
-                setHubsOpen(false);
-                onCloseMobile();
-              }}
-              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-            >
-              <Network className="h-3.5 w-3.5 opacity-75" />
-              <span>External Databases</span>
-            </button>
-            <button
-              type="button"
-              data-testid="sidebar-discord-bots-btn"
-              onClick={() => {
-                onSelectDiscordBots();
-                setHubsOpen(false);
-                onCloseMobile();
-              }}
-              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-            >
-              <Bot className="h-3.5 w-3.5 opacity-75" />
-              <span>Discord Bots</span>
-            </button>
-            <button
-              type="button"
-              data-testid="sidebar-api-registry-btn"
-              onClick={() => {
-                onSelectApiRegistry();
-                setHubsOpen(false);
-                onCloseMobile();
-              }}
-              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-            >
-              <Terminal className="h-3.5 w-3.5 opacity-75" />
-              <span>API &amp; MCP Registry</span>
-            </button>
+            {visibleHubSet.has('readiness') && (
+              <button
+                type="button"
+                data-testid="sidebar-readiness-btn"
+                onClick={() => {
+                  onSelectActiveProjectReadiness();
+                  setHubsOpen(false);
+                  onCloseMobile();
+                }}
+                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 opacity-75" />
+                <span>Active-Project Readiness</span>
+              </button>
+            )}
+            {visibleHubSet.has('github-hub') && (
+              <button
+                type="button"
+                data-testid="sidebar-github-hub-btn"
+                onClick={() => {
+                  onSelectGitHubHub();
+                  setHubsOpen(false);
+                  onCloseMobile();
+                }}
+                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              >
+                <GitBranch className="h-3.5 w-3.5 opacity-75" />
+                <span>GitHub &amp; Actions</span>
+              </button>
+            )}
+            {visibleHubSet.has('enterprise-hub') && (
+              <button
+                type="button"
+                data-testid="sidebar-enterprise-hub-btn"
+                onClick={() => {
+                  onSelectEnterpriseHub();
+                  setHubsOpen(false);
+                  onCloseMobile();
+                }}
+                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              >
+                <Sliders className="h-3.5 w-3.5 opacity-75" />
+                <span>Automations &amp; Backups</span>
+              </button>
+            )}
+            {visibleHubSet.has('external-databases') && (
+              <button
+                type="button"
+                data-testid="sidebar-ext-db-btn"
+                onClick={() => {
+                  onSelectExternalDatabases();
+                  setHubsOpen(false);
+                  onCloseMobile();
+                }}
+                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              >
+                <Network className="h-3.5 w-3.5 opacity-75" />
+                <span>External Databases</span>
+              </button>
+            )}
+            {visibleHubSet.has('discord-bots') && (
+              <button
+                type="button"
+                data-testid="sidebar-discord-bots-btn"
+                onClick={() => {
+                  onSelectDiscordBots();
+                  setHubsOpen(false);
+                  onCloseMobile();
+                }}
+                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              >
+                <Bot className="h-3.5 w-3.5 opacity-75" />
+                <span>Discord Bots</span>
+              </button>
+            )}
+            {visibleHubSet.has('api-registry') && (
+              <button
+                type="button"
+                data-testid="sidebar-api-registry-btn"
+                onClick={() => {
+                  onSelectApiRegistry();
+                  setHubsOpen(false);
+                  onCloseMobile();
+                }}
+                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              >
+                <Terminal className="h-3.5 w-3.5 opacity-75" />
+                <span>API &amp; MCP Registry</span>
+              </button>
+            )}
             <button
               type="button"
               data-testid="sidebar-settings-btn"
@@ -1566,8 +1604,24 @@ export function Sidebar({
               className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <Settings className="h-3.5 w-3.5 opacity-75" />
-              <span>Settings &amp; MCP</span>
+              <span>
+                {personaPrefs.developerToolsEnabled ? 'Settings & MCP' : 'Privacy & Settings'}
+              </span>
             </button>
+
+            {!personaPrefs.developerToolsEnabled && onToggleDeveloperTools && (
+              <div className="mt-1.5 border-t border-black/[0.06] pt-1.5 dark:border-white/[0.08]">
+                <button
+                  type="button"
+                  data-testid="sidebar-enable-devtools-btn"
+                  onClick={() => onToggleDeveloperTools(true)}
+                  className="flex h-7.5 w-full items-center justify-between rounded-lg px-2.5 text-[11.5px] text-[#787774] hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
+                >
+                  <span>Show developer tools</span>
+                  <span className="tabular-nums text-[10.5px]">+12 hubs</span>
+                </button>
+              </div>
+            )}
           </div>,
           document.body
         )}
@@ -1582,8 +1636,36 @@ export function Sidebar({
             aria-label="Customize sidebar sections"
             data-testid="sidebar-customize-popover"
             style={{ left: '14px', bottom: '52px' }}
-            className="fixed z-50 w-[236px] rounded-2xl border border-black/[0.08] bg-white p-2.5 text-[12.5px] shadow-2xl dark:border-white/[0.11] dark:bg-[#252524]"
+            className="fixed z-50 w-[256px] rounded-2xl border border-black/[0.08] bg-white p-2.5 text-[12.5px] shadow-2xl dark:border-white/[0.11] dark:bg-[#252524]"
           >
+            {onChangePersona && (
+              <div className="mb-2.5 border-b border-black/[0.06] pb-2.5 dark:border-white/[0.08]">
+                <div className="mb-1.5 px-1.5 text-[11px] font-medium text-[#787774] dark:text-[#9B9A97]">
+                  Workspace focus
+                </div>
+                <div className="grid grid-cols-2 gap-1 px-1">
+                  {(['business', 'creator', 'personal', 'software'] as const).map((pid) => {
+                    const active = personaPrefs.personaId === pid;
+                    return (
+                      <button
+                        key={pid}
+                        type="button"
+                        data-testid={`sidebar-persona-${pid}`}
+                        onClick={() => onChangePersona(pid)}
+                        className={`rounded-lg px-2 py-1.5 text-left text-[11.5px] font-medium whitespace-nowrap transition-colors ${
+                          active
+                            ? 'bg-[#2383E2] text-white'
+                            : 'bg-black/[0.04] text-[#37352F] hover:bg-black/[0.08] dark:bg-white/[0.06] dark:text-[#E6E5E1] dark:hover:bg-white/[0.11]'
+                        }`}
+                      >
+                        {WORKSPACE_PERSONAS[pid].shortLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             <div className="mb-1.5 px-1.5 text-[11px] font-medium text-[#787774] dark:text-[#9B9A97]">
               Visible sidebar folders
             </div>
@@ -1611,6 +1693,26 @@ export function Sidebar({
                 />
               </label>
             ))}
+
+            {onToggleDeveloperTools && (
+              <div className="mt-2 border-t border-black/[0.06] pt-2 dark:border-white/[0.08]">
+                <label className="flex cursor-pointer items-center justify-between rounded-xl px-2 py-1.5 text-[#2F2E2B] hover:bg-black/[0.04] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]">
+                  <div>
+                    <div className="font-medium">Developer tools</div>
+                    <div className="text-[10.5px] text-[#787774] dark:text-[#9B9A97]">
+                      GitHub, SQL, Discord &amp; MCP hubs
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    data-testid="sidebar-developer-tools-checkbox"
+                    checked={personaPrefs.developerToolsEnabled}
+                    onChange={(e) => onToggleDeveloperTools(e.target.checked)}
+                    className="h-3.5 w-3.5 shrink-0 accent-[#2383E2]"
+                  />
+                </label>
+              </div>
+            )}
           </div>,
           document.body
         )}
@@ -1652,7 +1754,7 @@ export function Sidebar({
               className="flex h-8.5 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <Shield className="h-3.5 w-3.5 text-[#787774]" />
-              <span>E2EE Vault &amp; Settings</span>
+              <span>Privacy &amp; Settings</span>
             </button>
 
             <button

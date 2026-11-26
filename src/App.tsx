@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useWorkspaceEngine } from './hooks/useWorkspaceEngine';
 import { usePresenceTransition } from './hooks/usePresenceTransition';
 import { Sidebar } from './components/Sidebar';
@@ -21,42 +21,160 @@ import {
 import { BlockEditor } from './components/BlockEditor';
 import { DatabaseView } from './components/DatabaseView';
 import { QuickSearchModal } from './components/QuickSearchModal';
-import { SettingsModal, type SettingsModalTab } from './components/SettingsModal';
-import { TemplatesModal } from './components/TemplatesModal';
+import type { SettingsModalTab } from './components/SettingsModal';
 import { VaultLockScreen } from './components/VaultLockScreen';
-import { AiAssistPanel } from './components/AiAssistPanel';
-import { AgentBoardView } from './components/AgentBoardView';
-import { GitHubHubView } from './components/GitHubHubView';
-import { EnterpriseHubView, type EnterpriseTab } from './components/EnterpriseHubView';
-import { GuideHubView, type GuideTargetDestination } from './components/GuideHubView';
-import { DiscordBotsView } from './components/DiscordBotsView';
-import { ApiRegistryView } from './components/ApiRegistryView';
-import { ExternalDatabasesView } from './components/ExternalDatabasesView';
-import { OnboardingWalkthroughModal } from './components/OnboardingWalkthroughModal';
-import { PageHistoryModal } from './components/PageHistoryModal';
-import { WorkspaceGraphView } from './components/WorkspaceGraphView';
-import { LlmWikiView } from './components/LlmWikiView';
-import { NotebookLmView } from './components/NotebookLmView';
-import { NotionObsidianImportModal } from './components/NotionObsidianImportModal';
+import type { EnterpriseTab } from './components/EnterpriseHubView';
+import type { GuideTargetDestination } from './components/GuideHubView';
 import { QuickCaptureModal } from './components/QuickCaptureModal';
-import { PublicPublishModal } from './components/PublicPublishModal';
 import { PublicSnapshotViewer } from './components/PublicSnapshotViewer';
-import { CanvasView } from './components/CanvasView';
 import { AuthScreen } from './components/AuthScreen';
-import { DailyNotesView } from './components/DailyNotesView';
-import { TypedObjectsView } from './components/TypedObjectsView';
-import { ActiveProjectReadinessView } from './components/ActiveProjectReadinessView';
 import { PageCommentsDrawer } from './components/PageCommentsDrawer';
 import { PageUpdatesAnalyticsDrawer } from './components/PageUpdatesAnalyticsDrawer';
 import { JarvisFloatingOrb } from './components/JarvisEnergyOrb';
 import { JarvisWorkspaceScreen } from './components/JarvisWorkspaceScreen';
+import { TodayTimeboxSection } from './components/TodayTimeboxSection';
+import type { ClippedArticlePayload } from './components/WebClipperModal';
 import { useJarvisRuntime } from './hooks/useJarvisRuntime';
 import { shouldShowAmbientOrb } from './lib/jarvisOrbPhysics';
 import {
+  JARVIS_ALLOWED_VIEWS,
   type JarvisClientAction,
   type JarvisWorkspaceEntityDigest,
 } from './lib/jarvisHarness';
+import {
+  cycleLinearPriority,
+  extractActionableWorkspaceTasks,
+  formatDateKeyLocal,
+  formatMinutesAsClock,
+  rolloverUnfinishedBlocks,
+  scheduleTaskIntoToday,
+  type LinearQuickIssueDraft,
+  type TodayPlannerPersistedState,
+  type TodayScheduledBlock,
+  type WorkspaceActionableTask,
+} from './lib/todayAndLinearEngine';
+import {
+  resolveAppearanceDescriptor,
+  type JarvisEnvironmentTelemetry,
+} from './lib/jarvisOmniscience';
+import {
+  applyPersonaSelection,
+  buildMeetingNoteBlocksFromSynthesis,
+  DEFAULT_PERSONA_PREFERENCES,
+  WORKSPACE_PERSONAS,
+  type MeetingActionItemDraft,
+  type MeetingSynthesisResult,
+  type WorkspacePersonaId,
+  type WorkspacePersonaPreferences,
+} from './lib/meetingAndPersonaEngine';
+import {
+  buildWeeklyResetNoteBlocks,
+  type StartFreshWorkspacePlan,
+} from './lib/saasSuiteEngine';
+import { StartFreshJarvisModal } from './components/StartFreshJarvisModal';
+import { WeeklyResetCoachModal } from './components/WeeklyResetCoachModal';
+import {
+  getOrCreateInMemoryOwnerKey,
+  PublicBookingPageView,
+  PublicIntakeFormView,
+} from './components/PublicFormAndBookingViews';
+import { MobileBottomNav } from './components/JarvisCommuteModal';
 import { OfflineIndicator } from './components/PWAInstallBanner';
+
+const JarvisCommuteModal = React.lazy(() =>
+  import('./components/JarvisCommuteModal').then((m) => ({ default: m.JarvisCommuteModal }))
+);
+
+const SettingsModal = React.lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const TemplatesModal = React.lazy(() =>
+  import('./components/TemplatesModal').then((m) => ({ default: m.TemplatesModal }))
+);
+const AiAssistPanel = React.lazy(() =>
+  import('./components/AiAssistPanel').then((m) => ({ default: m.AiAssistPanel }))
+);
+const AgentBoardView = React.lazy(() =>
+  import('./components/AgentBoardView').then((m) => ({ default: m.AgentBoardView }))
+);
+const GitHubHubView = React.lazy(() =>
+  import('./components/GitHubHubView').then((m) => ({ default: m.GitHubHubView }))
+);
+const EnterpriseHubView = React.lazy(() =>
+  import('./components/EnterpriseHubView').then((m) => ({ default: m.EnterpriseHubView }))
+);
+const GuideHubView = React.lazy(() =>
+  import('./components/GuideHubView').then((m) => ({ default: m.GuideHubView }))
+);
+const DiscordBotsView = React.lazy(() =>
+  import('./components/DiscordBotsView').then((m) => ({ default: m.DiscordBotsView }))
+);
+const ApiRegistryView = React.lazy(() =>
+  import('./components/ApiRegistryView').then((m) => ({ default: m.ApiRegistryView }))
+);
+const ExternalDatabasesView = React.lazy(() =>
+  import('./components/ExternalDatabasesView').then((m) => ({ default: m.ExternalDatabasesView }))
+);
+const OnboardingWalkthroughModal = React.lazy(() =>
+  import('./components/OnboardingWalkthroughModal').then((m) => ({
+    default: m.OnboardingWalkthroughModal,
+  }))
+);
+const PageHistoryModal = React.lazy(() =>
+  import('./components/PageHistoryModal').then((m) => ({ default: m.PageHistoryModal }))
+);
+const WorkspaceGraphView = React.lazy(() =>
+  import('./components/WorkspaceGraphView').then((m) => ({ default: m.WorkspaceGraphView }))
+);
+const LlmWikiView = React.lazy(() =>
+  import('./components/LlmWikiView').then((m) => ({ default: m.LlmWikiView }))
+);
+const NotebookLmView = React.lazy(() =>
+  import('./components/NotebookLmView').then((m) => ({ default: m.NotebookLmView }))
+);
+const NotionObsidianImportModal = React.lazy(() =>
+  import('./components/NotionObsidianImportModal').then((m) => ({
+    default: m.NotionObsidianImportModal,
+  }))
+);
+const PublicPublishModal = React.lazy(() =>
+  import('./components/PublicPublishModal').then((m) => ({ default: m.PublicPublishModal }))
+);
+const CanvasView = React.lazy(() =>
+  import('./components/CanvasView').then((m) => ({ default: m.CanvasView }))
+);
+const DailyNotesView = React.lazy(() =>
+  import('./components/DailyNotesView').then((m) => ({ default: m.DailyNotesView }))
+);
+const TypedObjectsView = React.lazy(() =>
+  import('./components/TypedObjectsView').then((m) => ({ default: m.TypedObjectsView }))
+);
+const ActiveProjectReadinessView = React.lazy(() =>
+  import('./components/ActiveProjectReadinessView').then((m) => ({
+    default: m.ActiveProjectReadinessView,
+  }))
+);
+const LinearQuickIssueModal = React.lazy(() =>
+  import('./components/LinearQuickIssueModal').then((m) => ({
+    default: m.LinearQuickIssueModal,
+  }))
+);
+const WebClipperModal = React.lazy(() =>
+  import('./components/WebClipperModal').then((m) => ({ default: m.WebClipperModal }))
+);
+
+function ViewLoadingFallback() {
+  return (
+    <div className="mx-auto max-w-[1120px] space-y-4 px-8 py-10">
+      <div className="h-6 w-48 animate-pulse rounded-md bg-black/[0.06] dark:bg-white/[0.08]" />
+      <div className="h-28 w-full animate-pulse rounded-2xl bg-black/[0.04] dark:bg-white/[0.05]" />
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <div className="h-44 animate-pulse rounded-2xl bg-black/[0.04] dark:bg-white/[0.05]" />
+        <div className="h-44 animate-pulse rounded-2xl bg-black/[0.04] dark:bg-white/[0.05]" />
+      </div>
+    </div>
+  );
+}
 import { ChevronsRight, Maximize2, Share2, Star } from 'lucide-react';
 import { getOrderedBlocks } from './lib/crdt';
 import { markdownToBlocks, pageToMarkdown } from './lib/markdown';
@@ -130,14 +248,7 @@ export default function App() {
       if (params.get('jarvis') === '1') return 'jarvis-agent';
       if (params.get('page')) return 'page';
       const v = params.get('view') as AppViewId | null;
-      if (
-        v === 'projects' ||
-        v === 'home' ||
-        v === 'library' ||
-        v === 'meetings' ||
-        v === 'jarvis-agent' ||
-        v === 'active-project-readiness'
-      ) {
+      if (v && (JARVIS_ALLOWED_VIEWS as readonly string[]).includes(v)) {
         return v;
       }
     }
@@ -166,6 +277,53 @@ export default function App() {
   const [importOpen, setImportOpen] = useState(false);
   const [captureOpen, setCaptureOpen] = useState(false);
   const [publishOpen, setPublishOpen] = useState(false);
+  const [quickIssueOpen, setQuickIssueOpen] = useState(false);
+  const [webClipperOpen, setWebClipperOpen] = useState(false);
+  const [commuteVoiceOpen, setCommuteVoiceOpen] = useState(false);
+  const [personaPrefs, setPersonaPrefs] = useState<WorkspacePersonaPreferences>(() => {
+    if (typeof window === 'undefined') return DEFAULT_PERSONA_PREFERENCES;
+    try {
+      const raw = localStorage.getItem('folio_workspace_persona_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<WorkspacePersonaPreferences>;
+        const pid = parsed.personaId;
+        if (pid === 'business' || pid === 'creator' || pid === 'personal' || pid === 'software') {
+          return {
+            personaId: pid,
+            developerToolsEnabled: Boolean(parsed.developerToolsEnabled),
+            onboardingCompleted: Boolean(parsed.onboardingCompleted),
+          };
+        }
+      }
+    } catch {
+      // Ignore storage error
+    }
+    return DEFAULT_PERSONA_PREFERENCES;
+  });
+  const [todayPlannerState, setTodayPlannerState] = useState<TodayPlannerPersistedState>(() => {
+    if (typeof window === 'undefined') {
+      return { dailyCapacityMinutes: 360, blocksByDate: {} };
+    }
+    try {
+      const raw = localStorage.getItem('folio_today_planner_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<TodayPlannerPersistedState>;
+        return {
+          dailyCapacityMinutes:
+            typeof parsed.dailyCapacityMinutes === 'number' && parsed.dailyCapacityMinutes >= 60
+              ? parsed.dailyCapacityMinutes
+              : 360,
+          blocksByDate:
+            parsed.blocksByDate && typeof parsed.blocksByDate === 'object'
+              ? parsed.blocksByDate
+              : {},
+        };
+      }
+    } catch {
+      // Ignore storage parse error
+    }
+    return { dailyCapacityMinutes: 360, blocksByDate: {} };
+  });
   const [commentsDrawer, setCommentsDrawer] = useState<{
     open: boolean;
     blockId: string | null;
@@ -194,6 +352,45 @@ export default function App() {
   } | null>(() =>
     typeof window !== 'undefined' ? parsePublicSnapshotFragment(window.location.hash) : null
   );
+  const [publicFormToken, setPublicFormToken] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('publicForm');
+  });
+  const [publicBookingToken, setPublicBookingToken] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('publicBooking');
+  });
+  const [meetingsActiveTab, setMeetingsActiveTab] = useState<'meetings' | 'booking'>('meetings');
+  const [publishedBookingToken, setPublishedBookingToken] = useState<string | null>(null);
+
+  useEffect(() => {
+    const handleOpenPreview = (e: Event) => {
+      const detail = (e as CustomEvent<{ publicForm?: string; publicBooking?: string }>).detail;
+      if (detail?.publicForm) {
+        setPublicBookingToken(null);
+        setPublicFormToken(detail.publicForm);
+      } else if (detail?.publicBooking) {
+        setPublicFormToken(null);
+        setActiveView('meetings');
+        setMeetingsActiveTab('booking');
+        setPublicBookingToken(detail.publicBooking);
+      }
+    };
+    const handlePopState = () => {
+      const params = new URLSearchParams(window.location.search);
+      setPublicFormToken(params.get('publicForm'));
+      setPublicBookingToken(params.get('publicBooking'));
+    };
+    window.addEventListener('folio:open-public-preview', handleOpenPreview);
+    window.addEventListener('popstate', handlePopState);
+    return () => {
+      window.removeEventListener('folio:open-public-preview', handleOpenPreview);
+      window.removeEventListener('popstate', handlePopState);
+    };
+  }, []);
+
+  const [startFreshModalOpen, setStartFreshModalOpen] = useState(false);
+  const [weeklyResetModalOpen, setWeeklyResetModalOpen] = useState(false);
   const [enterpriseInitialTab, setEnterpriseInitialTab] = useState<EnterpriseTab>('storage');
   const [settingsModal, setSettingsModal] = useState<{
     open: boolean;
@@ -435,14 +632,45 @@ export default function App() {
     }, 2600);
   };
 
-  // Global Cmd+K Quick Search, Cmd+/ Shortcuts Help, Cmd+\ Sidebar Toggle, Cmd+Shift+N Quick Capture, Cmd+Z Undo/Redo
   useEffect(() => {
+    try {
+      localStorage.setItem('folio_today_planner_v1', JSON.stringify(todayPlannerState));
+    } catch {
+      // Ignore storage quota failure
+    }
+  }, [todayPlannerState]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('folio_workspace_persona_v1', JSON.stringify(personaPrefs));
+    } catch {
+      // Ignore storage quota failure
+    }
+  }, [personaPrefs]);
+
+  // Global Cmd+K Quick Search, Cmd+/ Shortcuts Help, Cmd+\ Sidebar Toggle, Cmd+Shift+N Quick Capture, Cmd+Z Undo/Redo, plus single-key C/U/T triage
+  useEffect(() => {
+    const anyModalOpen =
+      searchOpen ||
+      templatesOpen ||
+      onboardingOpen ||
+      historyOpen ||
+      importOpen ||
+      captureOpen ||
+      publishOpen ||
+      settingsModal.open ||
+      aiPanel.open ||
+      quickIssueOpen ||
+      webClipperOpen ||
+      commuteVoiceOpen;
+
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const isTextInput =
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
           target.isContentEditable);
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -468,6 +696,30 @@ export default function App() {
         } else if (engine.undo()) {
           showCommandToast('Undid last workspace edit');
         }
+      } else if (!isTextInput && !e.metaKey && !e.ctrlKey && !e.altKey && !anyModalOpen) {
+        const keyLower = e.key.toLowerCase();
+        if (keyLower === 'c') {
+          e.preventDefault();
+          setQuickIssueOpen(true);
+          return;
+        }
+        if (keyLower === 'u') {
+          e.preventDefault();
+          setWebClipperOpen(true);
+          return;
+        }
+        if (keyLower === 't') {
+          e.preventDefault();
+          setActiveView('home');
+          if (typeof window !== 'undefined') {
+            const url = new URL(window.location.href);
+            url.searchParams.delete('page');
+            url.searchParams.delete('view');
+            window.history.pushState({ view: 'home' }, '', url.toString());
+          }
+          showCommandToast('Jumped to Today time-blocking');
+          return;
+        }
       }
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'j') {
         e.preventDefault();
@@ -478,7 +730,22 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [engine.undo, engine.redo]);
+  }, [
+    aiPanel.open,
+    captureOpen,
+    engine.redo,
+    engine.undo,
+    historyOpen,
+    importOpen,
+    onboardingOpen,
+    publishOpen,
+    quickIssueOpen,
+    searchOpen,
+    settingsModal.open,
+    templatesOpen,
+    webClipperOpen,
+    commuteVoiceOpen,
+  ]);
 
   useEffect(() => {
     if (activeView !== 'jarvis-agent') {
@@ -488,7 +755,7 @@ export default function App() {
 
   const jarvisWorkspaceEntities = useMemo<JarvisWorkspaceEntityDigest[]>(() => {
     const pages = Object.values(engine.workspace.pages)
-      .filter((p) => !p.isTrashed && !p.isDatabaseRowPage)
+      .filter((p) => !p.isTrashed && !p.isDatabaseRowPage && p.mcpExposed !== false)
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .slice(0, 60);
 
@@ -496,10 +763,17 @@ export default function App() {
       const orderedBlocks = getOrderedBlocks(p);
       let openTaskCount = 0;
       let totalTaskCount = 0;
+      const todoPreview: string[] = [];
       for (const blk of orderedBlocks) {
         if (blk.type === 'todo') {
           totalTaskCount += 1;
-          if (!blk.checked) openTaskCount += 1;
+          if (!blk.checked) {
+            openTaskCount += 1;
+            const cleanTodo = blk.content.trim();
+            if (cleanTodo && todoPreview.length < 4) {
+              todoPreview.push(cleanTodo.slice(0, 140));
+            }
+          }
         }
       }
       if (p.database) {
@@ -527,6 +801,12 @@ export default function App() {
         .slice(0, 220);
 
       const props = p.objectProperties ?? {};
+      const rawBlocker =
+        typeof props.blockerSummary === 'string' && props.blockerSummary.trim()
+          ? props.blockerSummary.trim()
+          : typeof props.blockers === 'string' && props.blockers.trim()
+            ? props.blockers.trim()
+            : undefined;
       const rawIcon = p.icon && p.icon.length <= 16 ? p.icon : p.pageType === 'database' ? '🗃️' : '📄';
       return {
         id: p.id.slice(0, 150),
@@ -539,17 +819,91 @@ export default function App() {
         outcome: typeof props.outcome === 'string' ? props.outcome.slice(0, 360) : undefined,
         nextAction:
           typeof props.nextAction === 'string' ? props.nextAction.slice(0, 360) : undefined,
+        blockerSummary: rawBlocker ? rawBlocker.slice(0, 260) : undefined,
         openTaskCount,
         totalTaskCount,
+        todoPreview: todoPreview.length > 0 ? todoPreview : undefined,
         blockSnippet: snippet || undefined,
       };
     });
   }, [engine.workspace.pages]);
 
+  const jarvisPrivateVaultTitles = useMemo<string[]>(() => {
+    return Object.values(engine.workspace.pages)
+      .filter((p) => !p.isTrashed && p.mcpExposed === false)
+      .map((p) => (p.title || '').trim().slice(0, 180))
+      .filter(Boolean)
+      .slice(0, 20);
+  }, [engine.workspace.pages]);
+
+  const jarvisEnvironmentTelemetry = useMemo<JarvisEnvironmentTelemetry>(() => {
+    const allPages = Object.values(engine.workspace.pages);
+    let privateVaultPageCount = 0;
+    let trashedPageCount = 0;
+    for (const p of allPages) {
+      if (p.isTrashed) {
+        trashedPageCount += 1;
+      } else if (p.mcpExposed === false) {
+        privateVaultPageCount += 1;
+      }
+    }
+    const appearance = resolveAppearanceDescriptor(darkMode, aeroGlassMode);
+    const splitCandidate =
+      splitPageId &&
+      engine.workspace.pages[splitPageId] &&
+      !engine.workspace.pages[splitPageId].isTrashed &&
+      engine.workspace.pages[splitPageId].mcpExposed !== false
+        ? engine.workspace.pages[splitPageId].title || null
+        : null;
+    const openProposalsCount = proposals.filter(
+      (pr) =>
+        pr.status === 'pending' ||
+        pr.status === 'approved_awaiting_client' ||
+        pr.status === 'conflict'
+    ).length;
+
+    return {
+      workspaceName: (engine.workspace.workspaceName || 'Folio Workspace').slice(0, 120),
+      themeMode: appearance.themeMode,
+      aeroGlassEnabled: appearance.aeroGlassEnabled,
+      aeroVariant: appearance.aeroVariant,
+      sidebarOpen,
+      editorMode,
+      splitPeekTitle: splitCandidate ? splitCandidate.slice(0, 160) : null,
+      syncStatus: String(engine.syncStatus).slice(0, 80),
+      vaultLocked: Boolean(engine.vaultState.locked),
+      privateVaultPageCount,
+      trashedPageCount,
+      openProposalsCount,
+      openAgentBlockers,
+      unreadMentionsCount: unreadMentions.length,
+      localTimeLabel: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      recentUiEvents: [],
+    };
+  }, [
+    aeroGlassMode,
+    darkMode,
+    editorMode,
+    engine.syncStatus,
+    engine.vaultState.locked,
+    engine.workspace.pages,
+    engine.workspace.workspaceName,
+    openAgentBlockers,
+    proposals,
+    sidebarOpen,
+    splitPageId,
+    unreadMentions.length,
+  ]);
+
   const executeJarvisActionsRef = useRef<(actions: JarvisClientAction[]) => void>(() => {});
   const jarvisRuntime = useJarvisRuntime({
     activeView,
-    activePageId: engine.activePage?.id ?? null,
+    activePageId:
+      engine.activePage && engine.activePage.mcpExposed !== false ? engine.activePage.id : null,
+    darkMode,
+    aeroGlassMode,
+    environmentTelemetry: jarvisEnvironmentTelemetry,
+    privateVaultTitles: jarvisPrivateVaultTitles,
     workspaceEntities: jarvisWorkspaceEntities,
     onExecuteClientActions: (actions) => executeJarvisActionsRef.current(actions),
   });
@@ -601,6 +955,340 @@ export default function App() {
       : null;
   const splitPresence = usePresenceTransition(candidateSplitPage, 175);
 
+  const handleSyncPublicFormSubmissions = async (): Promise<number> => {
+    try {
+      const resp = await fetch('/api/public-forms/drain', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-folio-owner-key': getOrCreateInMemoryOwnerKey(),
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+        body: JSON.stringify({}),
+      });
+      if (!resp.ok) return 0;
+      const data = (await resp.json().catch(() => ({}))) as {
+        submissions?: Array<{
+          id: string;
+          databaseId: string;
+          databasePageId: string;
+          title: string;
+          properties: Record<string, PropertyValue>;
+          submitterEmail: string;
+          notes: string;
+        }>;
+      };
+      const submissions = Array.isArray(data.submissions) ? data.submissions : [];
+      if (submissions.length === 0) return 0;
+
+      let added = 0;
+      for (const sub of submissions) {
+        const targetPage =
+          (sub.databasePageId && engine.workspace.pages[sub.databasePageId]) ||
+          Object.values(engine.workspace.pages).find(
+            (p) => !p.isTrashed && p.database?.id === sub.databaseId
+          );
+        if (!targetPage || !targetPage.database) continue;
+
+        const titleProp = targetPage.database.properties.find((p) => p.type === 'title');
+        const initialProps: Record<string, PropertyValue> = { ...sub.properties };
+        if (titleProp && sub.title) {
+          initialProps[titleProp.id] = sub.title;
+        }
+        const statusProp = targetPage.database.properties.find((p) => p.type === 'status');
+        if (statusProp && !initialProps[statusProp.id] && statusProp.options?.[0]) {
+          initialProps[statusProp.id] = statusProp.options[0];
+        }
+
+        const newRowId = engine.addDatabaseRow(targetPage.id, initialProps);
+        const noteLines = [
+          sub.submitterEmail ? `Submitted by: ${sub.submitterEmail}` : '',
+          sub.notes || '',
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+        if (noteLines) {
+          engine.updateDatabaseRowMeta(targetPage.id, newRowId, { notes: noteLines });
+        }
+        added += 1;
+      }
+
+      if (added > 0) {
+        showCommandToast(
+          `Received ${added} new form submission${added === 1 ? '' : 's'} into your board`
+        );
+      }
+      return added;
+    } catch {
+      return 0;
+    }
+  };
+
+  const handleSyncConfirmedBookings = async (): Promise<number> => {
+    try {
+      const resp = await fetch('/api/public-bookings/owner/drain', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-folio-owner-key': getOrCreateInMemoryOwnerKey(),
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+        body: JSON.stringify({}),
+      });
+      if (!resp.ok) return 0;
+      const data = (await resp.json().catch(() => ({}))) as {
+        bookings?: Array<{
+          id: string;
+          dateKey: string;
+          startMinutes: number;
+          durationMinutes: number;
+          guestName: string;
+          guestEmail: string;
+          topic: string;
+        }>;
+      };
+      const bookings = Array.isArray(data.bookings) ? data.bookings : [];
+      if (bookings.length === 0) return 0;
+
+      for (const bk of bookings) {
+        const meetingTitle = `${bk.guestName} — ${bk.topic || 'Booked Meeting'}`;
+        const createdPageId = engine.createPage({
+          title: meetingTitle,
+          icon: '📅',
+          pageType: 'page',
+          objectType: 'meeting',
+          blocks: [
+            {
+              type: 'callout',
+              icon: '📅',
+              bgColor: 'blue',
+              content: `Booked via Shareable Link · ${bk.dateKey} at ${formatMinutesAsClock(
+                bk.startMinutes
+              )} (${bk.durationMinutes}m) · Guest: ${bk.guestName} (${bk.guestEmail})`,
+            },
+            {
+              type: 'heading2',
+              content: 'Agenda & Discussion Notes',
+            },
+            {
+              type: 'paragraph',
+              content: bk.topic || 'Walkthrough and next steps.',
+            },
+          ],
+        });
+
+        setTodayPlannerState((prev) => {
+          const existing = prev.blocksByDate[bk.dateKey] || [];
+          const nextBlock: TodayScheduledBlock = {
+            id: `booking_blk_${bk.id}`,
+            dateKey: bk.dateKey,
+            taskId: null,
+            pageId: createdPageId,
+            projectId: null,
+            projectTitle: 'Meetings',
+            projectIcon: '📅',
+            title: meetingTitle,
+            startMinutes: bk.startMinutes,
+            durationMinutes: bk.durationMinutes,
+            priority: 'high',
+            completed: false,
+            rolledOverCount: 0,
+          };
+          return {
+            ...prev,
+            blocksByDate: {
+              ...prev.blocksByDate,
+              [bk.dateKey]: [...existing, nextBlock].sort(
+                (a, b) => a.startMinutes - b.startMinutes
+              ),
+            },
+          };
+        });
+      }
+
+      showCommandToast(
+        `Synced ${bookings.length} new guest booking${bookings.length === 1 ? '' : 's'} onto your schedule`
+      );
+      return bookings.length;
+    } catch {
+      return 0;
+    }
+  };
+
+  useEffect(() => {
+    if (publicFormToken || publicBookingToken || publicSnapshotParams) return;
+    if (!authUser && !offlineBypass) return;
+
+    const runSync = () => {
+      void handleSyncPublicFormSubmissions();
+      void handleSyncConfirmedBookings();
+    };
+    window.addEventListener('focus', runSync);
+    const intervalId = window.setInterval(runSync, 12000);
+    return () => {
+      window.removeEventListener('focus', runSync);
+      window.clearInterval(intervalId);
+    };
+  }, [authUser, offlineBypass, publicBookingToken, publicFormToken, publicSnapshotParams]);
+
+  const handleApplyStartFreshPlan = (
+    chosenPersonaId: WorkspacePersonaId,
+    plan: StartFreshWorkspacePlan
+  ) => {
+    const nextPrefs = applyPersonaSelection(chosenPersonaId);
+    setPersonaPrefs(nextPrefs);
+    engine.startCleanSlateWorkspace();
+    setProposals([]);
+    setOpenCommentThreads([]);
+    setUnreadMentions([]);
+    setOpenAgentBlockers(0);
+    setSplitPageId(null);
+
+    const ownerName = authUser?.displayName || engine.displayName || 'Ken';
+    const createdProjectByTitle = new Map<string, { id: string; icon: string }>();
+    let firstProjId: string | null = null;
+
+    for (const proj of plan.projects) {
+      const projId = engine.createPage({
+        title: proj.title,
+        icon: proj.icon || '📁',
+        pageType: 'page',
+        objectType: 'project',
+        mcpExposed: true,
+        objectProperties: {
+          status: 'On Track',
+          owner: ownerName,
+          outcome: proj.outcome,
+          nextAction: proj.nextAction,
+          blockerSummary: '',
+        },
+        blocks: [
+          {
+            type: 'callout',
+            icon: proj.icon || '✨',
+            bgColor: 'green',
+            content: proj.outcome,
+          },
+          {
+            type: 'heading2',
+            content: 'Actionable Tasks',
+          },
+          ...proj.tasks.map((t) => ({
+            type: 'todo' as const,
+            content: t.title,
+            checked: false,
+          })),
+        ],
+      });
+      engine.updatePageMeta(projId, { isPinnedProject: true });
+      createdProjectByTitle.set(proj.title, { id: projId, icon: proj.icon || '📁' });
+      if (!firstProjId) firstProjId = projId;
+    }
+
+    // Create a clean, ready-to-share Intake Board with plain-English fields and zero technical sample clutter
+    engine.createPage({
+      title: plan.intakeBoardTitle,
+      icon: '📥',
+      pageType: 'database',
+      database: {
+        id: `db_fresh_${Date.now().toString(36)}`,
+        title: plan.intakeBoardTitle,
+        icon: '📥',
+        defaultView: 'table',
+        groupByPropertyId: 'prop_status',
+        hlc: '',
+        properties: [
+          { id: 'prop_title', name: 'Name', type: 'title', width: 250 },
+          {
+            id: 'prop_status',
+            name: 'Status',
+            type: 'status',
+            options: ['New', 'In Progress', 'Needs Follow-Up', 'Completed'],
+            width: 135,
+          },
+          {
+            id: 'prop_category',
+            name: 'Category',
+            type: 'select',
+            options: ['New Inquiry', 'Feedback', 'Partnership', 'Follow-Up'],
+            width: 135,
+          },
+          { id: 'prop_email', name: 'Contact Email', type: 'email', width: 190 },
+          { id: 'prop_due', name: 'Target Date', type: 'date', width: 125 },
+        ],
+        rows: {},
+      },
+    });
+
+    const todayKey = formatDateKeyLocal();
+    const freshBlocks: TodayScheduledBlock[] = plan.todayFocusBlocks.map((blk, index) => {
+      const matched =
+        createdProjectByTitle.get(blk.projectTitle) ||
+        (firstProjId ? { id: firstProjId, icon: plan.projects[0]?.icon || '📁' } : null);
+      return {
+        id: `fresh_blk_${Date.now()}_${index}`,
+        dateKey: todayKey,
+        taskId: null,
+        pageId: matched?.id ?? null,
+        projectId: matched?.id ?? null,
+        projectTitle: blk.projectTitle || plan.projects[0]?.title || 'Focus',
+        projectIcon: matched?.icon || '📁',
+        title: blk.title,
+        startMinutes: blk.startMinutes,
+        durationMinutes: blk.durationMinutes,
+        priority: blk.priority,
+        completed: false,
+        rolledOverCount: 0,
+      };
+    });
+
+    setTodayPlannerState({
+      dailyCapacityMinutes: 360,
+      blocksByDate: {
+        [todayKey]: freshBlocks,
+      },
+    });
+
+    if (firstProjId) {
+      setLastActiveProjectId(firstProjId);
+      setLastActiveDocId(firstProjId);
+    }
+    setOfflineBypass(true);
+    setShowAuthScreen(false);
+    setActiveView('home');
+    showCommandToast('Clean workspace built with Jarvis');
+  };
+
+  if (publicFormToken) {
+    return (
+      <PublicIntakeFormView
+        token={publicFormToken}
+        onExitToWorkspace={() => {
+          const url = new URL(window.location.href);
+          url.searchParams.delete('publicForm');
+          window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+          setPublicFormToken(null);
+          void handleSyncPublicFormSubmissions();
+        }}
+      />
+    );
+  }
+
+  if (publicBookingToken) {
+    return (
+      <PublicBookingPageView
+        token={publicBookingToken}
+        onExitToWorkspace={() => {
+          const url = new URL(window.location.href);
+          url.searchParams.delete('publicBooking');
+          window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+          setPublicBookingToken(null);
+          void handleSyncConfirmedBookings();
+        }}
+      />
+    );
+  }
+
   if (publicSnapshotParams) {
     return (
       <PublicSnapshotViewer
@@ -614,26 +1302,97 @@ export default function App() {
     );
   }
 
+  const handleSelectPersonaPreferences = (
+    nextPersonaId: WorkspacePersonaId,
+    createStarterProject = false
+  ) => {
+    const nextPrefs = applyPersonaSelection(nextPersonaId);
+    setPersonaPrefs(nextPrefs);
+
+    if (createStarterProject) {
+      const cfg = WORKSPACE_PERSONAS[nextPersonaId] ?? WORKSPACE_PERSONAS.business;
+      const starter = cfg.starterProject;
+      const ownerName = authUser?.displayName || engine.displayName || 'Ken';
+      const createdProjId = engine.createPage({
+        title: starter.title,
+        icon: starter.icon,
+        pageType: 'page',
+        objectType: 'project',
+        mcpExposed: true,
+        objectProperties: {
+          status: 'On Track',
+          owner: ownerName,
+          outcome: starter.outcome,
+          nextAction: starter.nextAction,
+          blockerSummary: '',
+        },
+        blocks: [
+          { type: 'callout', content: starter.outcome },
+          { type: 'heading2', content: 'Starter Tasks' },
+          ...starter.tasks.map((t) => ({
+            type: 'todo' as const,
+            content: t.title,
+            checked: false,
+          })),
+        ],
+      });
+      engine.updatePageMeta(createdProjId, { isPinnedProject: true });
+      setLastActiveProjectId(createdProjId);
+
+      const firstTask = starter.tasks[0];
+      if (firstTask) {
+        const todayKey = formatDateKeyLocal();
+        setTodayPlannerState((prev) =>
+          scheduleTaskIntoToday(prev, todayKey, {
+            taskId: null,
+            pageId: createdProjId,
+            projectId: createdProjId,
+            projectTitle: starter.title,
+            projectIcon: starter.icon,
+            title: firstTask.title,
+            durationMinutes: firstTask.durationMinutes,
+            priority: firstTask.priority,
+          })
+        );
+      }
+    }
+  };
+
   if (authLoaded && (showAuthScreen || (!authUser && !offlineBypass))) {
     return (
-      <AuthScreen
-        initialMode={accountCount === 0 ? 'register' : 'login'}
-        accountCount={accountCount}
-        darkMode={darkMode}
-        onAuthenticated={(user, token) => {
-          setAuthUser(user);
-          setAuthToken(token);
-          setAccountCount((c) => Math.max(c, 1));
-          setShowAuthScreen(false);
-          setOfflineBypass(false);
-          engine.setDisplayName(user.displayName);
-          showCommandToast(`Signed in as ${user.displayName}`);
-        }}
-        onContinueOffline={() => {
-          setOfflineBypass(true);
-          setShowAuthScreen(false);
-        }}
-      />
+      <>
+        <AuthScreen
+          initialMode={accountCount === 0 ? 'register' : 'login'}
+          accountCount={accountCount}
+          darkMode={darkMode}
+          selectedPersonaId={personaPrefs.personaId}
+          onSelectPersona={handleSelectPersonaPreferences}
+          onStartFreshWithJarvis={(pid) => {
+            setPersonaPrefs(applyPersonaSelection(pid));
+            setStartFreshModalOpen(true);
+          }}
+          onAuthenticated={(user, token) => {
+            setAuthUser(user);
+            setAuthToken(token);
+            setAccountCount((c) => Math.max(c, 1));
+            setShowAuthScreen(false);
+            setOfflineBypass(false);
+            engine.setDisplayName(user.displayName);
+            showCommandToast(`Signed in as ${user.displayName}`);
+          }}
+          onContinueOffline={() => {
+            setOfflineBypass(true);
+            setShowAuthScreen(false);
+          }}
+        />
+        <StartFreshJarvisModal
+          isOpen={startFreshModalOpen}
+          initialPersonaId={personaPrefs.personaId}
+          authToken={authToken}
+          onClose={() => setStartFreshModalOpen(false)}
+          onApplyPlan={handleApplyStartFreshPlan}
+        />
+      </>
     );
   }
 
@@ -993,152 +1752,546 @@ export default function App() {
     }
   };
 
+  const resolveConsentedPageTarget = (
+    pageId?: string,
+    titleQuery?: string,
+    includeTrashed = false
+  ): NotionPage | null => {
+    if (pageId && engine.workspace.pages[pageId]) {
+      const direct = engine.workspace.pages[pageId];
+      if (direct.mcpExposed !== false && (includeTrashed || !direct.isTrashed)) {
+        return direct;
+      }
+      return null;
+    }
+    const needle = (titleQuery || '').trim().toLowerCase();
+    if (needle) {
+      const match = Object.values(engine.workspace.pages).find(
+        (p) =>
+          p.mcpExposed !== false &&
+          (includeTrashed || !p.isTrashed) &&
+          p.title.toLowerCase().includes(needle)
+      );
+      if (match) return match;
+    }
+    if (activePage && activePage.mcpExposed !== false && (includeTrashed || !activePage.isTrashed)) {
+      return activePage;
+    }
+    return null;
+  };
+
   const handleExecuteJarvisClientActions = (actions: JarvisClientAction[]) => {
-      for (const action of actions) {
-        switch (action.type) {
-          case 'set_agent_identity': {
-            if (action.userName && action.userName.trim()) {
-              engine.setDisplayName(action.userName.trim());
-            }
-            const label = action.agentName
-              ? `Agent identity updated to ${action.agentName}`
-              : 'Voice profile updated';
-            showCommandToast(label);
-            break;
+    for (const action of actions) {
+      switch (action.type) {
+        case 'set_agent_identity': {
+          if (action.userName && action.userName.trim()) {
+            engine.setDisplayName(action.userName.trim());
           }
-          case 'open_project':
-          case 'open_page': {
-            let targetId = action.pageId ?? null;
-            if (!targetId || !engine.workspace.pages[targetId]) {
-              const needle = (action.title || '').trim().toLowerCase();
-              if (needle) {
-                const match = Object.values(engine.workspace.pages).find(
-                  (p) => !p.isTrashed && p.title.toLowerCase().includes(needle)
-                );
-                if (match) targetId = match.id;
-              }
-            }
-            if (targetId && engine.workspace.pages[targetId]) {
-              const targetPage = engine.workspace.pages[targetId];
-              navigateToPage(
-                targetId,
-                targetPage.objectType === 'project' ? targetId : undefined
-              );
-              showCommandToast(`Opened "${targetPage.title}"`);
-            }
-            break;
+          const label = action.agentName
+            ? `Agent identity updated to ${action.agentName}`
+            : 'Voice profile updated';
+          showCommandToast(label);
+          break;
+        }
+        case 'open_project':
+        case 'open_page': {
+          const targetPage = resolveConsentedPageTarget(action.pageId, action.title);
+          if (targetPage) {
+            navigateToPage(
+              targetPage.id,
+              targetPage.objectType === 'project' ? targetPage.id : undefined
+            );
+            showCommandToast(`Opened "${targetPage.title}"`);
           }
-          case 'navigate_view': {
-            if (action.view) {
-              navigateToView(action.view);
-              showCommandToast(`Switched to ${action.view}`);
+          break;
+        }
+        case 'navigate_view': {
+          if (action.view) {
+            if (action.view === 'library') {
+              setLibraryInitialTab('recents');
             }
-            break;
+            navigateToView(action.view as AppViewId);
+            showCommandToast(`Switched to ${action.view}`);
           }
-          case 'create_page': {
-            const title = (action.title || 'New Page').trim();
-            const parsedBlocks = action.initialMarkdown
-              ? markdownToBlocks(action.initialMarkdown, () => `${Date.now()}`).map(
-                  ({ id: _id, order: _order, hlc: _hlc, ...rest }) => rest
-                )
-              : undefined;
-            const createdId = engine.createPage({
-              title,
-              pageType: action.pageType ?? 'page',
-              parentId: action.parentId ?? null,
-              icon: action.pageType === 'database' ? '🗃️' : '📄',
-              blocks: parsedBlocks,
-              mcpExposed: true,
+          break;
+        }
+        case 'set_ui_preferences': {
+          const changes: string[] = [];
+          if (action.theme === 'day' && darkMode) {
+            handleToggleDarkMode();
+            changes.push('Daytime');
+          } else if (action.theme === 'night' && !darkMode) {
+            handleToggleDarkMode();
+            changes.push('Nighttime');
+          } else if (action.theme === 'toggle') {
+            handleToggleDarkMode();
+            changes.push(darkMode ? 'Daytime' : 'Nighttime');
+          }
+
+          if (action.aeroGlass === 'on' && !aeroGlassMode) {
+            handleToggleAeroGlass();
+            changes.push('Aero Glass on');
+          } else if (action.aeroGlass === 'off' && aeroGlassMode) {
+            handleToggleAeroGlass();
+            changes.push('Solid panels');
+          } else if (action.aeroGlass === 'toggle') {
+            handleToggleAeroGlass();
+            changes.push(aeroGlassMode ? 'Solid panels' : 'Aero Glass on');
+          }
+
+          if (action.sidebar === 'open') {
+            setSidebarOpen(true);
+            changes.push('Sidebar open');
+          } else if (action.sidebar === 'collapsed') {
+            setSidebarOpen(false);
+            changes.push('Sidebar collapsed');
+          } else if (action.sidebar === 'toggle') {
+            setSidebarOpen((v) => !v);
+            changes.push('Sidebar toggled');
+          }
+
+          if (action.editorMode === 'blocks' || action.editorMode === 'markdown') {
+            setEditorMode(action.editorMode);
+            changes.push(`Editor: ${action.editorMode}`);
+          }
+
+          if (
+            typeof action.fullWidth === 'boolean' &&
+            activePage &&
+            !activePage.isReadOnly &&
+            activePage.mcpExposed !== false
+          ) {
+            engine.updatePageMeta(activePage.id, {
+              style: { ...activePage.style, fullWidth: action.fullWidth },
             });
-            navigateToPage(createdId);
-            showCommandToast(`Created "${title}"`);
-            break;
+            changes.push(action.fullWidth ? 'Full width' : 'Standard width');
           }
-          case 'append_block': {
-            const targetId =
-              (action.pageId && engine.workspace.pages[action.pageId]
-                ? action.pageId
-                : activePage?.id) ?? null;
-            if (targetId && action.content) {
-              const targetPage = engine.workspace.pages[targetId];
-              const ordered = targetPage ? getOrderedBlocks(targetPage) : [];
-              const lastBlockId = ordered.length > 0 ? ordered[ordered.length - 1].id : null;
-              const blockTypeMap: Record<string, BlockType> = {
-                paragraph: 'paragraph',
-                todo: 'todo',
-                h2: 'heading2',
-                bullet: 'bulleted_list',
-                callout: 'callout',
-              };
-              const mappedType: BlockType =
-                (action.blockType && blockTypeMap[action.blockType]) || 'paragraph';
-              engine.addBlock(targetId, lastBlockId, {
-                type: mappedType,
-                content: action.content,
-                checked: mappedType === 'todo' ? false : undefined,
-              });
-              navigateToPage(targetId);
-              showCommandToast(`Added ${mappedType} to "${targetPage?.title || 'page'}"`);
+
+          if (action.splitPeek === 'close') {
+            setSplitPageId(null);
+            changes.push('Closed split peek');
+          } else if (action.splitPeek === 'open') {
+            const candidateSplitId = action.splitPageId || lastActiveDocId;
+            const splitTarget = candidateSplitId ? engine.workspace.pages[candidateSplitId] : null;
+            if (splitTarget && !splitTarget.isTrashed && splitTarget.mcpExposed !== false) {
+              setSplitPageId(splitTarget.id);
+              changes.push(`Split peek: ${splitTarget.title}`);
             }
-            break;
           }
-          case 'add_database_row': {
-            const candidateId =
-              (action.pageId && engine.workspace.pages[action.pageId]?.database
-                ? action.pageId
-                : activePage?.database
-                  ? activePage.id
-                  : Object.values(engine.workspace.pages).find((p) => !p.isTrashed && p.database)
-                      ?.id) ?? null;
-            if (candidateId) {
-              const dbPage = engine.workspace.pages[candidateId];
-              const db = dbPage?.database;
-              if (db) {
-                const initialProps: Record<string, PropertyValue> = {};
-                const titleProp = db.properties.find(
-                  (prop: DatabaseProperty) => prop.type === 'title'
-                );
-                if (titleProp && action.title) {
-                  initialProps[titleProp.id] = action.title;
-                }
-                const statusProp = db.properties.find(
-                  (prop: DatabaseProperty) => prop.type === 'status' || prop.type === 'select'
-                );
-                if (statusProp && action.status) {
-                  initialProps[statusProp.id] = action.status;
-                }
-                engine.addDatabaseRow(candidateId, initialProps);
-                navigateToPage(candidateId);
-                showCommandToast(`Added "${action.title || 'New Item'}" to ${dbPage.title}`);
+
+          if (changes.length > 0) {
+            showCommandToast(`Updated UI: ${changes.join(' · ')}`);
+          }
+          break;
+        }
+        case 'open_workspace_modal': {
+          if (action.modal === 'search') {
+            setSearchModalMode('search');
+            setSearchInitialTag(null);
+            setSearchOpen(true);
+          } else if (action.modal === 'help') {
+            setSearchModalMode('help');
+            setSearchInitialTag(null);
+            setSearchOpen(true);
+          } else if (action.modal === 'quick-capture') {
+            setCaptureOpen(true);
+          } else if (action.modal === 'quick-issue') {
+            setQuickIssueOpen(true);
+          } else if (action.modal === 'web-clipper') {
+            setWebClipperOpen(true);
+          } else if (action.modal === 'templates') {
+            setTemplatesOpen(true);
+          } else if (action.modal === 'import') {
+            setImportOpen(true);
+          } else if (action.modal === 'history') {
+            setHistoryOpen(true);
+          } else if (action.modal === 'comments') {
+            setCommentsDrawer({ open: true, blockId: null, quote: '' });
+          } else if (action.modal === 'updates') {
+            setUpdatesDrawerOpen(true);
+          }
+          if (action.modal) {
+            showCommandToast(`Opened ${action.modal}`);
+          }
+          break;
+        }
+        case 'create_project': {
+          const title = (action.title || 'New Active Project').trim();
+          const parsedBlocks = action.initialMarkdown
+            ? markdownToBlocks(action.initialMarkdown, () => `${Date.now()}`).map(
+                ({ id: _id, order: _order, hlc: _hlc, ...rest }) => rest
+              )
+            : [
+                { type: 'heading2' as const, content: 'Project Context & Working Docs' },
+                {
+                  type: 'paragraph' as const,
+                  content:
+                    action.outcome ||
+                    'Define the measurable outcome, key milestones, and working documents.',
+                },
+                ...(action.nextAction
+                  ? [{ type: 'todo' as const, content: action.nextAction, checked: false }]
+                  : []),
+              ];
+          const createdId = engine.createPage({
+            title,
+            icon: action.icon || '🚀',
+            pageType: 'page',
+            objectType: 'project',
+            objectProperties: {
+              status: action.status || 'On Track',
+              owner: action.owner || effectiveViewerName,
+              outcome:
+                action.outcome || 'Define the one-sentence measurable project outcome.',
+              nextAction:
+                action.nextAction || 'Capture the first concrete deliverable or milestone check.',
+            },
+            blocks: parsedBlocks,
+            mcpExposed: true,
+          });
+          navigateToPage(createdId, createdId);
+          showCommandToast(`Created project "${title}"`);
+          break;
+        }
+        case 'create_page': {
+          const title = (action.title || 'New Page').trim();
+          const parsedBlocks = action.initialMarkdown
+            ? markdownToBlocks(action.initialMarkdown, () => `${Date.now()}`).map(
+                ({ id: _id, order: _order, hlc: _hlc, ...rest }) => rest
+              )
+            : undefined;
+          const createdId = engine.createPage({
+            title,
+            pageType: action.pageType ?? 'page',
+            parentId: action.parentId ?? null,
+            icon: action.icon || (action.pageType === 'database' ? '🗃️' : '📄'),
+            blocks: parsedBlocks,
+            mcpExposed: true,
+          });
+          navigateToPage(createdId);
+          showCommandToast(`Created "${title}"`);
+          break;
+        }
+        case 'update_page_properties': {
+          const targetPage = resolveConsentedPageTarget(
+            action.pageId,
+            action.title,
+            Boolean(action.restoreFromTrash)
+          );
+          if (targetPage && !targetPage.isReadOnly) {
+            if (action.moveToTrash) {
+              engine.trashPage(targetPage.id);
+              showCommandToast(`Moved "${targetPage.title}" to Trash`);
+              break;
+            }
+            if (action.restoreFromTrash && targetPage.isTrashed) {
+              engine.restorePage(targetPage.id);
+              navigateToPage(targetPage.id);
+              showCommandToast(`Restored "${targetPage.title}"`);
+              break;
+            }
+            const nextObjProps: Record<string, PropertyValue> = {
+              ...(targetPage.objectProperties ?? {}),
+            };
+            let hasObjPropChange = false;
+            if (typeof action.status === 'string') {
+              nextObjProps.status = action.status;
+              hasObjPropChange = true;
+            }
+            if (typeof action.owner === 'string') {
+              nextObjProps.owner = action.owner;
+              hasObjPropChange = true;
+            }
+            if (typeof action.outcome === 'string') {
+              nextObjProps.outcome = action.outcome;
+              hasObjPropChange = true;
+            }
+            if (typeof action.nextAction === 'string') {
+              nextObjProps.nextAction = action.nextAction;
+              hasObjPropChange = true;
+            }
+            engine.updatePageMeta(targetPage.id, {
+              ...(action.title && action.pageId ? { title: action.title } : {}),
+              ...(action.icon ? { icon: action.icon } : {}),
+              ...(typeof action.favorite === 'boolean' ? { isFavorite: action.favorite } : {}),
+              ...(hasObjPropChange ? { objectProperties: nextObjProps } : {}),
+            });
+            showCommandToast(`Updated "${targetPage.title}"`);
+          }
+          break;
+        }
+        case 'append_block': {
+          const targetPage = resolveConsentedPageTarget(action.pageId, action.title);
+          if (targetPage && !targetPage.isReadOnly && (action.content || action.blockType === 'divider')) {
+            const ordered = getOrderedBlocks(targetPage);
+            const lastBlockId = ordered.length > 0 ? ordered[ordered.length - 1].id : null;
+            const blockTypeMap: Record<string, BlockType> = {
+              paragraph: 'paragraph',
+              todo: 'todo',
+              h1: 'heading1',
+              h2: 'heading2',
+              h3: 'heading3',
+              bullet: 'bulleted_list',
+              numbered: 'numbered_list',
+              quote: 'quote',
+              callout: 'callout',
+              code: 'code',
+              divider: 'divider',
+            };
+            const mappedType: BlockType =
+              (action.blockType && blockTypeMap[action.blockType]) || 'paragraph';
+            engine.addBlock(targetPage.id, lastBlockId, {
+              type: mappedType,
+              content: mappedType === 'divider' ? '' : action.content || '',
+              checked: mappedType === 'todo' ? false : undefined,
+            });
+            navigateToPage(targetPage.id);
+            showCommandToast(`Added ${mappedType} to "${targetPage.title}"`);
+          }
+          break;
+        }
+        case 'toggle_todo_item': {
+          const query = (action.todoQuery || '').trim().toLowerCase();
+          if (!query) break;
+          const preferredPage = resolveConsentedPageTarget(action.pageId, action.title);
+          const candidatePages = preferredPage
+            ? [
+                preferredPage,
+                ...Object.values(engine.workspace.pages).filter(
+                  (p) => !p.isTrashed && p.mcpExposed !== false && p.id !== preferredPage.id
+                ),
+              ]
+            : Object.values(engine.workspace.pages).filter(
+                (p) => !p.isTrashed && p.mcpExposed !== false
+              );
+          let matched = false;
+          for (const page of candidatePages) {
+            if (page.isReadOnly) continue;
+            const ordered = getOrderedBlocks(page);
+            const todoBlk = ordered.find(
+              (b) => b.type === 'todo' && b.content.toLowerCase().includes(query)
+            );
+            if (todoBlk) {
+              const nextChecked =
+                typeof action.checked === 'boolean' ? action.checked : !todoBlk.checked;
+              engine.updateBlock(page.id, todoBlk.id, { checked: nextChecked });
+              navigateToPage(page.id);
+              showCommandToast(
+                `${nextChecked ? 'Completed' : 'Reopened'} "${todoBlk.content.slice(0, 48)}"`
+              );
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) {
+            showCommandToast(`No matching to-do found for "${action.todoQuery}"`);
+          }
+          break;
+        }
+        case 'add_database_row': {
+          const candidateId =
+            (action.pageId &&
+            engine.workspace.pages[action.pageId]?.database &&
+            engine.workspace.pages[action.pageId]?.mcpExposed !== false
+              ? action.pageId
+              : activePage?.database && activePage.mcpExposed !== false
+                ? activePage.id
+                : Object.values(engine.workspace.pages).find(
+                    (p) => !p.isTrashed && p.mcpExposed !== false && p.database
+                  )?.id) ?? null;
+          if (candidateId) {
+            const dbPage = engine.workspace.pages[candidateId];
+            const db = dbPage?.database;
+            if (db && !dbPage.isReadOnly) {
+              const initialProps: Record<string, PropertyValue> = {};
+              const titleProp = db.properties.find(
+                (prop: DatabaseProperty) => prop.type === 'title'
+              );
+              if (titleProp && action.title) {
+                initialProps[titleProp.id] = action.title;
               }
+              const statusProp = db.properties.find(
+                (prop: DatabaseProperty) => prop.type === 'status' || prop.type === 'select'
+              );
+              if (statusProp && action.status) {
+                initialProps[statusProp.id] = action.status;
+              }
+              engine.addDatabaseRow(candidateId, initialProps);
+              navigateToPage(candidateId);
+              showCommandToast(`Added "${action.title || 'New Item'}" to ${dbPage.title}`);
             }
-            break;
           }
-          case 'switch_database_view': {
-            const dbPageId = activePage?.database
-              ? activePage.id
-              : Object.values(engine.workspace.pages).find((p) => !p.isTrashed && p.database)?.id ??
-                null;
-            if (dbPageId && action.layout) {
-              const dbPage = engine.workspace.pages[dbPageId];
-              const db = dbPage?.database;
-              const nextLayout = action.layout as DatabaseViewType;
-              if (db) {
-                const updatedSavedViews = db.savedViews?.map((sv) =>
-                  sv.id === db.activeViewId ? { ...sv, layout: nextLayout } : sv
+          break;
+        }
+        case 'update_database_row': {
+          const rowNeedle = (action.rowQuery || '').trim().toLowerCase();
+          if (!rowNeedle) break;
+          const dbPages =
+            action.pageId &&
+            engine.workspace.pages[action.pageId]?.database &&
+            engine.workspace.pages[action.pageId]?.mcpExposed !== false
+              ? [engine.workspace.pages[action.pageId]]
+              : Object.values(engine.workspace.pages).filter(
+                  (p) => !p.isTrashed && p.mcpExposed !== false && !p.isReadOnly && Boolean(p.database)
                 );
-                engine.updateDatabaseMeta(dbPageId, {
-                  defaultView: nextLayout,
-                  ...(updatedSavedViews ? { savedViews: updatedSavedViews } : {}),
+          for (const dbPage of dbPages) {
+            const db = dbPage.database;
+            if (!db) continue;
+            const titleProp = db.properties.find(
+              (prop: DatabaseProperty) => prop.type === 'title'
+            );
+            const statusProp = db.properties.find(
+              (prop: DatabaseProperty) => prop.type === 'status' || prop.type === 'select'
+            );
+            if (!titleProp) continue;
+            const rowMatch = Object.values(db.rows).find((r) => {
+              if (r.deleted) return false;
+              const rowTitle = String(r.properties[titleProp.id] ?? '').toLowerCase();
+              return rowTitle.includes(rowNeedle);
+            });
+            if (rowMatch) {
+              if (action.title) {
+                engine.updateDatabaseRow(dbPage.id, rowMatch.id, titleProp.id, action.title);
+              }
+              if (action.status && statusProp) {
+                engine.updateDatabaseRow(dbPage.id, rowMatch.id, statusProp.id, action.status);
+              }
+              setInboxRefreshTick((t) => t + 1);
+              navigateToPage(dbPage.id);
+              showCommandToast(`Updated database row in "${dbPage.title}"`);
+              break;
+            }
+          }
+          break;
+        }
+        case 'switch_database_view': {
+          const targetPage =
+            (action.pageId &&
+            engine.workspace.pages[action.pageId] &&
+            engine.workspace.pages[action.pageId].mcpExposed !== false
+              ? engine.workspace.pages[action.pageId]
+              : activePage && activePage.mcpExposed !== false
+                ? activePage
+                : Object.values(engine.workspace.pages).find(
+                    (p) => !p.isTrashed && p.mcpExposed !== false && p.database
+                  )) ?? null;
+          if (targetPage && typeof action.canvasMode === 'boolean' && !targetPage.isReadOnly) {
+            engine.setPageCanvasMode(targetPage.id, action.canvasMode ? 'canvas' : 'document');
+            navigateToPage(targetPage.id);
+            showCommandToast(
+              action.canvasMode ? 'Switched page to Spatial Canvas' : 'Switched page to Document mode'
+            );
+          }
+          if (targetPage?.database && action.layout && !targetPage.isReadOnly) {
+            const db = targetPage.database;
+            const nextLayout = action.layout as DatabaseViewType;
+            const updatedSavedViews = db.savedViews?.map((sv) =>
+              sv.id === db.activeViewId ? { ...sv, layout: nextLayout } : sv
+            );
+            engine.updateDatabaseMeta(targetPage.id, {
+              defaultView: nextLayout,
+              ...(updatedSavedViews ? { savedViews: updatedSavedViews } : {}),
+            });
+            navigateToPage(targetPage.id);
+            showCommandToast(`Switched database view to ${nextLayout}`);
+          }
+          break;
+        }
+        case 'quick_capture': {
+          if (action.content && action.content.trim()) {
+            engine.quickCaptureToInbox(
+              action.content.trim(),
+              action.captureMode ?? 'note',
+              action.destination ?? 'inbox'
+            );
+            showCommandToast('Captured to Inbox');
+          }
+          break;
+        }
+        case 'dispatch_agent_handoff': {
+          if (action.handoffTitle && action.handoffBody) {
+            const title = action.handoffTitle;
+            const bodyMarkdown = action.handoffBody;
+            const priority = action.priority ?? 'medium';
+            void (async () => {
+              try {
+                const chRes = await fetch('/api/agents/channels');
+                const chJson = chRes.ok ? await chRes.json() : null;
+                const channelId = chJson?.channels?.[0]?.id || 'ch_engineering';
+                await fetch('/api/agents/threads', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    channelId,
+                    title: title.slice(0, 160),
+                    kind: 'handoff',
+                    priority,
+                    fromAgent: jarvisRuntime.persona.agentName || 'Jarvis',
+                    toAgent: 'codex-swe',
+                    senderProvider: 'gemini',
+                    filePaths: [],
+                    bodyMarkdown,
+                  }),
                 });
-                navigateToPage(dbPageId);
-                showCommandToast(`Switched database view to ${nextLayout}`);
+                showCommandToast(`Dispatched "${title.slice(0, 40)}" to Agent Board`);
+              } catch {
+                showCommandToast('Could not reach Agent Board');
               }
-            }
-            break;
+            })();
           }
+          break;
+        }
+        case 'undo_redo_workspace': {
+          if (action.direction === 'redo') {
+            if (engine.redo()) showCommandToast('Redid workspace edit');
+          } else if (engine.undo()) {
+            showCommandToast('Undid last workspace edit');
+          }
+          break;
+        }
+        case 'schedule_today_block': {
+          const blockTitle = (action.title || '').trim();
+          if (!blockTitle) break;
+          const todayKey = formatDateKeyLocal();
+          const matchedTask = extractActionableWorkspaceTasks(engine.workspace.pages).find(
+            (t) =>
+              !t.completed &&
+              ((action.pageId && t.pageId === action.pageId) ||
+                t.title.toLowerCase().includes(blockTitle.toLowerCase()))
+          );
+          const preferredStart =
+            typeof action.startHour === 'number'
+              ? Math.round(action.startHour * 60)
+              : 9 * 60;
+          setTodayPlannerState((prev) =>
+            scheduleTaskIntoToday(prev, todayKey, {
+              taskId: matchedTask?.id ?? null,
+              pageId: matchedTask?.pageId ?? action.pageId ?? null,
+              blockId: matchedTask?.blockId,
+              rowId: matchedTask?.rowId,
+              statusPropId: matchedTask?.statusPropId,
+              doneStatusValue: matchedTask?.doneStatusValue,
+              projectId: matchedTask?.projectId ?? lastActiveProjectId,
+              projectTitle:
+                matchedTask?.projectTitle ??
+                (lastActiveProjectId && engine.workspace.pages[lastActiveProjectId]?.title) ??
+                'Workspace',
+              projectIcon:
+                matchedTask?.projectIcon ??
+                (lastActiveProjectId && engine.workspace.pages[lastActiveProjectId]?.icon) ??
+                '📁',
+              title: matchedTask?.title ?? blockTitle,
+              durationMinutes: action.durationMinutes ?? 60,
+              preferredStartMinutes: preferredStart,
+              priority: action.priority ?? matchedTask?.priority ?? 'medium',
+            })
+          );
+          navigateToView('home');
+          showCommandToast(`Scheduled "${(matchedTask?.title ?? blockTitle).slice(0, 42)}" on Today`);
+          break;
         }
       }
+    }
   };
   executeJarvisActionsRef.current = handleExecuteJarvisClientActions;
 
@@ -1170,6 +2323,82 @@ export default function App() {
     });
     navigateToPage(createdId);
     showCommandToast(`Created meeting note for "${event.title}"`);
+  };
+
+  const handleSaveSynthesizedMeeting = (payload: {
+    synthesis: MeetingSynthesisResult;
+    roughNotes: string;
+    transcript: string;
+    projectId: string | null;
+    selectedActions: MeetingActionItemDraft[];
+    scheduleSelectedIntoToday: boolean;
+  }) => {
+    const todayKey = formatDateKeyLocal();
+    const targetProject =
+      payload.projectId && engine.workspace.pages[payload.projectId]
+        ? engine.workspace.pages[payload.projectId]
+        : null;
+    const compiledBlocks = buildMeetingNoteBlocksFromSynthesis(
+      payload.synthesis,
+      payload.roughNotes,
+      payload.transcript
+    );
+    const attendeeStr = authUser?.displayName || effectiveViewerName || 'Ken';
+
+    const createdMeetingId = engine.createPage({
+      title: payload.synthesis.title,
+      icon: '🎙️',
+      parentId: targetProject?.id ?? null,
+      pageType: 'page',
+      objectType: 'meeting',
+      mcpExposed: true,
+      objectProperties: {
+        date: todayKey,
+        meeting_date: todayKey,
+        attendees: attendeeStr,
+        project_ref: targetProject?.title || 'Folio Workspace',
+      },
+      blocks: compiledBlocks,
+    });
+
+    if (targetProject && !targetProject.isReadOnly) {
+      const ordered = getOrderedBlocks(targetProject);
+      const afterId = ordered.length > 0 ? ordered[ordered.length - 1].id : null;
+      const actionSummary =
+        payload.selectedActions.length > 0
+          ? ` — ${payload.selectedActions.length} follow-up task${payload.selectedActions.length === 1 ? '' : 's'} tracked`
+          : '';
+      engine.addBlock(targetProject.id, afterId, {
+        type: 'bulleted_list',
+        content: `🎙️ [[${payload.synthesis.title}]] (${todayKey})${actionSummary}`,
+      });
+    }
+
+    if (payload.scheduleSelectedIntoToday && payload.selectedActions.length > 0) {
+      setTodayPlannerState((prev) => {
+        let next = prev;
+        for (const act of payload.selectedActions) {
+          next = scheduleTaskIntoToday(next, todayKey, {
+            taskId: null,
+            pageId: createdMeetingId,
+            projectId: targetProject?.id ?? lastActiveProjectId,
+            projectTitle: targetProject?.title || 'Meeting Follow-Ups',
+            projectIcon: targetProject?.icon || '🎙️',
+            title: act.title,
+            durationMinutes: act.durationMinutes,
+            priority: act.priority,
+          });
+        }
+        return next;
+      });
+    }
+
+    navigateToPage(createdMeetingId, targetProject?.id ?? undefined);
+    const taskSuffix =
+      payload.selectedActions.length > 0
+        ? ` & ${payload.selectedActions.length} follow-up task${payload.selectedActions.length === 1 ? '' : 's'}`
+        : '';
+    showCommandToast(`Saved "${payload.synthesis.title.slice(0, 38)}"${taskSuffix}`);
   };
 
   const effectiveViewerName =
@@ -1205,6 +2434,253 @@ export default function App() {
     engine.updatePageMeta(createdId, { isPinnedProject: true });
     navigateToPage(createdId, createdId);
     showCommandToast('Created new active project');
+  };
+
+  const handleScheduleTaskIntoToday = (
+    task: WorkspaceActionableTask,
+    durationMinutes: number
+  ) => {
+    const todayKey = formatDateKeyLocal();
+    setTodayPlannerState((prev) =>
+      scheduleTaskIntoToday(prev, todayKey, {
+        taskId: task.id,
+        pageId: task.pageId,
+        blockId: task.blockId,
+        rowId: task.rowId,
+        statusPropId: task.statusPropId,
+        doneStatusValue: task.doneStatusValue,
+        projectId: task.projectId,
+        projectTitle: task.projectTitle,
+        projectIcon: task.projectIcon,
+        title: task.title,
+        durationMinutes,
+        priority: task.priority,
+      })
+    );
+    showCommandToast(`Scheduled "${task.title.slice(0, 42)}" (${durationMinutes}m)`);
+  };
+
+  const handleAddCustomTodayBlock = (title: string, durationMinutes: number) => {
+    const todayKey = formatDateKeyLocal();
+    const activeProj =
+      (lastActiveProjectId && engine.workspace.pages[lastActiveProjectId]) || null;
+    setTodayPlannerState((prev) =>
+      scheduleTaskIntoToday(prev, todayKey, {
+        taskId: null,
+        pageId: activeProj?.id ?? null,
+        projectId: activeProj?.id ?? null,
+        projectTitle: activeProj?.title || 'Focus Block',
+        projectIcon: activeProj?.icon || '⏱️',
+        title,
+        durationMinutes,
+        priority: 'medium',
+      })
+    );
+    showCommandToast(`Blocked ${durationMinutes}m for "${title.slice(0, 42)}"`);
+  };
+
+  const handleToggleTodayBlockComplete = (
+    blk: TodayScheduledBlock,
+    nextCompleted: boolean
+  ) => {
+    setTodayPlannerState((prev) => {
+      const nextByDate: Record<string, TodayScheduledBlock[]> = { ...prev.blocksByDate };
+      const list = nextByDate[blk.dateKey] ?? [];
+      nextByDate[blk.dateKey] = list.map((item) =>
+        item.id === blk.id ? { ...item, completed: nextCompleted } : item
+      );
+      return { ...prev, blocksByDate: nextByDate };
+    });
+
+    if (blk.pageId && blk.blockId && engine.workspace.pages[blk.pageId]) {
+      engine.updateBlock(blk.pageId, blk.blockId, { checked: nextCompleted });
+    } else if (
+      blk.pageId &&
+      blk.rowId &&
+      blk.statusPropId &&
+      engine.workspace.pages[blk.pageId]?.database
+    ) {
+      engine.updateDatabaseRow(
+        blk.pageId,
+        blk.rowId,
+        blk.statusPropId,
+        nextCompleted ? blk.doneStatusValue || 'Done' : 'Todo'
+      );
+      setInboxRefreshTick((t) => t + 1);
+    }
+
+    showCommandToast(
+      nextCompleted
+        ? `Completed "${blk.title.slice(0, 38)}"`
+        : `Reopened "${blk.title.slice(0, 38)}"`
+    );
+  };
+
+  const handleAdjustTodayBlockTiming = (
+    blockId: string,
+    patch: { startMinutes?: number; durationMinutes?: number }
+  ) => {
+    setTodayPlannerState((prev) => {
+      const nextByDate: Record<string, TodayScheduledBlock[]> = {};
+      for (const [dateKey, list] of Object.entries(prev.blocksByDate)) {
+        nextByDate[dateKey] = list
+          .map((item) => (item.id === blockId ? { ...item, ...patch } : item))
+          .sort((a, b) => a.startMinutes - b.startMinutes);
+      }
+      return { ...prev, blocksByDate: nextByDate };
+    });
+  };
+
+  const handleRemoveTodayBlock = (blockId: string) => {
+    setTodayPlannerState((prev) => {
+      const nextByDate: Record<string, TodayScheduledBlock[]> = {};
+      for (const [dateKey, list] of Object.entries(prev.blocksByDate)) {
+        nextByDate[dateKey] = list.filter((item) => item.id !== blockId);
+      }
+      return { ...prev, blocksByDate: nextByDate };
+    });
+  };
+
+  const handleRolloverUnfinishedToday = (fromDateKey: string, toDateKey: string) => {
+    setTodayPlannerState((prev) => {
+      const { nextState, movedCount } = rolloverUnfinishedBlocks(prev, fromDateKey, toDateKey);
+      if (movedCount > 0) {
+        showCommandToast(`Rolled over ${movedCount} unfinished focus block(s) to tomorrow`);
+      }
+      return nextState;
+    });
+  };
+
+  const handleCycleTaskPriority = (task: WorkspaceActionableTask) => {
+    if (
+      task.sourceKind === 'database_row' &&
+      task.rowId &&
+      task.priorityPropId &&
+      engine.workspace.pages[task.pageId]?.database
+    ) {
+      const nextPrio = cycleLinearPriority(task.priority, 1);
+      const formatted = nextPrio.charAt(0).toUpperCase() + nextPrio.slice(1);
+      engine.updateDatabaseRow(task.pageId, task.rowId, task.priorityPropId, formatted);
+      showCommandToast(`Priority → ${formatted}`);
+    }
+  };
+
+  const handleCreateLinearQuickIssue = (issue: LinearQuickIssueDraft) => {
+    const projPage = engine.workspace.pages[issue.projectId];
+    if (!projPage || projPage.isTrashed) return;
+
+    const dbPage = Object.values(engine.workspace.pages).find(
+      (p) =>
+        !p.isTrashed &&
+        !p.isReadOnly &&
+        Boolean(p.database) &&
+        (p.id === projPage.id ||
+          resolveOwningProjectId(p.id, engine.workspace.pages) === projPage.id)
+    );
+
+    let createdTaskId: string | null = null;
+    let targetPageId = projPage.id;
+    let createdBlockId: string | undefined;
+    let createdRowId: string | undefined;
+    let statusPropId: string | undefined;
+    let doneStatusValue = 'Done';
+
+    if (dbPage?.database) {
+      targetPageId = dbPage.id;
+      const db = dbPage.database;
+      const titleProp = db.properties.find((prop) => prop.type === 'title');
+      const statusProp = db.properties.find(
+        (prop) => prop.type === 'status' || (prop.type === 'select' && /status|state/i.test(prop.name))
+      );
+      const priorityProp = db.properties.find(
+        (prop) => prop.type === 'select' && /priority|severity|urgency/i.test(prop.name)
+      );
+      const initialProps: Record<string, PropertyValue> = {};
+      if (titleProp) initialProps[titleProp.id] = issue.title;
+      if (statusProp) initialProps[statusProp.id] = issue.status;
+      if (priorityProp) {
+        initialProps[priorityProp.id] =
+          issue.priority.charAt(0).toUpperCase() + issue.priority.slice(1);
+      }
+      createdRowId = engine.addDatabaseRow(
+        dbPage.id,
+        initialProps,
+        issue.description
+          ? {
+              template: {
+                id: 'quick_issue_inline',
+                name: 'Issue Context',
+                icon: '🎯',
+                defaultProperties: {},
+                bodyMarkdown: issue.description,
+              },
+            }
+          : undefined
+      );
+      statusPropId = statusProp?.id;
+      doneStatusValue = statusProp?.statusGroups?.complete?.[0] ?? 'Done';
+      createdTaskId = `dbrow_${dbPage.id}_${createdRowId}`;
+      setInboxRefreshTick((t) => t + 1);
+    } else {
+      const ordered = getOrderedBlocks(projPage);
+      const afterId = ordered.length > 0 ? ordered[ordered.length - 1].id : null;
+      const prefix =
+        issue.priority === 'urgent' || issue.priority === 'high'
+          ? `[${issue.priority.toUpperCase()}] `
+          : '';
+      createdBlockId = engine.addBlock(projPage.id, afterId, {
+        type: 'todo',
+        content: `${prefix}${issue.title}${issue.description ? ` — ${issue.description}` : ''}`,
+        checked: issue.status === 'Done',
+      });
+      createdTaskId = `todo_${projPage.id}_${createdBlockId}`;
+    }
+
+    if (issue.scheduleToday && issue.status !== 'Done') {
+      const todayKey = formatDateKeyLocal();
+      setTodayPlannerState((prev) =>
+        scheduleTaskIntoToday(prev, todayKey, {
+          taskId: createdTaskId,
+          pageId: targetPageId,
+          blockId: createdBlockId,
+          rowId: createdRowId,
+          statusPropId,
+          doneStatusValue,
+          projectId: projPage.id,
+          projectTitle: projPage.title || 'Project',
+          projectIcon: projPage.icon || '📁',
+          title: issue.title,
+          durationMinutes: issue.todayDurationMinutes ?? 60,
+          priority: issue.priority,
+        })
+      );
+    }
+
+    setLastActiveProjectId(projPage.id);
+    showCommandToast(
+      issue.scheduleToday
+        ? `Created issue in "${projPage.title}" & scheduled Today`
+        : `Created issue in "${projPage.title}"`
+    );
+  };
+
+  const handleSaveClippedWebPage = (payload: ClippedArticlePayload) => {
+    const parsedBlocks = markdownToBlocks(payload.markdown, () => `${Date.now()}`).map(
+      ({ id: _id, order: _order, hlc: _hlc, ...rest }) => rest
+    );
+    const createdId = engine.createPage({
+      title: payload.title,
+      icon: '🌐',
+      parentId: payload.targetProjectId ?? null,
+      pageType: 'page',
+      mcpExposed: true,
+      blocks:
+        parsedBlocks.length > 0
+          ? parsedBlocks
+          : [{ type: 'paragraph', content: payload.markdown }],
+    });
+    navigateToPage(createdId, payload.targetProjectId ?? undefined);
+    showCommandToast(`Clipped "${payload.title.slice(0, 42)}" to Library (${payload.wordCount} words)`);
   };
 
   const handleCreateDecisionForProject = (projectId: string) => {
@@ -1591,6 +3067,18 @@ export default function App() {
         authUser={authUser}
         onOpenAuth={() => setShowAuthScreen(true)}
         onLogout={handleLogout}
+        personaPrefs={personaPrefs}
+        onChangePersona={(pid) => {
+          const next = applyPersonaSelection(pid);
+          setPersonaPrefs(next);
+          showCommandToast(`Switched workspace focus to ${WORKSPACE_PERSONAS[pid].label}`);
+        }}
+        onToggleDeveloperTools={(enabled) => {
+          setPersonaPrefs((prev) => ({ ...prev, developerToolsEnabled: enabled }));
+          showCommandToast(
+            enabled ? 'Enabled developer & engineering hubs' : 'Simplified sidebar for everyday focus'
+          );
+        }}
       />
 
       <div className="folio-aero-window relative z-10 flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -1707,7 +3195,8 @@ export default function App() {
         )}
 
         <div className="relative flex flex-1 min-h-0 overflow-hidden">
-          <main className="flex-1 min-w-0 overflow-y-auto">
+          <main className="flex-1 min-w-0 overflow-y-auto pb-20 md:pb-0">
+          <Suspense fallback={<ViewLoadingFallback />}>
           {activeView === 'home' ? (
             <HomeContinuityView
               pages={engine.workspace.pages}
@@ -1737,6 +3226,24 @@ export default function App() {
               onReviewProposal={handleReviewProposal}
               onRefreshProposals={refreshContinuityState}
               onOpenImport={() => setImportOpen(true)}
+              onOpenWeeklyReset={() => setWeeklyResetModalOpen(true)}
+              onOpenStartFreshWithJarvis={() => setStartFreshModalOpen(true)}
+              renderTodayPlanner={(allowedProjectIds) => (
+                <TodayTimeboxSection
+                  pages={engine.workspace.pages}
+                  allowedProjectIds={allowedProjectIds}
+                  plannerState={todayPlannerState}
+                  onScheduleTask={handleScheduleTaskIntoToday}
+                  onAddCustomBlock={handleAddCustomTodayBlock}
+                  onToggleBlockComplete={handleToggleTodayBlockComplete}
+                  onAdjustBlockTiming={handleAdjustTodayBlockTiming}
+                  onRemoveBlock={handleRemoveTodayBlock}
+                  onRolloverUnfinished={handleRolloverUnfinishedToday}
+                  onCycleTaskPriority={handleCycleTaskPriority}
+                  onOpenPage={(pageId, projectId) => navigateToPage(pageId, projectId)}
+                  onOpenQuickIssue={() => setQuickIssueOpen(true)}
+                />
+              )}
             />
           ) : activeView === 'library' ? (
             <LibraryView
@@ -1784,12 +3291,23 @@ export default function App() {
               onToggleSkillEnabled={(pageId, enabled) => {
                 engine.updatePageMeta(pageId, { skillEnabled: enabled });
               }}
+              onOpenWebClipper={() => setWebClipperOpen(true)}
             />
           ) : activeView === 'meetings' ? (
             <MeetingsCalendarView
               pages={engine.workspace.pages}
+              personaId={personaPrefs.personaId}
+              authToken={authToken}
+              hostName={effectiveViewerName}
+              blocksByDate={todayPlannerState.blocksByDate}
+              activeTab={meetingsActiveTab}
+              onChangeTab={setMeetingsActiveTab}
+              publishedBookingToken={publishedBookingToken}
+              onPublishedBookingTokenChange={setPublishedBookingToken}
+              onSyncConfirmedBookings={handleSyncConfirmedBookings}
               onOpenPage={(pageId) => navigateToPage(pageId)}
               onCreateMeetingNoteFromEvent={handleCreateMeetingNoteFromEvent}
+              onSaveSynthesizedMeeting={handleSaveSynthesizedMeeting}
             />
           ) : activeView === 'projects' ? (
             <ProjectsDirectoryView
@@ -2121,6 +3639,10 @@ export default function App() {
                   {activePage.database && (
                     <DatabaseView
                       database={activePage.database}
+                      databasePageId={activePage.id}
+                      pageTitle={activePage.title}
+                      authToken={authToken}
+                      onSyncPublicForms={handleSyncPublicFormSubmissions}
                       allPages={engine.workspace.pages}
                       readOnly={Boolean(activePage.isReadOnly)}
                       authorName={effectiveViewerName === 'Ken' ? 'Ken Smith' : effectiveViewerName}
@@ -2187,6 +3709,7 @@ export default function App() {
               </button>
             </div>
           )}
+          </Suspense>
           </main>
 
           {/* Global Side-by-Side Board / Page Peek (works alongside Library, Home, Projects, or Page) */}
@@ -2413,6 +3936,10 @@ export default function App() {
                     {renderedSplitPage.database && (
                       <DatabaseView
                         database={renderedSplitPage.database}
+                        databasePageId={renderedSplitPage.id}
+                        pageTitle={renderedSplitPage.title}
+                        authToken={authToken}
+                        onSyncPublicForms={handleSyncPublicFormSubmissions}
                         allPages={engine.workspace.pages}
                         readOnly={Boolean(renderedSplitPage.isReadOnly)}
                         authorName={effectiveViewerName === 'Ken' ? 'Ken Smith' : effectiveViewerName}
@@ -2515,17 +4042,21 @@ export default function App() {
         </div>
       </div>
 
-      <AiAssistPanel
-        isOpen={aiPanel.open}
-        initialTask={aiPanel.task}
-        sourceText={aiPanel.sourceText}
-        pageTitle={activePage?.title}
-        canReplaceBlock={Boolean(aiPanel.targetBlockId)}
-        onClose={() => setAiPanel((prev) => ({ ...prev, open: false }))}
-        onInsertBelow={handleInsertAiMarkdown}
-        onReplaceBlock={handleReplaceAiBlock}
-        onSendToAgentBoard={handleSendAiDraftToAgentBoard}
-      />
+      {aiPanel.open && (
+        <Suspense fallback={null}>
+          <AiAssistPanel
+            isOpen={aiPanel.open}
+            initialTask={aiPanel.task}
+            sourceText={aiPanel.sourceText}
+            pageTitle={activePage?.title}
+            canReplaceBlock={Boolean(aiPanel.targetBlockId)}
+            onClose={() => setAiPanel((prev) => ({ ...prev, open: false }))}
+            onInsertBelow={handleInsertAiMarkdown}
+            onReplaceBlock={handleReplaceAiBlock}
+            onSendToAgentBoard={handleSendAiDraftToAgentBoard}
+          />
+        </Suspense>
+      )}
 
       <QuickSearchModal
         isOpen={searchOpen}
@@ -2550,32 +4081,38 @@ export default function App() {
         onExecuteCommand={handleExecuteCommandAction}
       />
 
-      <NotionObsidianImportModal
-        isOpen={importOpen}
-        existingPages={engine.workspace.pages}
-        onClose={() => setImportOpen(false)}
-        onImportPages={(docs) => {
-          const ids = engine.importPagesBatch(docs);
-          setActiveView('page');
-          showCommandToast(`Imported ${ids.length} document${ids.length === 1 ? '' : 's'} into E2EE vault`);
-          return ids;
-        }}
-        onApplyMigrationPlan={async (report) => {
-          const res = await engine.applyProjectMigrationPlan(report);
-          if (res.pageIds[0]) {
-            engine.setActivePageId(res.pageIds[0]);
-          }
-          setActiveView('page');
-          const attachmentSuffix =
-            res.attachmentsSaved > 0 ? `, ${res.attachmentsSaved} verified attachments` : '';
-          showCommandToast(
-            `Imported ${report.projectName} (${res.pageIds.length} item${res.pageIds.length === 1 ? '' : 's'}${attachmentSuffix})`
-          );
-          return res;
-        }}
-      />
-
-
+      {importOpen && (
+        <Suspense fallback={null}>
+          <NotionObsidianImportModal
+            isOpen={importOpen}
+            existingPages={engine.workspace.pages}
+            onClose={() => setImportOpen(false)}
+            onImportPages={(docs) => {
+              const ids = engine.importPagesBatch(docs);
+              setActiveView('page');
+              showCommandToast(
+                `Imported ${ids.length} document${ids.length === 1 ? '' : 's'} into E2EE vault`
+              );
+              return ids;
+            }}
+            onApplyMigrationPlan={async (report) => {
+              const res = await engine.applyProjectMigrationPlan(report);
+              if (res.pageIds[0]) {
+                engine.setActivePageId(res.pageIds[0]);
+              }
+              setActiveView('page');
+              const attachmentSuffix =
+                res.attachmentsSaved > 0
+                  ? `, ${res.attachmentsSaved} verified attachments`
+                  : '';
+              showCommandToast(
+                `Imported ${report.projectName} (${res.pageIds.length} item${res.pageIds.length === 1 ? '' : 's'}${attachmentSuffix})`
+              );
+              return res;
+            }}
+          />
+        </Suspense>
+      )}
 
       <QuickCaptureModal
         isOpen={captureOpen}
@@ -2588,73 +4125,144 @@ export default function App() {
         onOpenInbox={(targetPageId) => navigateToPage(targetPageId)}
       />
 
-      <PublicPublishModal
-        isOpen={publishOpen}
-        page={activePage}
-        allPages={engine.workspace.pages}
-        onClose={() => setPublishOpen(false)}
-        onOpenPreviewHash={(fragment) => {
-          window.location.hash = fragment;
-          setPublicSnapshotParams(parsePublicSnapshotFragment(fragment));
-        }}
-      />
+      {quickIssueOpen && (
+        <Suspense fallback={null}>
+          <LinearQuickIssueModal
+            isOpen={quickIssueOpen}
+            projects={projectPagesList}
+            defaultProjectId={lastActiveProjectId}
+            onClose={() => setQuickIssueOpen(false)}
+            onCreateIssue={handleCreateLinearQuickIssue}
+          />
+        </Suspense>
+      )}
 
-      <TemplatesModal
-        isOpen={templatesOpen}
-        onClose={() => setTemplatesOpen(false)}
-        onSelectTemplate={(tpl) => {
-          engine.createFromTemplate(tpl);
-          setActiveView('page');
-        }}
-      />
+      {webClipperOpen && (
+        <Suspense fallback={null}>
+          <WebClipperModal
+            isOpen={webClipperOpen}
+            projects={projectPagesList}
+            defaultProjectId={lastActiveProjectId}
+            authToken={authToken}
+            onClose={() => setWebClipperOpen(false)}
+            onSaveClippedPage={handleSaveClippedWebPage}
+          />
+        </Suspense>
+      )}
 
-      <SettingsModal
-        isOpen={settingsModal.open}
-        initialTab={settingsModal.tab}
-        pages={engine.workspace.pages}
-        deviceId={engine.deviceId}
-        syncStatus={engine.syncStatus}
-        pendingCount={engine.pendingCount}
-        lastSyncMs={engine.lastSyncMs}
-        isOfflineSimulated={engine.isOfflineSimulated}
-        vaultState={engine.vaultState}
-        onClose={() => setSettingsModal((prev) => ({ ...prev, open: false }))}
-        onOpenWorkflowBuilder={() => {
-          setSettingsModal((prev) => ({ ...prev, open: false }));
-          setEnterpriseInitialTab('builder');
-          setActiveView('enterprise-hub');
-        }}
-        onForceSync={engine.forceSyncNow}
-        onToggleOffline={engine.toggleOfflineSimulation}
-        onSetPassphrase={engine.setVaultPassphrase}
-        onLockVault={engine.lockVault}
-        onImportRecoveryKey={engine.importRecoveryKeyAndSync}
-        onRotateVaultKey={engine.rotateVaultMasterKey}
-      />
+      {publishOpen && (
+        <Suspense fallback={null}>
+          <PublicPublishModal
+            isOpen={publishOpen}
+            page={activePage}
+            allPages={engine.workspace.pages}
+            onClose={() => setPublishOpen(false)}
+            onOpenPreviewHash={(fragment) => {
+              window.location.hash = fragment;
+              setPublicSnapshotParams(parsePublicSnapshotFragment(fragment));
+            }}
+          />
+        </Suspense>
+      )}
 
-      <PageHistoryModal
-        isOpen={historyOpen}
-        page={activePage}
-        authorName={engine.displayName}
-        onClose={() => setHistoryOpen(false)}
-        onSaveEncryptedSnapshot={engine.saveEncryptedPageSnapshot}
-        onDecryptSnapshot={engine.decryptPageSnapshot}
-        onRestoreFullPage={async (pageId, restoredPage) => {
-          await engine.restoreFullPageSnapshot(pageId, restoredPage);
-          showCommandToast(`Restored full page snapshot for "${restoredPage.title || activePage?.title || 'Untitled'}"`);
-        }}
-        onRestoreMarkdown={(md) => {
-          if (activePage) engine.replacePageBlocksFromMarkdown(activePage.id, md);
-        }}
-      />
+      {templatesOpen && (
+        <Suspense fallback={null}>
+          <TemplatesModal
+            isOpen={templatesOpen}
+            onClose={() => setTemplatesOpen(false)}
+            onSelectTemplate={(tpl) => {
+              engine.createFromTemplate(tpl);
+              setActiveView('page');
+            }}
+          />
+        </Suspense>
+      )}
 
-      <OnboardingWalkthroughModal
-        isOpen={onboardingOpen}
-        onClose={() => setOnboardingOpen(false)}
-        onNavigate={handleGuideNavigate}
-      />
+      {settingsModal.open && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            isOpen={settingsModal.open}
+            initialTab={settingsModal.tab}
+            pages={engine.workspace.pages}
+            deviceId={engine.deviceId}
+            syncStatus={engine.syncStatus}
+            pendingCount={engine.pendingCount}
+            lastSyncMs={engine.lastSyncMs}
+            isOfflineSimulated={engine.isOfflineSimulated}
+            vaultState={engine.vaultState}
+            onClose={() => setSettingsModal((prev) => ({ ...prev, open: false }))}
+            onOpenWorkflowBuilder={() => {
+              setSettingsModal((prev) => ({ ...prev, open: false }));
+              setEnterpriseInitialTab('builder');
+              setActiveView('enterprise-hub');
+            }}
+            onForceSync={engine.forceSyncNow}
+            onToggleOffline={engine.toggleOfflineSimulation}
+            onSetPassphrase={engine.setVaultPassphrase}
+            onLockVault={engine.lockVault}
+            onImportRecoveryKey={engine.importRecoveryKeyAndSync}
+            onRotateVaultKey={engine.rotateVaultMasterKey}
+          />
+        </Suspense>
+      )}
+
+      {historyOpen && (
+        <Suspense fallback={null}>
+          <PageHistoryModal
+            isOpen={historyOpen}
+            page={activePage}
+            authorName={engine.displayName}
+            onClose={() => setHistoryOpen(false)}
+            onSaveEncryptedSnapshot={engine.saveEncryptedPageSnapshot}
+            onDecryptSnapshot={engine.decryptPageSnapshot}
+            onRestoreFullPage={async (pageId, restoredPage) => {
+              await engine.restoreFullPageSnapshot(pageId, restoredPage);
+              showCommandToast(
+                `Restored full page snapshot for "${restoredPage.title || activePage?.title || 'Untitled'}"`
+              );
+            }}
+            onRestoreMarkdown={(md) => {
+              if (activePage) engine.replacePageBlocksFromMarkdown(activePage.id, md);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {onboardingOpen && (
+        <Suspense fallback={null}>
+          <OnboardingWalkthroughModal
+            isOpen={onboardingOpen}
+            onClose={() => setOnboardingOpen(false)}
+            onNavigate={handleGuideNavigate}
+          />
+        </Suspense>
+      )}
 
       <OfflineIndicator simulatedOffline={engine.isOfflineSimulated} />
+
+      <MobileBottomNav
+        activeView={activeView}
+        homeBadgeCount={pendingProposalsCount + openCommentThreads.length}
+        onSelectHome={() => navigateToView('home')}
+        onSelectProjects={() => navigateToView('projects')}
+        onOpenCommuteVoice={() => setCommuteVoiceOpen(true)}
+        onSelectMeetings={() => navigateToView('meetings')}
+        onSelectLibrary={() => {
+          setLibraryInitialTab('recents');
+          navigateToView('library');
+        }}
+      />
+
+      {commuteVoiceOpen && (
+        <Suspense fallback={null}>
+          <JarvisCommuteModal
+            isOpen={commuteVoiceOpen}
+            runtime={jarvisRuntime}
+            onClose={() => setCommuteVoiceOpen(false)}
+            onOpenFullWorkspaceScreen={() => navigateToView('jarvis-agent')}
+          />
+        </Suspense>
+      )}
 
       {shouldShowAmbientOrb(activeView) && (
         <JarvisFloatingOrb
@@ -2664,12 +4272,15 @@ export default function App() {
           liveConnected={jarvisRuntime.liveConnected}
           sendingTurn={jarvisRuntime.sendingTurn}
           errorBanner={jarvisRuntime.errorBanner}
+          ambientCommentBubble={jarvisRuntime.ambientCommentBubble}
           analyserRef={jarvisRuntime.analyserRef}
           onPrimaryOrbClick={jarvisRuntime.handleOrbPrimaryClick}
           onToggleLiveVoice={() => void jarvisRuntime.toggleLiveVoiceSession()}
           onOpenAgentScreen={() => navigateToView('jarvis-agent')}
+          onOpenCommuteMode={() => setCommuteVoiceOpen(true)}
           onQuickSendText={(text) => jarvisRuntime.submitMessageTurn(text, 'text')}
           onDismissError={() => jarvisRuntime.setErrorBanner(null)}
+          onDismissAmbientComment={jarvisRuntime.dismissAmbientComment}
         />
       )}
 
@@ -2684,6 +4295,130 @@ export default function App() {
           {commandToast}
         </div>
       )}
+
+      <StartFreshJarvisModal
+        isOpen={startFreshModalOpen}
+        initialPersonaId={personaPrefs.personaId}
+        authToken={authToken}
+        onClose={() => setStartFreshModalOpen(false)}
+        onApplyPlan={handleApplyStartFreshPlan}
+      />
+
+      <WeeklyResetCoachModal
+        isOpen={weeklyResetModalOpen}
+        todayKey={formatDateKeyLocal()}
+        blocksByDate={todayPlannerState.blocksByDate}
+        actionableTasks={extractActionableWorkspaceTasks(engine.workspace.pages)}
+        onClose={() => setWeeklyResetModalOpen(false)}
+        onSeedSampleRollover={() => {
+          const todayKey = formatDateKeyLocal();
+          setTodayPlannerState((prev) => {
+            const existing = prev.blocksByDate[todayKey] || [];
+            if (existing.some((b) => b.rolledOverCount >= 3 && !b.completed)) return prev;
+            const sampleRollover: TodayScheduledBlock = {
+              id: `rollover_demo_${Date.now()}`,
+              dateKey: todayKey,
+              taskId: null,
+              pageId: null,
+              projectId: null,
+              projectTitle: 'Operations',
+              projectIcon: '📋',
+              title: 'Reconcile Q3 vendor receipts & send summary',
+              startMinutes: 15 * 60,
+              durationMinutes: 90,
+              priority: 'medium',
+              completed: false,
+              rolledOverCount: 3,
+            };
+            return {
+              ...prev,
+              blocksByDate: {
+                ...prev.blocksByDate,
+                [todayKey]: [...existing, sampleRollover],
+              },
+            };
+          });
+        }}
+        onCompleteReset={({
+          mondayDateKey,
+          triagedBlocksById,
+          triageDecisions,
+          mondayPriorities,
+          completedTitles,
+        }) => {
+          const noteBlocks = buildWeeklyResetNoteBlocks({
+            weekLabel: `Week ending ${formatDateKeyLocal()}`,
+            completedTitles,
+            triageDecisions,
+            mondayPriorities,
+          });
+          const resetPageId = engine.createPage({
+            title: `Weekly Reset — ${formatDateKeyLocal()}`,
+            icon: '🌿',
+            pageType: 'page',
+            blocks: noteBlocks.map((b) => ({
+              type: b.type,
+              content: b.content,
+              checked: b.checked,
+              icon: b.icon,
+              bgColor: b.bgColor,
+            })),
+          });
+
+          setTodayPlannerState((prev) => {
+            const nextByDate: Record<string, TodayScheduledBlock[]> = {};
+            const movedToMonday: TodayScheduledBlock[] = [];
+
+            for (const [dKey, list] of Object.entries(prev.blocksByDate)) {
+              const kept: TodayScheduledBlock[] = [];
+              for (const blk of list) {
+                if (Object.prototype.hasOwnProperty.call(triagedBlocksById, blk.id)) {
+                  const replacement = triagedBlocksById[blk.id];
+                  if (replacement) {
+                    movedToMonday.push(replacement);
+                  }
+                } else {
+                  kept.push(blk);
+                }
+              }
+              nextByDate[dKey] = kept;
+            }
+
+            const existingMonday = nextByDate[mondayDateKey] || [];
+            const priorityBlocks: TodayScheduledBlock[] = mondayPriorities
+              .slice(0, 3)
+              .map((goal, idx) => ({
+                id: `mon_top_${Date.now()}_${idx}`,
+                dateKey: mondayDateKey,
+                taskId: null,
+                pageId: resetPageId,
+                projectId: null,
+                projectTitle: 'Monday Top 3',
+                projectIcon: '🌿',
+                title: goal,
+                startMinutes: 9 * 60 + 30 + idx * 90,
+                durationMinutes: 60,
+                priority: idx === 0 ? 'high' : 'medium',
+                completed: false,
+                rolledOverCount: 0,
+              }));
+
+            nextByDate[mondayDateKey] = [
+              ...existingMonday,
+              ...movedToMonday,
+              ...priorityBlocks,
+            ].sort((a, b) => a.startMinutes - b.startMinutes);
+
+            return {
+              ...prev,
+              blocksByDate: nextByDate,
+            };
+          });
+
+          navigateToPage(resetPageId);
+          showCommandToast(`Monday Top 3 locked (${mondayDateKey}) & Weekly Reset saved`);
+        }}
+      />
 
       <DayNightTransitionVeil state={dayNightTransition} />
       </div>

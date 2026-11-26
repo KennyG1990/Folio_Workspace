@@ -9,7 +9,7 @@ import type { EnterpriseSecurityStatus } from '../types/notion';
 export const ACTIVE_SECURITY_HEADERS = [
   'X-Content-Type-Options: nosniff',
   'Referrer-Policy: strict-origin-when-cross-origin',
-  'Permissions-Policy: camera=(), microphone=(), geolocation=()',
+  'Permissions-Policy: camera=(self), microphone=(self), display-capture=(self), geolocation=()',
   'Cross-Origin-Opener-Policy: same-origin-allow-popups',
   'X-DNS-Prefetch-Control: off',
   'Cache-Control: no-store (API routes)',
@@ -22,7 +22,10 @@ export function applyEnterpriseSecurityHeaders(
 ): void {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader(
+    'Permissions-Policy',
+    'camera=(self), microphone=(self), display-capture=(self), geolocation=()'
+  );
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
   res.setHeader('X-DNS-Prefetch-Control', 'off');
   if (req.secure || req.headers['x-forwarded-proto'] === 'https') {

@@ -25,18 +25,59 @@ import {
 } from '../lib/googleCalendar';
 import { formatCompactSidebarEvents, type SidebarCalendarEvent } from '../lib/notionOverhaul';
 import { GoogleSignInButton } from './GoogleSignInButton';
+import { LiveMeetingListenerPanel } from './LiveMeetingListenerPanel';
+import { BookingLinkStudioPanel } from './PublicFormAndBookingViews';
+import type { TodayScheduledBlock } from '../lib/todayAndLinearEngine';
+import type {
+  MeetingActionItemDraft,
+  MeetingSynthesisResult,
+  WorkspacePersonaId,
+} from '../lib/meetingAndPersonaEngine';
 
 interface MeetingsCalendarViewProps {
   pages: Record<string, NotionPage>;
+  personaId?: WorkspacePersonaId;
+  authToken?: string | null;
+  hostName?: string;
+  blocksByDate?: Record<string, TodayScheduledBlock[]>;
+  activeTab?: 'meetings' | 'booking';
+  onChangeTab?: (tab: 'meetings' | 'booking') => void;
+  publishedBookingToken?: string | null;
+  onPublishedBookingTokenChange?: (token: string | null) => void;
+  onSyncConfirmedBookings?: () => Promise<number>;
   onOpenPage: (pageId: string) => void;
   onCreateMeetingNoteFromEvent: (event: SidebarCalendarEvent) => void;
+  onSaveSynthesizedMeeting?: (payload: {
+    synthesis: MeetingSynthesisResult;
+    roughNotes: string;
+    transcript: string;
+    projectId: string | null;
+    selectedActions: MeetingActionItemDraft[];
+    scheduleSelectedIntoToday: boolean;
+  }) => void;
 }
 
 export function MeetingsCalendarView({
   pages,
+  personaId = 'business',
+  authToken = null,
+  hostName = 'Ken',
+  blocksByDate = {},
+  activeTab: controlledActiveTab,
+  onChangeTab,
+  publishedBookingToken,
+  onPublishedBookingTokenChange,
+  onSyncConfirmedBookings,
   onOpenPage,
   onCreateMeetingNoteFromEvent,
+  onSaveSynthesizedMeeting,
 }: MeetingsCalendarViewProps) {
+  const [localActiveTab, setLocalActiveTab] = useState<'meetings' | 'booking'>('meetings');
+  const activeTab = controlledActiveTab ?? localActiveTab;
+  const setActiveTab = (tab: 'meetings' | 'booking') => {
+    setLocalActiveTab(tab);
+    onChangeTab?.(tab);
+  };
   const [needsAuth, setNeedsAuth] = useState<boolean>(true);
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [userEmail, setUserEmail] = useState<string | null>(null);
@@ -227,7 +268,7 @@ export function MeetingsCalendarView({
             Meetings &amp; Calendar
           </h1>
           <p className="mt-1 text-[13px] text-[#787774] dark:text-[#9B9A97]">
-            Upcoming Google Calendar schedule paired with local E2EE meeting notes.
+            Live call listener, instant action-item extractor, and upcoming Google Calendar schedule.
           </p>
         </div>
 
@@ -270,6 +311,34 @@ export function MeetingsCalendarView({
             />
           )}
         </div>
+      </div>
+
+      {/* Segmented switcher: Live Listener & Schedule vs Shareable Booking Link */}
+      <div className="mt-4 inline-flex items-center gap-1 rounded-xl bg-[#F5F5F3] p-1 dark:bg-[#252524]">
+        <button
+          type="button"
+          data-testid="meetings-tab-listener"
+          onClick={() => setActiveTab('meetings')}
+          className={`h-8 rounded-lg px-3.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+            activeTab === 'meetings'
+              ? 'bg-white text-[#2C2B28] shadow-2xs dark:bg-[#191919] dark:text-[#F1F1EF]'
+              : 'text-[#757470] hover:text-[#2C2B28] dark:text-[#9B9A97] dark:hover:text-white'
+          }`}
+        >
+          Meetings &amp; Live Listener
+        </button>
+        <button
+          type="button"
+          data-testid="meetings-tab-booking"
+          onClick={() => setActiveTab('booking')}
+          className={`h-8 rounded-lg px-3.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+            activeTab === 'booking'
+              ? 'bg-white text-[#2C2B28] shadow-2xs dark:bg-[#191919] dark:text-[#F1F1EF]'
+              : 'text-[#757470] hover:text-[#2C2B28] dark:text-[#9B9A97] dark:hover:text-white'
+          }`}
+        >
+          Shareable Booking Link
+        </button>
       </div>
 
       {errorMsg && (
@@ -367,8 +436,34 @@ export function MeetingsCalendarView({
         </form>
       )}
 
+      {activeTab === 'booking' && (
+        <BookingLinkStudioPanel
+          hostName={hostName}
+          blocksByDate={blocksByDate}
+          calendarEvents={events.map((ev) => ({
+            id: ev.id,
+            title: ev.title,
+            startIso: ev.startIso,
+            endIso: ev.endIso,
+          }))}
+          authToken={authToken}
+          publishedToken={publishedBookingToken}
+          onPublishedTokenChange={onPublishedBookingTokenChange}
+          onSyncConfirmedBookings={onSyncConfirmedBookings}
+        />
+      )}
+
+      {activeTab === 'meetings' && onSaveSynthesizedMeeting && (
+        <LiveMeetingListenerPanel
+          pages={pages}
+          personaId={personaId}
+          authToken={authToken}
+          onSaveSynthesizedMeeting={onSaveSynthesizedMeeting}
+        />
+      )}
+
       {/* Upcoming Google Calendar Section */}
-      <section className="mt-6">
+      <section className="mt-7">
         <div className="mb-2.5 flex items-center justify-between">
           <h2 className="text-[12px] font-semibold text-[#787774] dark:text-[#9B9A97]">
             Upcoming Google Calendar Events {userEmail ? `· ${userEmail}` : ''}

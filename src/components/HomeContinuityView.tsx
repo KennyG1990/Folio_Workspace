@@ -65,6 +65,9 @@ interface HomeContinuityViewProps {
   unreadMentions?: WorkspaceNotificationRecord[];
   onOpenCommentsOnPage?: (pageId: string, projectId?: string | null) => void;
   onOpenImport?: () => void;
+  onOpenWeeklyReset?: () => void;
+  onOpenStartFreshWithJarvis?: () => void;
+  renderTodayPlanner?: (allowedProjectIds: Set<string> | null) => React.ReactNode;
 }
 
 interface PersistedHomeTriageState {
@@ -130,6 +133,9 @@ export function HomeContinuityView({
   unreadMentions = [],
   onOpenCommentsOnPage,
   onOpenImport,
+  onOpenWeeklyReset,
+  onOpenStartFreshWithJarvis,
+  renderTodayPlanner,
 }: HomeContinuityViewProps) {
   const [triage, setTriage] = useState<PersistedHomeTriageState>(() => loadHomeTriageState());
   const [scopeProjectId, setScopeProjectId] = useState<string>('all');
@@ -392,24 +398,24 @@ export function HomeContinuityView({
       className="mx-auto w-full max-w-[900px] px-5 py-9 sm:px-10 sm:py-12"
     >
       {/* Friendly Greeting & Grouped Scope Controls */}
-      <div className="flex flex-col gap-3.5 pb-8 sm:flex-row sm:items-end sm:justify-between">
-        <div className="min-w-0">
+      <div className="flex flex-col gap-4 pb-8">
+        <div className="max-w-2xl">
           <h1 className="text-[26px] font-bold tracking-[-0.025em] text-[#2C2B28] sm:text-[30px] dark:text-[#F1F1EF]">
             Good evening, {firstName}
           </h1>
-          <p className="mt-1 text-[13.5px] text-[#757470] dark:text-[#9B9A97]">
+          <p className="mt-1 text-[13.5px] leading-relaxed text-[#757470] dark:text-[#9B9A97]">
             Pick up right where you left off across your active projects, pages, and reviews.
           </p>
         </div>
 
-        <div className="inline-flex flex-wrap items-center gap-1.5 rounded-xl bg-[#F6F6F4] p-1 shrink-0 dark:bg-[#222222]">
-          {allProjects.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {allProjects.length > 0 ? (
             <select
               aria-label="Filter Home by accessible project scope"
               data-testid="home-project-scope-select"
               value={scopeProjectId}
               onChange={(e) => setScopeProjectId(e.target.value)}
-              className="h-8 max-w-[215px] truncate rounded-lg bg-white px-2.5 text-[12px] font-medium text-[#37352F] shadow-2xs outline-none transition-colors hover:bg-white/90 focus:ring-2 focus:ring-[#2383E2]/35 dark:bg-[#2B2B2B] dark:text-[#EAE9E5]"
+              className="h-8 max-w-[240px] truncate rounded-lg border border-black/[0.08] bg-white px-2.5 text-[12px] font-medium text-[#37352F] outline-none transition-colors hover:bg-white/90 focus:ring-2 focus:ring-[#2383E2]/35 dark:border-white/[0.1] dark:bg-[#242423] dark:text-[#EAE9E5]"
             >
               <option value="all" className="bg-white dark:bg-[#222222]">
                 All projects ({allProjects.length})
@@ -420,29 +426,57 @@ export function HomeContinuityView({
                 </option>
               ))}
             </select>
+          ) : (
+            <div />
           )}
 
-          {onOpenImport && (
+          <div className="inline-flex flex-wrap items-center gap-1.5 rounded-xl bg-[#F6F6F4] p-1 dark:bg-[#222222]">
+            {onOpenWeeklyReset && (
+              <button
+                type="button"
+                data-testid="home-weekly-reset-btn"
+                onClick={onOpenWeeklyReset}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[12px] font-medium text-[#5A5852] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#2C2B28] dark:text-[#C8C7C3] dark:hover:bg-white/[0.07] dark:hover:text-[#F1F1EF]"
+              >
+                <RotateCcw className="h-3.5 w-3.5 opacity-80" />
+                Weekly Reset
+              </button>
+            )}
+
+            {onOpenStartFreshWithJarvis && (
+              <button
+                type="button"
+                data-testid="home-start-fresh-jarvis-btn"
+                onClick={onOpenStartFreshWithJarvis}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[12px] font-medium text-[#0F7B6C] whitespace-nowrap shrink-0 transition-colors hover:bg-[#0F7B6C]/[0.08] dark:text-[#4DAB9A]"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                Start Fresh
+              </button>
+            )}
+
+            {onOpenImport && (
+              <button
+                type="button"
+                data-testid="home-import-notion-btn"
+                onClick={onOpenImport}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[12px] font-medium text-[#5A5852] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#2C2B28] dark:text-[#C8C7C3] dark:hover:bg-white/[0.07] dark:hover:text-[#F1F1EF]"
+              >
+                <Upload className="h-3.5 w-3.5 opacity-80" />
+                Import from Notion
+              </button>
+            )}
+
             <button
               type="button"
-              data-testid="home-import-notion-btn"
-              onClick={onOpenImport}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[12px] font-medium text-[#5A5852] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#2C2B28] dark:text-[#C8C7C3] dark:hover:bg-white/[0.07] dark:hover:text-[#F1F1EF]"
+              data-testid="home-create-project-btn"
+              onClick={onCreateProject}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[12px] font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] dark:text-[#EAE9E5] dark:hover:bg-white/[0.07]"
             >
-              <Upload className="h-3.5 w-3.5 opacity-80" />
-              Import from Notion
+              <Plus className="h-3.5 w-3.5" />
+              New project
             </button>
-          )}
-
-          <button
-            type="button"
-            data-testid="home-create-project-btn"
-            onClick={onCreateProject}
-            className="inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[12px] font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] dark:text-[#EAE9E5] dark:hover:bg-white/[0.07]"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            New project
-          </button>
+          </div>
         </div>
       </div>
 
@@ -460,6 +494,17 @@ export function HomeContinuityView({
               Projects keep accountable owners, verified milestone proof, decisions, and reviewable proposals together in one calm place.
             </p>
             <div className="mt-5 flex flex-wrap items-center gap-2.5">
+              {onOpenStartFreshWithJarvis && (
+                <button
+                  type="button"
+                  data-testid="empty-start-fresh-jarvis-btn"
+                  onClick={onOpenStartFreshWithJarvis}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-[#0F7B6C] px-4 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#0B6256]"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Start Fresh with Jarvis (30s)
+                </button>
+              )}
               <button
                 type="button"
                 data-testid="empty-create-project-btn"
@@ -494,6 +539,8 @@ export function HomeContinuityView({
         </section>
       ) : (
         <div className="space-y-9">
+          {renderTodayPlanner ? renderTodayPlanner(allowedProjectIds) : null}
+
           {/* Jump back in (Soft Hero Resume Island + Recent Pages Strip) */}
           {model.resume && (
             <section aria-labelledby="home-resume-heading" data-testid="home-resume-section">
