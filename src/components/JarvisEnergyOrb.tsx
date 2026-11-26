@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Maximize2, Radio, Send, X } from 'lucide-react';
+import { Headphones, Maximize2, Radio, Send, X } from 'lucide-react';
 import {
   buildInnerCoreSpherePoints,
   computeOrbMotionParams,
@@ -362,7 +362,15 @@ export function JarvisEnergyOrbCanvas({
       }
 
       if (!prefersReducedMotion) {
-        const delayMs = currentMode === 'idle' ? 50 : 28;
+        const isSoftwareRenderer =
+          typeof navigator !== 'undefined' && Boolean(navigator.webdriver);
+        const delayMs = document.hidden
+          ? 600
+          : currentMode === 'idle'
+            ? isSoftwareRenderer
+              ? 320
+              : 55
+            : 28;
         timerId = window.setTimeout(() => renderFrame(performance.now()), delayMs);
       }
     };
@@ -384,7 +392,7 @@ export function JarvisEnergyOrbCanvas({
       data-orb-mode={mode}
       aria-label={ariaLabel}
       style={{ width: `${size}px`, height: `${size}px` }}
-      className="pointer-events-none block select-none"
+      className="pointer-events-none block contain-strict transform-gpu select-none"
     />
   );
 }
@@ -395,21 +403,24 @@ interface JarvisFloatingOrbProps {
   isRecordingStt: boolean;
   liveConnected: boolean;
   sendingTurn: boolean;
+  ambientCommentBubble: string | null;
   errorBanner: string | null;
   analyserRef: React.MutableRefObject<AnalyserNode | null>;
   onPrimaryOrbClick: () => void;
   onToggleLiveVoice: () => void;
   onOpenAgentScreen: () => void;
+  onOpenCommuteMode?: () => void;
   onQuickSendText: (text: string) => Promise<boolean>;
+  onDismissAmbientComment: () => void;
   onDismissError: () => void;
 }
 
 /**
  * Frameless Zero-UI Floating Holographic Energy Orb for Projects, Home, and Page views.
  * - At rest: zero cards, zero borders, zero text—only the animated cyan holographic orb.
+ * - When Jarvis notices a live UI change (e.g. Daytime/Nighttime or Aero Glass), he speaks and
+ *   briefly floats a whisper-light caption above the orb (`jarvis-ambient-comment`).
  * - Click the orb directly to speak naturally (or tap while speaking to interrupt).
- * - Hover/focus reveals ultra-discreet micro-controls (Live Voice, Quick Prompt, Open Agent Screen)
- *   so keyboard/no-mic users also have seamless access without cluttering the screen.
  */
 export function JarvisFloatingOrb({
   agentName,
@@ -417,12 +428,15 @@ export function JarvisFloatingOrb({
   isRecordingStt,
   liveConnected,
   sendingTurn,
+  ambientCommentBubble,
   errorBanner,
   analyserRef,
   onPrimaryOrbClick,
   onToggleLiveVoice,
   onOpenAgentScreen,
+  onOpenCommuteMode,
   onQuickSendText,
+  onDismissAmbientComment,
   onDismissError,
 }: JarvisFloatingOrbProps) {
   const [quickPromptOpen, setQuickPromptOpen] = useState(false);
@@ -441,8 +455,27 @@ export function JarvisFloatingOrb({
     <div
       data-testid="jarvis-floating-orb-root"
       data-orb-mode={mode}
-      className="group fixed right-5 bottom-5 z-40 flex flex-col items-end gap-2"
+      className="group fixed right-5 bottom-5 z-40 hidden flex-col items-end gap-2 md:flex"
     >
+      {ambientCommentBubble && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="jarvis-ambient-comment"
+          className="flex max-w-[276px] items-start gap-2 rounded-2xl border border-teal-400/25 bg-[#071518]/90 px-3.5 py-2 text-[12px] leading-snug text-teal-50 shadow-xl backdrop-blur-xl"
+        >
+          <span className="flex-1">{ambientCommentBubble}</span>
+          <button
+            type="button"
+            onClick={onDismissAmbientComment}
+            aria-label="Dismiss agent comment"
+            className="mt-0.5 text-teal-200/70 transition-colors hover:text-white"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Only shown if user explicitly opens quick text fallback or a mic permission error occurs */}
       {errorBanner && (
         <div
@@ -529,6 +562,19 @@ export function JarvisFloatingOrb({
           >
             <Send className="h-3.5 w-3.5" />
           </button>
+
+          {onOpenCommuteMode && (
+            <button
+              type="button"
+              data-testid="jarvis-orb-commute-btn"
+              onClick={onOpenCommuteMode}
+              aria-label={`Open ${agentName} hands-free voice mode`}
+              title="Hands-free voice mode"
+              className="flex h-8 w-8 items-center justify-center rounded-full border border-white/12 bg-[#081518]/80 text-teal-200/80 backdrop-blur-md transition-colors hover:border-teal-400/40 hover:text-white"
+            >
+              <Headphones className="h-3.5 w-3.5" />
+            </button>
+          )}
 
           <button
             type="button"

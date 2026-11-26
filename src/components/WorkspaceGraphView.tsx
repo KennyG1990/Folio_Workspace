@@ -311,7 +311,7 @@ export function WorkspaceGraphView({
         })
     );
 
-    simulation.on('tick', () => {
+    const applyPositions = () => {
       linkSelection
         .attr('x1', (d) => ((d.source as SimNode).x ?? 0))
         .attr('y1', (d) => ((d.source as SimNode).y ?? 0))
@@ -319,6 +319,21 @@ export function WorkspaceGraphView({
         .attr('y2', (d) => ((d.target as SimNode).y ?? 0));
 
       nodeSelection.attr('transform', (d) => `translate(${d.x ?? 0},${d.y ?? 0})`);
+    };
+
+    // Pre-settle initial layout synchronously so first paint is balanced and idle CPU is 0%
+    simulation.alphaDecay(0.065).alphaMin(0.02);
+    simulation.stop();
+    for (let i = 0; i < 65; i += 1) {
+      simulation.tick();
+    }
+    applyPositions();
+
+    simulation.on('tick', () => {
+      applyPositions();
+      if (simulation.alpha() <= 0.025) {
+        simulation.stop();
+      }
     });
 
     return () => {

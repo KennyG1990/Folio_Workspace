@@ -207,6 +207,69 @@ export async function loginUserAccount(
   };
 }
 
+export async function loginOrRegisterGoogleAccount(
+  prisma: PrismaClient,
+  input: {
+    email: string;
+    displayName: string;
+    userAgent?: string;
+  }
+): Promise<
+  | { ok: true; user: AuthUserProfile; sessionToken: string; expiresAt: string }
+  | { ok: false; status: number; error: string }
+> {
+  const email = normalizeEmail(input.email || '');
+  if (!email || !email.includes('@')) {
+    return { ok: false, status: 400, error: 'Google account did not provide a valid email address.' };
+  }
+  const cleanName = sanitizeDisplayName(input.displayName || email.split('@')[0] || 'Workspace User');
+  const displayName = cleanName.length >= 2 ? cleanName : 'Workspace User';
+  const now = new Date();
+
+  const existing = await prisma.userAccount.findUnique({
+    where: { email },
+  });
+
+  if (existing) {
+    const updated = await prisma.userAccount.update({
+      where: { id: existing.id },
+      data: { lastLoginAt: now },
+    });
+    const session = await createUserSession(prisma, updated.id, input.userAgent || '');
+    return {
+      ok: true,
+      user: serializeUserAccount(updated),
+      sessionToken: session.token,
+      expiresAt: session.expiresAt,
+    };
+  }
+
+  const totalAccounts = await prisma.userAccount.count();
+  const role = totalAccounts === 0 ? 'owner' : 'member';
+  const randomPassword = `GAuth_${crypto.randomBytes(32).toString('base64url')}9a`;
+  const passwordHash = hashPasscodeScrypt(randomPassword);
+  const avatarColor = pickAvatarColor(email);
+
+  const created = await prisma.userAccount.create({
+    data: {
+      email,
+      displayName,
+      passwordHash,
+      role,
+      avatarColor,
+      lastLoginAt: now,
+    },
+  });
+
+  const session = await createUserSession(prisma, created.id, input.userAgent || '');
+  return {
+    ok: true,
+    user: serializeUserAccount(created),
+    sessionToken: session.token,
+    expiresAt: session.expiresAt,
+  };
+}
+
 export async function authenticateUserRequest(
   prisma: PrismaClient,
   req: Request

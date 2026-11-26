@@ -252,6 +252,31 @@ test('validateJarvisClientAction rejects invalid/unsafe payloads and accepts val
   });
   assert.equal(validOpen.ok, true);
 
+  const validUiPrefs = validateJarvisClientAction({
+    type: 'set_ui_preferences',
+    theme: 'day',
+    aeroGlass: 'on',
+  });
+  assert.equal(validUiPrefs.ok, true);
+
+  const emptyUiPrefs = validateJarvisClientAction({
+    type: 'set_ui_preferences',
+  });
+  assert.equal(emptyUiPrefs.ok, false);
+
+  const validGraphNav = validateJarvisClientAction({
+    type: 'navigate_view',
+    view: 'knowledge-graph',
+  });
+  assert.equal(validGraphNav.ok, true);
+
+  const validTodoToggle = validateJarvisClientAction({
+    type: 'toggle_todo_item',
+    todoQuery: 'Execute live runtime check',
+    checked: true,
+  });
+  assert.equal(validTodoToggle.ok, true);
+
   const chunks = chunkDocumentForEmbedding('Spec', 'Paragraph one.\n\nParagraph two.', 40, 10);
   assert.ok(chunks.length >= 1);
 });

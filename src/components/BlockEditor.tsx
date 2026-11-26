@@ -46,9 +46,11 @@ import {
   Trash2,
   Type,
   Unlock,
+  Video,
   X,
   Zap,
 } from 'lucide-react';
+import { WalkthroughClipRecorderModal } from './WalkthroughClipRecorderModal';
 import type {
   BlockType,
   ButtonAutomationSpec,
@@ -387,6 +389,7 @@ export function BlockEditor({
     })
   );
   const [showCoverPicker, setShowCoverPicker] = useState(false);
+  const [showWalkthroughModal, setShowWalkthroughModal] = useState(false);
   const [coverFailed, setCoverFailed] = useState(false);
   const [copiedBlockId, setCopiedBlockId] = useState<string | null>(null);
 
@@ -1425,18 +1428,21 @@ export function BlockEditor({
                 )}
 
                 {!isReadOnly && (
-                  <div
-                    className={`flex items-center gap-1 transition-opacity ${
-                      backlinks.length > 0 || page.objectType === 'skill'
-                        ? 'opacity-75 hover:opacity-100'
-                        : 'opacity-0 group-hover/header:opacity-100 focus-within:opacity-100'
-                    }`}
-                  >
+                  <div className="flex flex-wrap items-center gap-1 opacity-85 transition-opacity hover:opacity-100">
+                    <button
+                      type="button"
+                      data-testid="page-record-walkthrough-btn"
+                      onClick={() => setShowWalkthroughModal(true)}
+                      className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium text-[#2383E2] whitespace-nowrap shrink-0 transition-colors hover:bg-[#2383E2]/10 dark:text-[#6CB2F7]"
+                    >
+                      <Video className="h-3.5 w-3.5" />
+                      <span>Record clip</span>
+                    </button>
                     {isDatabaseCanvas && (
                       <button
                         type="button"
                         onClick={() => setShowIconPicker((v) => !v)}
-                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]"
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]"
                       >
                         <Smile className="h-3.5 w-3.5" />
                         <span>{page.icon} Icon</span>
@@ -1449,7 +1455,7 @@ export function BlockEditor({
                           onUpdatePageMeta({ cover: COVER_GALLERY[0].url });
                           setShowCoverPicker(true);
                         }}
-                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]"
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]"
                       >
                         <ImageIcon className="h-3.5 w-3.5" />
                         <span>Add cover</span>
@@ -1464,7 +1470,7 @@ export function BlockEditor({
                             page.title || 'Page discussion'
                           )
                         }
-                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]"
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]"
                       >
                         <MessageSquare className="h-3.5 w-3.5" />
                         <span>Add comment</span>
@@ -3604,6 +3610,27 @@ export function BlockEditor({
           onMoveToPage={handleBatchMoveToPage}
           onDelete={handleBatchDelete}
           onClear={() => setSelectedBlockIds([])}
+        />
+      )}
+
+      {showWalkthroughModal && !isReadOnly && (
+        <WalkthroughClipRecorderModal
+          isOpen={showWalkthroughModal}
+          pageTitle={page.title || 'Untitled'}
+          onClose={() => setShowWalkthroughModal(false)}
+          onInsertWalkthroughBlocks={(seedBlocks) => {
+            let anchorId: string | null =
+              orderedBlocks.length > 0 ? orderedBlocks[orderedBlocks.length - 1].id : null;
+            for (const b of seedBlocks) {
+              anchorId = onAddBlock(anchorId, {
+                type: b.type,
+                content: b.content,
+                icon: b.icon,
+                bgColor: b.bgColor,
+                embedMeta: b.embedMeta,
+              });
+            }
+          }}
         />
       )}
     </div>

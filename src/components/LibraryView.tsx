@@ -13,6 +13,7 @@ import {
   FileCode2,
   FileText,
   FolderKanban,
+  Globe,
   Hash,
   Lock,
   Search,
@@ -41,6 +42,7 @@ interface LibraryViewProps {
   onCreatePage: (pageType?: 'page' | 'database') => void;
   onCreateSkill?: () => void;
   onToggleSkillEnabled?: (pageId: string, enabled: boolean) => void;
+  onOpenWebClipper?: () => void;
 }
 
 const LIBRARY_TABS: Array<{ id: LibraryTabId; label: string; icon: React.ReactNode }> = [
@@ -63,6 +65,7 @@ export function LibraryView({
   onCreatePage,
   onCreateSkill,
   onToggleSkillEnabled,
+  onOpenWebClipper,
 }: LibraryViewProps) {
   const [activeTab, setActiveTab] = useState<LibraryTabId>(initialTab ?? 'recents');
   const [skillsFilter, setSkillsFilter] = useState<'enabled' | 'discover'>('enabled');
@@ -139,11 +142,22 @@ export function LibraryView({
               </button>
             ) : (
               <>
+                {onOpenWebClipper && (
+                  <button
+                    type="button"
+                    data-testid="library-clip-url-btn"
+                    onClick={onOpenWebClipper}
+                    className="inline-flex h-7 items-center gap-1.5 rounded-md border border-black/[0.1] px-2.5 text-[12px] font-medium text-[#5A5852] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.04] hover:text-[#37352F] dark:border-white/[0.12] dark:text-[#B4B3AE] dark:hover:bg-white/[0.06] dark:hover:text-white"
+                  >
+                    <Globe className="h-3.5 w-3.5" />
+                    <span>Clip URL</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   data-testid="library-new-board-btn"
                   onClick={() => onCreatePage('database')}
-                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-black/[0.1] px-2.5 text-[12px] font-medium text-[#5A5852] transition-colors hover:bg-black/[0.04] hover:text-[#37352F] dark:border-white/[0.12] dark:text-[#B4B3AE] dark:hover:bg-white/[0.06] dark:hover:text-white"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-black/[0.1] px-2.5 text-[12px] font-medium text-[#5A5852] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.04] hover:text-[#37352F] dark:border-white/[0.12] dark:text-[#B4B3AE] dark:hover:bg-white/[0.06] dark:hover:text-white"
                 >
                   <Table2 className="h-3.5 w-3.5" />
                   New board
@@ -152,7 +166,7 @@ export function LibraryView({
                   type="button"
                   data-testid="library-new-page-btn"
                   onClick={() => onCreatePage('page')}
-                  className="inline-flex h-7 items-center gap-1 rounded-md bg-[#2383E2] px-2.5 text-[12px] font-medium text-white transition-colors hover:bg-[#1B70C5]"
+                  className="inline-flex h-7 items-center gap-1 rounded-md bg-[#2383E2] px-2.5 text-[12px] font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#1B70C5]"
                 >
                   New page
                 </button>

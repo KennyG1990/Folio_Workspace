@@ -31,10 +31,79 @@ interface JarvisWorkspaceScreenProps {
 }
 
 const STARTER_PROMPTS = [
+  'Give me a summary of my entire workspace',
   'Open the Folio Live Rollout project and summarize what is open',
-  'What decisions and priorities do you remember across sessions?',
-  'Create a sprint checklist page for today’s engineering tasks',
+  'Switch Folio to daytime with Aero Glass on and open Knowledge Graph',
 ] as const;
+
+function renderInlineMarkdownSegments(text: string): React.ReactNode[] {
+  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return tokens.map((tok, idx) => {
+    if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
+      return (
+        <strong key={idx} className="font-semibold text-[#181816] dark:text-white">
+          {tok.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
+      return (
+        <code
+          key={idx}
+          className="rounded bg-black/[0.06] px-1 py-0.5 font-mono text-[12px] dark:bg-white/[0.1]"
+        >
+          {tok.slice(1, -1)}
+        </code>
+      );
+    }
+    return <React.Fragment key={idx}>{tok}</React.Fragment>;
+  });
+}
+
+function renderFormattedAssistantMarkdown(content: string): React.ReactNode {
+  const lines = content.split('\n');
+  return (
+    <div className="space-y-1.5">
+      {lines.map((rawLine, idx) => {
+        const trimmed = rawLine.trim();
+        if (!trimmed) {
+          return <div key={idx} className="h-1" />;
+        }
+        const headingMatch = /^(#{1,3})\s+(.*)$/.exec(trimmed);
+        if (headingMatch) {
+          return (
+            <div
+              key={idx}
+              className="pt-1 text-[14px] font-semibold text-[#181816] dark:text-white"
+            >
+              {renderInlineMarkdownSegments(headingMatch[2])}
+            </div>
+          );
+        }
+        const bulletMatch = /^(\s*)([-*•]|\d+\.)\s+(.*)$/.exec(rawLine);
+        if (bulletMatch) {
+          const indentLevel = Math.min(2, Math.floor(bulletMatch[1].length / 2));
+          return (
+            <div
+              key={idx}
+              className={`flex items-start gap-2 ${
+                indentLevel === 1 ? 'pl-4' : indentLevel === 2 ? 'pl-8' : ''
+              }`}
+            >
+              <span aria-hidden="true" className="mt-0.5 shrink-0 text-[#787774] dark:text-[#9B9A97]">
+                {/\d+\./.test(bulletMatch[2]) ? bulletMatch[2] : '•'}
+              </span>
+              <div className="min-w-0 flex-1">
+                {renderInlineMarkdownSegments(bulletMatch[3])}
+              </div>
+            </div>
+          );
+        }
+        return <p key={idx}>{renderInlineMarkdownSegments(rawLine)}</p>;
+      })}
+    </div>
+  );
+}
 
 export function JarvisWorkspaceScreen({ runtime, onOpenPage }: JarvisWorkspaceScreenProps) {
   const [section, setSection] = useState<ScreenSection>('chat');
@@ -59,6 +128,8 @@ export function JarvisWorkspaceScreen({ runtime, onOpenPage }: JarvisWorkspaceSc
     lastTokenBreakdown,
     orbMode,
     voiceEnabled,
+    ambientReactionsEnabled,
+    environmentTelemetry,
     sendingTurn,
     isRecordingStt,
     liveConnected,
@@ -81,6 +152,7 @@ export function JarvisWorkspaceScreen({ runtime, onOpenPage }: JarvisWorkspaceSc
     handleAddMemory,
     handleDeleteMemory,
     toggleVoiceMute,
+    toggleAmbientReactions,
   } = runtime;
 
   const uncompactedTurns = useMemo(
@@ -237,20 +309,30 @@ export function JarvisWorkspaceScreen({ runtime, onOpenPage }: JarvisWorkspaceSc
           <div className="flex min-w-0 items-center gap-2">
             <span
               data-testid="jarvis-header-name"
-              className="truncate font-semibold text-[#1F1F1D] dark:text-[#F4F4F2]"
+              className="shrink-0 whitespace-nowrap font-semibold text-[#1F1F1D] dark:text-[#F4F4F2]"
             >
               {persona.agentName}
             </span>
-            <span aria-hidden="true" className="text-[#8E8D89]">
+            <span aria-hidden="true" className="shrink-0 text-[#8E8D89]">
               ·
             </span>
-            <span className="truncate text-[#6F6E69] dark:text-[#9B9A97]">
+            <span className="max-w-[240px] truncate text-[#6F6E69] dark:text-[#9B9A97]">
               {activeSession?.title || 'New session'}
             </span>
-            <span aria-hidden="true" className="hidden text-[#8E8D89] sm:inline">
+            <span aria-hidden="true" className="hidden shrink-0 text-[#8E8D89] lg:inline">
               ·
             </span>
-            <span className="hidden font-mono text-[11.5px] tabular-nums text-[#787774] sm:inline dark:text-[#9B9A97]">
+            <span
+              data-testid="jarvis-env-status"
+              className="hidden shrink-0 whitespace-nowrap text-[12px] text-[#6F6E69] lg:inline dark:text-[#9B9A97]"
+            >
+              {environmentTelemetry.themeMode === 'day' ? 'Daytime' : 'Nighttime'} ·{' '}
+              {environmentTelemetry.aeroGlassEnabled ? 'Aero Glass' : 'Solid'}
+            </span>
+            <span aria-hidden="true" className="hidden shrink-0 text-[#8E8D89] sm:inline">
+              ·
+            </span>
+            <span className="hidden shrink-0 whitespace-nowrap font-mono text-[11.5px] tabular-nums text-[#787774] sm:inline dark:text-[#9B9A97]">
               {activeSession?.tokenEstimate ?? 0} / {activeSession?.tokenBudget ?? 12000} tok
             </span>
           </div>
@@ -275,11 +357,30 @@ export function JarvisWorkspaceScreen({ runtime, onOpenPage }: JarvisWorkspaceSc
 
             <button
               type="button"
+              data-testid="jarvis-ambient-reactions-toggle"
+              onClick={toggleAmbientReactions}
+              aria-pressed={ambientReactionsEnabled}
+              title={
+                ambientReactionsEnabled
+                  ? 'Ambient reactions enabled (Jarvis notices Day/Night & Glass switches)'
+                  : 'Ambient reactions paused'
+              }
+              className={`hidden h-7.5 shrink-0 items-center rounded-lg px-2.5 text-[12px] whitespace-nowrap transition-colors sm:inline-flex ${
+                ambientReactionsEnabled
+                  ? 'bg-black/[0.06] font-medium text-[#1F1F1D] dark:bg-white/[0.1] dark:text-[#F4F4F2]'
+                  : 'text-[#6F6E69] hover:bg-black/[0.04] dark:text-[#9B9A97] dark:hover:bg-white/[0.06]'
+              }`}
+            >
+              {ambientReactionsEnabled ? 'Ambient Reactions On' : 'Ambient Reactions Off'}
+            </button>
+
+            <button
+              type="button"
               data-testid="jarvis-voice-mute-btn"
               onClick={toggleVoiceMute}
               aria-label={voiceEnabled ? 'Mute spoken voice' : 'Unmute spoken voice'}
               title={voiceEnabled ? 'Voice output enabled' : 'Voice output muted'}
-              className="inline-flex h-7.5 items-center gap-1.5 rounded-lg px-2 text-[12px] text-[#6F6E69] transition-colors hover:bg-black/[0.05] hover:text-[#1F1F1D] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white"
+              className="inline-flex h-7.5 shrink-0 items-center gap-1.5 rounded-lg px-2 text-[12px] whitespace-nowrap text-[#6F6E69] transition-colors hover:bg-black/[0.05] hover:text-[#1F1F1D] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-white"
             >
               {voiceEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
               <span className="hidden sm:inline">{persona.voiceName}</span>
@@ -484,36 +585,48 @@ export function JarvisWorkspaceScreen({ runtime, onOpenPage }: JarvisWorkspaceSc
                               : 'border border-black/[0.07] bg-white text-[#1F1F1D] dark:border-white/[0.09] dark:bg-[#222322] dark:text-[#EAE9E5]'
                           }`}
                         >
-                          <div className="whitespace-pre-wrap">{turn.content}</div>
+                          {turn.role === 'assistant' ? (
+                            renderFormattedAssistantMarkdown(turn.content)
+                          ) : (
+                            <div className="whitespace-pre-wrap">{turn.content}</div>
+                          )}
 
                           {turn.toolCalls.length > 0 && (
                             <div className="mt-2.5 space-y-1 border-t border-black/[0.07] pt-2 text-[11.5px] text-[#5A5852] dark:border-white/[0.08] dark:text-[#A8A7A2]">
-                              {turn.toolCalls.map((tc, i) => (
-                                <div
-                                  key={i}
-                                  data-testid="jarvis-executed-action"
-                                  className="flex items-center justify-between gap-2 font-mono"
-                                >
-                                  <span>
-                                    Executed: {tc.type}
-                                    {tc.title
-                                      ? ` -> ${tc.title}`
-                                      : tc.agentName
-                                        ? ` -> ${tc.agentName}`
+                              {turn.toolCalls.map((tc, i) => {
+                                const detailParts = [
+                                  tc.title,
+                                  tc.view,
+                                  tc.theme ? `theme:${tc.theme}` : undefined,
+                                  tc.aeroGlass ? `glass:${tc.aeroGlass}` : undefined,
+                                  tc.layout ? `view:${tc.layout}` : undefined,
+                                  tc.agentName,
+                                ].filter(Boolean);
+                                return (
+                                  <div
+                                    key={i}
+                                    data-testid="jarvis-executed-action"
+                                    className="flex items-center justify-between gap-2 font-mono"
+                                  >
+                                    <span className="truncate">
+                                      Executed: {tc.type}
+                                      {detailParts.length > 0
+                                        ? ` -> ${detailParts.join(', ')}`
                                         : ''}
-                                  </span>
-                                  {tc.pageId && onOpenPage && (
-                                    <button
-                                      type="button"
-                                      onClick={() => onOpenPage(tc.pageId!)}
-                                      className="inline-flex items-center gap-0.5 font-sans text-[11px] font-medium text-teal-600 hover:underline dark:text-teal-400"
-                                    >
-                                      <span>Open</span>
-                                      <ArrowUpRight className="h-3 w-3" />
-                                    </button>
-                                  )}
-                                </div>
-                              ))}
+                                    </span>
+                                    {tc.pageId && onOpenPage && (
+                                      <button
+                                        type="button"
+                                        onClick={() => onOpenPage(tc.pageId!)}
+                                        className="inline-flex shrink-0 items-center gap-0.5 font-sans text-[11px] font-medium text-teal-600 hover:underline dark:text-teal-400"
+                                      >
+                                        <span>Open</span>
+                                        <ArrowUpRight className="h-3 w-3" />
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })}
                             </div>
                           )}
 
@@ -679,9 +792,14 @@ export function JarvisWorkspaceScreen({ runtime, onOpenPage }: JarvisWorkspaceSc
               </section>
 
               <section className="space-y-3">
-                <h2 className="text-[16px] font-semibold text-[#1F1F1D] dark:text-white">
-                  Cross-Session SQL Memory
-                </h2>
+                <div className="space-y-0.5">
+                  <h2 className="text-[16px] font-semibold text-[#1F1F1D] dark:text-white">
+                    Always-On Cross-Session SQL Memory
+                  </h2>
+                  <p className="text-[12.5px] text-[#6F6E69] dark:text-[#9B9A97]">
+                    {persona.agentName} automatically distills durable facts, mods, projects, and preferences from every conversation into SQLite and semantic RAG.
+                  </p>
+                </div>
                 <form onSubmit={handleMemorySubmit} className="flex flex-wrap gap-2">
                   <select
                     aria-label="Memory category"

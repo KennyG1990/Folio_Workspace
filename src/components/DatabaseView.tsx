@@ -109,8 +109,14 @@ import type {
   DatabaseSortRule,
 } from '../types/notion';
 
+import { PublicFormShareModal } from './PublicFormAndBookingViews';
+
 interface DatabaseViewProps {
   database: NotionDatabase;
+  databasePageId?: string;
+  pageTitle?: string;
+  authToken?: string | null;
+  onSyncPublicForms?: () => Promise<number>;
   allPages?: Record<string, NotionPage>;
   readOnly?: boolean;
   authorName?: string;
@@ -256,6 +262,10 @@ export function DatabaseView({
   onNavigatePage,
   onEnsureRowPage,
   renderRowPageEditor,
+  databasePageId = '',
+  pageTitle = '',
+  authToken = null,
+  onSyncPublicForms,
 }: DatabaseViewProps) {
   const savedViews = useMemo(() => ensureDefaultSavedViews(database), [database]);
   const initialActiveSavedView =
@@ -294,6 +304,7 @@ export function DatabaseView({
   const [csvNotice, setCsvNotice] = useState<string | null>(null);
   const [showLayoutMenu, setShowLayoutMenu] = useState(false);
   const [showToolsMenu, setShowToolsMenu] = useState(false);
+  const [showPublicFormModal, setShowPublicFormModal] = useState(false);
 
   const schemaLocked = readOnly || Boolean(database.schemaLocked);
 
@@ -1985,6 +1996,19 @@ export function DatabaseView({
                   </span>
                 </button>
               </div>
+
+              {/* 1-Click Shareable Public Intake Form */}
+              {!readOnly && !isPeekOpen && (
+                <button
+                  type="button"
+                  data-testid="db-share-public-form-btn"
+                  onClick={() => setShowPublicFormModal(true)}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-black/[0.08] bg-white px-3 text-[12px] font-medium text-[#2F2E2B] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.04] dark:border-white/[0.1] dark:bg-[#252524] dark:text-[#EAE9E5] dark:hover:bg-white/[0.07]"
+                >
+                  <Link2 className="h-3.5 w-3.5 text-[#0F7B6C] dark:text-[#4DAB9A]" />
+                  <span>Share Form</span>
+                </button>
+              )}
 
               {/* GROUP 3: Single "···" Database Tools Menu (Automations, CSV, Canvas, 10k) */}
               {(!readOnly || view === 'table') && !isPeekOpen && (
@@ -3763,6 +3787,18 @@ export function DatabaseView({
 
       {columnMenuPortal}
       {rowMenuPortal}
+
+      {showPublicFormModal && !readOnly && (
+        <PublicFormShareModal
+          isOpen={showPublicFormModal}
+          database={database}
+          databasePageId={databasePageId}
+          pageTitle={pageTitle || 'Project Intake'}
+          authToken={authToken}
+          onSyncNow={onSyncPublicForms}
+          onClose={() => setShowPublicFormModal(false)}
+        />
+      )}
     </section>
   );
 }

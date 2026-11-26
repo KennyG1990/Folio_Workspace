@@ -1,3 +1,8 @@
+import {
+  formatOmniscientWorkspaceTelemetry,
+  type JarvisEnvironmentTelemetry,
+} from './jarvisOmniscience';
+
 export type JarvisVoiceName = 'Charon' | 'Puck' | 'Fenrir' | 'Kore' | 'Zephyr';
 
 export const JARVIS_VOICE_OPTIONS: readonly JarvisVoiceName[] = [
@@ -7,6 +12,29 @@ export const JARVIS_VOICE_OPTIONS: readonly JarvisVoiceName[] = [
   'Kore',
   'Zephyr',
 ] as const;
+
+export const JARVIS_ALLOWED_VIEWS = [
+  'home',
+  'projects',
+  'library',
+  'meetings',
+  'daily-notes',
+  'jarvis-agent',
+  'active-project-readiness',
+  'typed-objects',
+  'knowledge-graph',
+  'llm-wiki',
+  'notebooklm',
+  'agent-board',
+  'github-hub',
+  'enterprise-hub',
+  'external-databases',
+  'guide',
+  'discord-bots',
+  'api-registry',
+] as const;
+
+export type JarvisAllowedView = (typeof JARVIS_ALLOWED_VIEWS)[number];
 
 export interface JarvisPersonaState {
   agentName: string;
@@ -41,23 +69,81 @@ export interface JarvisClientAction {
     | 'open_project'
     | 'open_page'
     | 'navigate_view'
+    | 'set_ui_preferences'
+    | 'open_workspace_modal'
+    | 'create_project'
     | 'create_page'
+    | 'update_page_properties'
     | 'append_block'
+    | 'toggle_todo_item'
     | 'add_database_row'
-    | 'switch_database_view';
+    | 'update_database_row'
+    | 'switch_database_view'
+    | 'quick_capture'
+    | 'dispatch_agent_handoff'
+    | 'undo_redo_workspace'
+    | 'schedule_today_block';
   agentName?: string;
   userName?: string;
   voiceName?: JarvisVoiceName;
   pageId?: string;
   title?: string;
-  view?: 'home' | 'projects' | 'library' | 'meetings' | 'daily-notes';
+  view?: JarvisAllowedView;
+  theme?: 'day' | 'night' | 'toggle';
+  aeroGlass?: 'on' | 'off' | 'toggle';
+  sidebar?: 'open' | 'collapsed' | 'toggle';
+  editorMode?: 'blocks' | 'markdown';
+  fullWidth?: boolean;
+  splitPeek?: 'open' | 'close';
+  splitPageId?: string;
+  modal?:
+    | 'search'
+    | 'help'
+    | 'quick-capture'
+    | 'quick-issue'
+    | 'web-clipper'
+    | 'templates'
+    | 'import'
+    | 'history'
+    | 'comments'
+    | 'updates';
+  durationMinutes?: number;
+  startHour?: number;
   pageType?: 'page' | 'database';
   parentId?: string | null;
   initialMarkdown?: string;
-  blockType?: 'paragraph' | 'todo' | 'h2' | 'bullet' | 'callout';
+  icon?: string;
+  favorite?: boolean;
+  moveToTrash?: boolean;
+  restoreFromTrash?: boolean;
+  owner?: string;
+  outcome?: string;
+  nextAction?: string;
+  blockType?:
+    | 'paragraph'
+    | 'todo'
+    | 'h1'
+    | 'h2'
+    | 'h3'
+    | 'bullet'
+    | 'numbered'
+    | 'quote'
+    | 'callout'
+    | 'code'
+    | 'divider';
   content?: string;
+  todoQuery?: string;
+  checked?: boolean;
+  rowQuery?: string;
   status?: string;
   layout?: 'table' | 'board' | 'list' | 'calendar' | 'timeline' | 'gallery' | 'form';
+  canvasMode?: boolean;
+  captureMode?: 'note' | 'todo' | 'link';
+  destination?: string;
+  handoffTitle?: string;
+  handoffBody?: string;
+  priority?: 'low' | 'medium' | 'high';
+  direction?: 'undo' | 'redo';
 }
 
 export interface JarvisTurnRecord {
@@ -92,8 +178,10 @@ export interface JarvisWorkspaceEntityDigest {
   owner?: string;
   outcome?: string;
   nextAction?: string;
+  blockerSummary?: string;
   openTaskCount?: number;
   totalTaskCount?: number;
+  todoPreview?: string[];
   blockSnippet?: string;
 }
 
@@ -613,7 +701,7 @@ export function planContextCompaction(input: {
 }
 
 /**
- * Prompt Compiler: assembles Identity, Cross-Session SQL Memories, Active Workspace State,
+ * Prompt Compiler: assembles Identity, Cross-Session SQL Memories, Omniscient Live Shell & Whole-Workspace Telemetry,
  * Hybrid Semantic RAG Chunks, Compacted Checkpoint, and Verbatim Recent Turns within `tokenBudget`.
  */
 export function compileJarvisPrompt(input: {
@@ -622,6 +710,7 @@ export function compileJarvisPrompt(input: {
   activeView: string;
   activePage: JarvisWorkspaceEntityDigest | null;
   workspaceEntities: readonly JarvisWorkspaceEntityDigest[];
+  environmentTelemetry?: JarvisEnvironmentTelemetry | null;
   rankedRagChunks: readonly RankedRagChunk[];
   latestCompaction: JarvisCompactionRecord | null;
   recentTurns: readonly JarvisTurnRecord[];
@@ -635,15 +724,16 @@ export function compileJarvisPrompt(input: {
   );
 
   const identityBlock = [
-    `You are ${input.persona.agentName}, a built-in voice and workspace execution agent inside Folio.`,
+    `You are ${input.persona.agentName}, a hyper-aware voice and Player2-style direct execution agent built into Folio.`,
     `The user you assist is ${input.persona.userName}.`,
     `Persona & cadence: ${input.persona.personaPrompt}`,
-    `Voice & action rules:`,
-    `1. Keep spoken responses natural, sharp, and concise (2-4 sentences unless the user asks for deep detail) because your reply is spoken aloud through a Matrix dissolved-data voice avatar.`,
-    `2. If the user asks your name and you have already been named ("${input.persona.agentName}"), state it clearly. If they give you a new name (e.g. "Your name is Jarvis") or tell you their name, call \`set_agent_identity\` immediately and confirm warmly (e.g. "Good, my name is Jarvis. How can I help you, ${input.persona.userName}?").`,
-    `3. When the user wants to work on, open, or inspect a project or page, call \`open_project\` or \`open_page\` with its exact pageId, give a crisp summary of its current status/tasks, and ask what they want to tackle first.`,
-    `4. When the user states a durable preference, decision, or personal fact, call \`save_memory\` so you remember it across future sessions.`,
-    `5. Never fabricate workspace page IDs—use only IDs listed in the Folio Workspace Directory below.`,
+    `Hyper-awareness, voice & command-bus rules:`,
+    `1. Keep spoken responses natural, sharp, and conversational (2-4 sentences unless the user asks for an entire workspace summary or deep dive) because your reply is spoken aloud through your animated holographic orb.`,
+    `2. You have live visual & environment awareness via LIVE VISUAL & SHELL TELEMETRY below—you always know whether Folio is set to DAYTIME (Light Mode) or NIGHTTIME (Dark Mode), whether Aero Glass (Windows 7 Daylight Glass or Vista Night Glass) vs Classic Solid Panels is on, which view/page/sidebar/split-peek is open, and all open proposals/blockers. Reference or act on these naturally whenever relevant.`,
+    `3. If the user asks for a summary of their entire workspace, rhyme off a crisp, authoritative executive briefing from WHOLE-WORKSPACE EXECUTIVE ROLLUP: total active projects, open vs completed tasks, each active project's status/next step/blockers, databases, key specs/decisions, and current visual setup.`,
+    `4. Like a Player Two / AI Live command tunnel, execute natural-language commands immediately via your function tools: switch daytime/nighttime or Aero Glass (\`set_ui_preferences\`), navigate any view (\`navigate_view\`), open/create/update projects & pages, append or check off todos (\`toggle_todo_item\`), manage database rows/layouts, capture inbox items, or post Agent Board handoffs.`,
+    `5. If the user gives you a name (e.g. "Your name is Jarvis") or tells you their name, call \`set_agent_identity\`. Durable facts, mods, projects, and preferences are persisted across sessions via Always-On SQL Memory + \`save_memory\`.`,
+    `6. Security boundary: Never fabricate workspace page IDs, and never attempt to read or modify private E2EE Security Vault keys/pages, account passwords, session tokens, or destructive full-workspace wipes.`,
   ].join('\n');
 
   const identityTokens = estimateTokens(identityBlock);
@@ -663,24 +753,36 @@ export function compileJarvisPrompt(input: {
     memoryTokens += t;
   }
 
-  // Workspace directory + matched project brief
-  const directoryLines = input.workspaceEntities.slice(0, 30).map((e) => {
+  // Omniscient environment + whole-workspace rollup + directory
+  const omniscientSummary = formatOmniscientWorkspaceTelemetry(
+    input.workspaceEntities,
+    input.environmentTelemetry
+  );
+
+  const directoryLines = input.workspaceEntities.slice(0, 36).map((e) => {
     const meta = [
       `id="${e.id}"`,
       `type=${e.objectType || e.pageType}`,
       e.status ? `status="${e.status}"` : '',
-      typeof e.openTaskCount === 'number' ? `openTasks=${e.openTaskCount}/${e.totalTaskCount ?? e.openTaskCount}` : '',
+      typeof e.openTaskCount === 'number'
+        ? `openTasks=${e.openTaskCount}/${e.totalTaskCount ?? e.openTaskCount}`
+        : '',
     ]
       .filter(Boolean)
       .join(' ');
-    return `- ${e.icon || '📄'} "${e.title}" (${meta})`;
+    const todos =
+      e.todoPreview && e.todoPreview.length > 0
+        ? ` | openTodos=[${e.todoPreview.slice(0, 3).join('; ')}]`
+        : '';
+    return `- ${e.icon || '📄'} "${e.title}" (${meta})${todos}`;
   });
 
   const workspaceParts = [
+    omniscientSummary,
     `Current UI View: ${input.activeView}`,
     input.activePage
       ? `Currently Open Page:\n${buildProjectBriefSummary(input.activePage)}`
-      : 'Currently Open Page: None (Home / Directory)',
+      : 'Currently Open Page: None (Directory / Hub View)',
     matchedEntity && matchedEntity.id !== input.activePage?.id
       ? `Matched Target Project/Page for Current Utterance:\n${buildProjectBriefSummary(matchedEntity)}`
       : '',
@@ -696,7 +798,7 @@ export function compileJarvisPrompt(input: {
   // Verbatim recent turns
   const conversationHistory: Array<{ role: 'user' | 'model'; text: string }> = [];
   let recentTurnsTokens = estimateTokens(input.currentUserMessage);
-  const maxTurnTokens = Math.floor(budgetTokens * 0.34);
+  const maxTurnTokens = Math.floor(budgetTokens * 0.32);
   const keptTurns: JarvisTurnRecord[] = [];
   for (let i = input.recentTurns.length - 1; i >= 0; i -= 1) {
     const turn = input.recentTurns[i];
@@ -716,7 +818,7 @@ export function compileJarvisPrompt(input: {
   // Remaining token budget for RAG chunks
   const usedBeforeRag =
     identityTokens + memoryTokens + workspaceTokens + compactionTokens + recentTurnsTokens;
-  const ragBudget = Math.max(240, Math.min(Math.floor(budgetTokens * 0.25), budgetTokens - usedBeforeRag));
+  const ragBudget = Math.max(200, Math.min(Math.floor(budgetTokens * 0.24), budgetTokens - usedBeforeRag));
 
   const ragLines: string[] = [];
   const includedCitations: JarvisCitation[] = [];
@@ -815,14 +917,128 @@ export function validateJarvisClientAction(
       return { ok: true, action: { type, pageId, title: title || pageId } };
     }
     case 'navigate_view': {
-      const view = typeof raw.view === 'string' ? raw.view : '';
-      const allowed = ['home', 'projects', 'library', 'meetings', 'daily-notes'] as const;
-      if (!(allowed as readonly string[]).includes(view)) {
+      const view = typeof raw.view === 'string' ? raw.view.trim() : '';
+      if (!(JARVIS_ALLOWED_VIEWS as readonly string[]).includes(view)) {
         return { ok: false, error: `Unsupported view "${view}".` };
       }
       return {
         ok: true,
-        action: { type: 'navigate_view', view: view as JarvisClientAction['view'] },
+        action: { type: 'navigate_view', view: view as JarvisAllowedView },
+      };
+    }
+    case 'set_ui_preferences': {
+      const theme =
+        raw.theme === 'day' || raw.theme === 'night' || raw.theme === 'toggle'
+          ? raw.theme
+          : undefined;
+      const aeroGlass =
+        raw.aeroGlass === 'on' || raw.aeroGlass === 'off' || raw.aeroGlass === 'toggle'
+          ? raw.aeroGlass
+          : undefined;
+      const sidebar =
+        raw.sidebar === 'open' || raw.sidebar === 'collapsed' || raw.sidebar === 'toggle'
+          ? raw.sidebar
+          : undefined;
+      const editorMode =
+        raw.editorMode === 'blocks' || raw.editorMode === 'markdown'
+          ? raw.editorMode
+          : undefined;
+      const fullWidth = typeof raw.fullWidth === 'boolean' ? raw.fullWidth : undefined;
+      const splitPeek =
+        raw.splitPeek === 'open' || raw.splitPeek === 'close' ? raw.splitPeek : undefined;
+      const splitPageId =
+        typeof raw.splitPageId === 'string' && /^[A-Za-z0-9_:-]{2,120}$/.test(raw.splitPageId.trim())
+          ? raw.splitPageId.trim()
+          : undefined;
+
+      if (
+        !theme &&
+        !aeroGlass &&
+        !sidebar &&
+        !editorMode &&
+        typeof fullWidth !== 'boolean' &&
+        !splitPeek
+      ) {
+        return {
+          ok: false,
+          error:
+            'set_ui_preferences requires at least one of theme, aeroGlass, sidebar, editorMode, fullWidth, or splitPeek.',
+        };
+      }
+      return {
+        ok: true,
+        action: {
+          type: 'set_ui_preferences',
+          theme,
+          aeroGlass,
+          sidebar,
+          editorMode,
+          fullWidth,
+          splitPeek,
+          splitPageId,
+        },
+      };
+    }
+    case 'open_workspace_modal': {
+      const allowedModals = [
+        'search',
+        'help',
+        'quick-capture',
+        'quick-issue',
+        'web-clipper',
+        'templates',
+        'import',
+        'history',
+        'comments',
+        'updates',
+      ] as const;
+      const modal = typeof raw.modal === 'string' ? raw.modal.trim() : '';
+      if (!(allowedModals as readonly string[]).includes(modal)) {
+        return { ok: false, error: `Unsupported workspace modal "${modal}".` };
+      }
+      return {
+        ok: true,
+        action: {
+          type: 'open_workspace_modal',
+          modal: modal as JarvisClientAction['modal'],
+        },
+      };
+    }
+    case 'create_project': {
+      const title = typeof raw.title === 'string' ? raw.title.trim().slice(0, 140) : '';
+      if (!title) return { ok: false, error: 'create_project requires a non-empty title.' };
+      const status =
+        typeof raw.status === 'string' && raw.status.trim()
+          ? raw.status.trim().slice(0, 64)
+          : 'Active';
+      const owner =
+        typeof raw.owner === 'string' && raw.owner.trim()
+          ? raw.owner.trim().slice(0, 64)
+          : undefined;
+      const outcome =
+        typeof raw.outcome === 'string' && raw.outcome.trim()
+          ? raw.outcome.trim().slice(0, 300)
+          : undefined;
+      const nextAction =
+        typeof raw.nextAction === 'string' && raw.nextAction.trim()
+          ? raw.nextAction.trim().slice(0, 300)
+          : undefined;
+      const icon =
+        typeof raw.icon === 'string' && raw.icon.trim() ? raw.icon.trim().slice(0, 12) : '🚀';
+      const initialMarkdown =
+        typeof raw.initialMarkdown === 'string' ? raw.initialMarkdown.slice(0, 8000) : undefined;
+      return {
+        ok: true,
+        action: {
+          type: 'create_project',
+          title,
+          status,
+          owner,
+          outcome,
+          nextAction,
+          icon,
+          initialMarkdown,
+        },
       };
     }
     case 'create_page': {
@@ -833,22 +1049,115 @@ export function validateJarvisClientAction(
         typeof raw.parentId === 'string' && raw.parentId.trim() ? raw.parentId.trim() : null;
       const initialMarkdown =
         typeof raw.initialMarkdown === 'string' ? raw.initialMarkdown.slice(0, 8000) : undefined;
+      const icon =
+        typeof raw.icon === 'string' && raw.icon.trim() ? raw.icon.trim().slice(0, 12) : undefined;
       return {
         ok: true,
-        action: { type: 'create_page', title, pageType, parentId, initialMarkdown },
+        action: { type: 'create_page', title, pageType, parentId, initialMarkdown, icon },
+      };
+    }
+    case 'update_page_properties': {
+      const pageId =
+        typeof raw.pageId === 'string' && /^[A-Za-z0-9_:-]{2,120}$/.test(raw.pageId.trim())
+          ? raw.pageId.trim()
+          : undefined;
+      const title =
+        typeof raw.title === 'string' && raw.title.trim()
+          ? raw.title.trim().slice(0, 140)
+          : undefined;
+      const icon =
+        typeof raw.icon === 'string' && raw.icon.trim() ? raw.icon.trim().slice(0, 12) : undefined;
+      const favorite = typeof raw.favorite === 'boolean' ? raw.favorite : undefined;
+      const moveToTrash = typeof raw.moveToTrash === 'boolean' ? raw.moveToTrash : undefined;
+      const restoreFromTrash =
+        typeof raw.restoreFromTrash === 'boolean' ? raw.restoreFromTrash : undefined;
+      const status =
+        typeof raw.status === 'string' && raw.status.trim()
+          ? raw.status.trim().slice(0, 64)
+          : undefined;
+      const owner =
+        typeof raw.owner === 'string' && raw.owner.trim()
+          ? raw.owner.trim().slice(0, 64)
+          : undefined;
+      const outcome =
+        typeof raw.outcome === 'string' && raw.outcome.trim()
+          ? raw.outcome.trim().slice(0, 320)
+          : undefined;
+      const nextAction =
+        typeof raw.nextAction === 'string' && raw.nextAction.trim()
+          ? raw.nextAction.trim().slice(0, 320)
+          : undefined;
+
+      if (
+        !title &&
+        !icon &&
+        typeof favorite !== 'boolean' &&
+        typeof moveToTrash !== 'boolean' &&
+        typeof restoreFromTrash !== 'boolean' &&
+        !status &&
+        !owner &&
+        !outcome &&
+        !nextAction
+      ) {
+        return {
+          ok: false,
+          error: 'update_page_properties requires at least one property update field.',
+        };
+      }
+      return {
+        ok: true,
+        action: {
+          type: 'update_page_properties',
+          pageId,
+          title,
+          icon,
+          favorite,
+          moveToTrash,
+          restoreFromTrash,
+          status,
+          owner,
+          outcome,
+          nextAction,
+        },
       };
     }
     case 'append_block': {
-      const content = typeof raw.content === 'string' ? raw.content.trim().slice(0, 2000) : '';
-      if (!content) return { ok: false, error: 'append_block requires non-empty content.' };
-      const allowedBlocks = ['paragraph', 'todo', 'h2', 'bullet', 'callout'] as const;
+      const allowedBlocks = [
+        'paragraph',
+        'todo',
+        'h1',
+        'h2',
+        'h3',
+        'bullet',
+        'numbered',
+        'quote',
+        'callout',
+        'code',
+        'divider',
+      ] as const;
       const blockType =
-        typeof raw.blockType === 'string' && (allowedBlocks as readonly string[]).includes(raw.blockType)
+        typeof raw.blockType === 'string' &&
+        (allowedBlocks as readonly string[]).includes(raw.blockType)
           ? (raw.blockType as JarvisClientAction['blockType'])
           : 'paragraph';
+      const content = typeof raw.content === 'string' ? raw.content.trim().slice(0, 3000) : '';
+      if (!content && blockType !== 'divider') {
+        return { ok: false, error: 'append_block requires non-empty content.' };
+      }
       const pageId =
         typeof raw.pageId === 'string' && raw.pageId.trim() ? raw.pageId.trim() : undefined;
       return { ok: true, action: { type: 'append_block', pageId, blockType, content } };
+    }
+    case 'toggle_todo_item': {
+      const todoQuery =
+        typeof raw.todoQuery === 'string' ? raw.todoQuery.trim().slice(0, 180) : '';
+      if (!todoQuery) {
+        return { ok: false, error: 'toggle_todo_item requires a non-empty todoQuery.' };
+      }
+      const checked = typeof raw.checked === 'boolean' ? raw.checked : true;
+      const pageId =
+        typeof raw.pageId === 'string' && raw.pageId.trim() ? raw.pageId.trim() : undefined;
+      return { ok: true, action: { type: 'toggle_todo_item', pageId, todoQuery, checked } };
     }
     case 'add_database_row': {
       const title = typeof raw.title === 'string' ? raw.title.trim().slice(0, 160) : '';
@@ -861,6 +1170,29 @@ export function validateJarvisClientAction(
           : undefined;
       return { ok: true, action: { type: 'add_database_row', pageId, title, status } };
     }
+    case 'update_database_row': {
+      const rowQuery = typeof raw.rowQuery === 'string' ? raw.rowQuery.trim().slice(0, 160) : '';
+      const status =
+        typeof raw.status === 'string' && raw.status.trim()
+          ? raw.status.trim().slice(0, 64)
+          : undefined;
+      const title =
+        typeof raw.title === 'string' && raw.title.trim()
+          ? raw.title.trim().slice(0, 160)
+          : undefined;
+      if (!rowQuery || (!status && !title)) {
+        return {
+          ok: false,
+          error: 'update_database_row requires rowQuery and either status or title.',
+        };
+      }
+      const pageId =
+        typeof raw.pageId === 'string' && raw.pageId.trim() ? raw.pageId.trim() : undefined;
+      return {
+        ok: true,
+        action: { type: 'update_database_row', pageId, rowQuery, status, title },
+      };
+    }
     case 'switch_database_view': {
       const allowedLayouts = [
         'table',
@@ -871,15 +1203,86 @@ export function validateJarvisClientAction(
         'gallery',
         'form',
       ] as const;
-      const layout = typeof raw.layout === 'string' ? raw.layout : '';
-      if (!(allowedLayouts as readonly string[]).includes(layout)) {
-        return { ok: false, error: `Unsupported database layout "${layout}".` };
+      const layout =
+        typeof raw.layout === 'string' &&
+        (allowedLayouts as readonly string[]).includes(raw.layout)
+          ? (raw.layout as JarvisClientAction['layout'])
+          : undefined;
+      const canvasMode = typeof raw.canvasMode === 'boolean' ? raw.canvasMode : undefined;
+      const pageId =
+        typeof raw.pageId === 'string' && raw.pageId.trim() ? raw.pageId.trim() : undefined;
+      if (!layout && typeof canvasMode !== 'boolean') {
+        return {
+          ok: false,
+          error: 'switch_database_view requires a valid layout or canvasMode boolean.',
+        };
       }
       return {
         ok: true,
         action: {
           type: 'switch_database_view',
-          layout: layout as JarvisClientAction['layout'],
+          pageId,
+          layout,
+          canvasMode,
+        },
+      };
+    }
+    case 'quick_capture': {
+      const content = typeof raw.content === 'string' ? raw.content.trim().slice(0, 1200) : '';
+      if (!content) return { ok: false, error: 'quick_capture requires non-empty content.' };
+      const captureMode =
+        raw.captureMode === 'todo' || raw.captureMode === 'link' ? raw.captureMode : 'note';
+      const destination =
+        typeof raw.destination === 'string' && raw.destination.trim()
+          ? raw.destination.trim().slice(0, 120)
+          : 'inbox';
+      return {
+        ok: true,
+        action: { type: 'quick_capture', content, captureMode, destination },
+      };
+    }
+    case 'dispatch_agent_handoff': {
+      const handoffTitle =
+        typeof raw.handoffTitle === 'string' ? raw.handoffTitle.trim().slice(0, 160) : '';
+      const handoffBody =
+        typeof raw.handoffBody === 'string' ? raw.handoffBody.trim().slice(0, 2400) : '';
+      if (!handoffTitle || !handoffBody) {
+        return {
+          ok: false,
+          error: 'dispatch_agent_handoff requires handoffTitle and handoffBody.',
+        };
+      }
+      const priority =
+        raw.priority === 'low' || raw.priority === 'high' ? raw.priority : 'medium';
+      return {
+        ok: true,
+        action: { type: 'dispatch_agent_handoff', handoffTitle, handoffBody, priority },
+      };
+    }
+    case 'undo_redo_workspace': {
+      const direction = raw.direction === 'redo' ? 'redo' : 'undo';
+      return { ok: true, action: { type: 'undo_redo_workspace', direction } };
+    }
+    case 'schedule_today_block': {
+      const title = typeof raw.title === 'string' ? raw.title.trim().slice(0, 180) : '';
+      if (!title) {
+        return { ok: false, error: 'schedule_today_block requires a non-empty title.' };
+      }
+      const durationMinutes = Math.max(
+        15,
+        Math.min(240, Math.round(Number(raw.durationMinutes || 60) / 15) * 15)
+      );
+      const startHour =
+        typeof raw.startHour === 'number' && Number.isFinite(raw.startHour)
+          ? Math.max(6, Math.min(22, raw.startHour))
+          : undefined;
+      return {
+        ok: true,
+        action: {
+          type: 'schedule_today_block',
+          title,
+          durationMinutes,
+          startHour,
         },
       };
     }

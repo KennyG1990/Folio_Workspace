@@ -2464,14 +2464,18 @@ export function useWorkspaceEngine() {
     [mutatePage]
   );
 
+  const propIdSeqRef = useRef<number>(0);
+
   const addDatabaseProperty = useCallback(
     (pageId: string, prop: Omit<DatabaseProperty, 'id'>) => {
-      const id = `prop_${Date.now().toString(36)}`;
+      propIdSeqRef.current += 1;
+      const suffix = `${propIdSeqRef.current.toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+      const id = `prop_${Date.now().toString(36)}_${suffix}`;
       const wantsTwoWay =
         prop.type === 'relation' &&
         Boolean(prop.twoWayRelation) &&
         Boolean(prop.relationDatabasePageId);
-      const pairedId = wantsTwoWay ? `prop_back_${Date.now().toString(36)}` : undefined;
+      const pairedId = wantsTwoWay ? `prop_back_${Date.now().toString(36)}_${suffix}` : undefined;
       const sourcePageTitle = workspacePagesRef.current[pageId]?.title || 'Related Items';
 
       mutatePage(pageId, (page, hlc) => {
@@ -4343,6 +4347,47 @@ export function useWorkspaceEngine() {
     });
   }, [enqueueEncryptedPage, nextHlc, pushUndoSnapshot]);
 
+  const startCleanSlateWorkspace = useCallback(() => {
+    try {
+      window.localStorage.setItem('folio_empty_workspace_mode', '1');
+    } catch {
+      // Ignore storage error
+    }
+    const hlc = nextHlc();
+    setWorkspace((prev) => {
+      const idsToTrash = Object.values(prev.pages)
+        .filter((p) => !p.isTrashed)
+        .map((p) => p.id);
+      if (idsToTrash.length > 0) {
+        pushUndoSnapshot(prev.pages, idsToTrash, 'Start fresh workspace', false);
+      }
+      const nextPages: Record<string, NotionPage> = {};
+      const touched: NotionPage[] = [];
+      const now = Date.now();
+      for (const [id, p] of Object.entries(prev.pages)) {
+        if (!p.isTrashed) {
+          const trashedPage: NotionPage = {
+            ...p,
+            isFavorite: false,
+            isPinnedProject: false,
+            isTrashed: true,
+            updatedAt: now,
+            hlc,
+          };
+          nextPages[id] = trashedPage;
+          touched.push(trashedPage);
+        } else {
+          nextPages[id] = p;
+        }
+      }
+      workspacePagesRef.current = nextPages;
+      const nextWs: WorkspaceState = { ...prev, pages: nextPages, lastHlc: hlc };
+      void saveLocalWorkspace(nextWs);
+      void enqueueEncryptedPagesBatch(touched, nextPages);
+      return nextWs;
+    });
+  }, [enqueueEncryptedPagesBatch, nextHlc, pushUndoSnapshot]);
+
   const loadSampleContinuityProjects = useCallback(() => {
     try {
       window.localStorage.removeItem('folio_empty_workspace_mode');
@@ -4457,6 +4502,7 @@ export function useWorkspaceEngine() {
     applyProjectMigrationPlan,
     applyProposalLocally,
     startEmptyWorkspace,
+    startCleanSlateWorkspace,
     loadSampleContinuityProjects,
     retryPendingAttachments,
     canUndo: historyMeta.canUndo,

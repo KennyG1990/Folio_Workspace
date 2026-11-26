@@ -58,13 +58,28 @@ import {
   getServerGeminiClient,
   handleJarvisLiveWebSocketConnection,
   JARVIS_MODELS,
+  runJarvisReactiveEvent,
   runJarvisTurn,
   syncJarvisSemanticIndex,
   synthesizeJarvisSpeech,
+  synthesizeMeetingNotesWithGemini,
+  generateStartFreshWorkspacePlanWithGemini,
   transcribeJarvisAudio,
   upsertJarvisMemory,
   verifyFirebaseGoogleIdToken,
 } from './src/server/jarvisEngine';
+import {
+  createGuestBooking,
+  drainConfirmedBookings,
+  drainPublicFormSubmissions,
+  getPublicBookingView,
+  getPublicFormByToken,
+  publishBookingProfile,
+  publishPublicForm,
+  resolveWalkthroughClipPath,
+  saveWalkthroughClip,
+  submitPublicFormEntry,
+} from './src/server/saasSuiteStore';
 import { JARVIS_VOICE_OPTIONS, type JarvisVoiceName } from './src/lib/jarvisHarness';
 import { maskSecretHint, parseWorkflowYaml } from './src/lib/folioActions';
 import {
@@ -204,6 +219,7 @@ import {
   changeUserPassword,
   clearSessionCookie,
   getAuthBootstrapStatus,
+  loginOrRegisterGoogleAccount,
   loginUserAccount,
   logoutUserSession,
   registerUserAccount,
@@ -216,6 +232,11 @@ import {
   verifyCleanServerProjectRestore,
   type CleanServerProjectBackupBundle,
 } from './src/lib/activeProjectReadiness';
+import {
+  clipExternalUrlToMarkdown,
+  getSqliteHealthTelemetry,
+  runSqliteMaintenanceAndRollingBackup,
+} from './src/server/sqliteReliability';
 import type {
   AgentMetricsWindow,
   AiProviderId,
@@ -723,6 +744,7 @@ async function bootstrapServer() {
   app.use('/api/security/claim-admin', authRateLimiter);
   app.use('/api/auth/login', authRateLimiter);
   app.use('/api/auth/register', authRateLimiter);
+  app.use('/api/auth/google-login', authRateLimiter);
   app.use('/api/auth/change-password', authRateLimiter);
   app.use('/api/github/webhook', authRateLimiter);
   app.use('/api', apiRateLimiter);
@@ -8422,6 +8444,51 @@ async function bootstrapServer() {
     }
   });
 
+  const GoogleLoginSchema = z.object({
+    idToken: z.string().trim().min(20).max(8192),
+  });
+
+  app.post('/api/auth/google-login', async (req, res) => {
+    const parsed = GoogleLoginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Valid Google sign-in token is required.' });
+      return;
+    }
+    const verified = await verifyFirebaseGoogleIdToken(parsed.data.idToken);
+    if (!verified.ok) {
+      res.status(401).json({ error: verified.error });
+      return;
+    }
+    try {
+      const result = await loginOrRegisterGoogleAccount(prisma, {
+        email: verified.identity.email,
+        displayName: verified.identity.name,
+        userAgent: String(req.headers['user-agent'] || ''),
+      });
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      await ensureJarvisPersonaAndSeedMemory(prisma).catch(() => {});
+      await prisma.jarvisPersona
+        .updateMany({
+          where: { id: 'default' },
+          data: { googleEmail: verified.identity.email },
+        })
+        .catch(() => {});
+      setSessionCookie(res, result.sessionToken);
+      res.json({
+        user: result.user,
+        sessionToken: result.sessionToken,
+        expiresAt: result.expiresAt,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Google sign-in could not be completed.',
+      });
+    }
+  });
+
   app.post('/api/auth/logout', async (req, res) => {
     try {
       await logoutUserSession(prisma, req);
@@ -10266,12 +10333,41 @@ async function bootstrapServer() {
     res.json({ ok: true, ...stats });
   });
 
+  const jarvisEnvironmentTelemetrySchema = z.object({
+    workspaceName: z.string().max(160),
+    themeMode: z.enum(['day', 'night']),
+    aeroGlassEnabled: z.boolean(),
+    aeroVariant: z.enum(['win7-day', 'vista-night', 'classic-solid']),
+    sidebarOpen: z.boolean(),
+    editorMode: z.enum(['blocks', 'markdown']),
+    splitPeekTitle: z.string().max(240).nullable(),
+    syncStatus: z.string().max(120),
+    vaultLocked: z.boolean(),
+    privateVaultPageCount: z.number().int().min(0).max(10000),
+    trashedPageCount: z.number().int().min(0).max(10000),
+    openProposalsCount: z.number().int().min(0).max(10000),
+    openAgentBlockers: z.number().int().min(0).max(10000),
+    unreadMentionsCount: z.number().int().min(0).max(10000),
+    localTimeLabel: z.string().max(64),
+    recentUiEvents: z
+      .array(
+        z.object({
+          kind: z.enum(['theme', 'glass', 'navigation', 'workspace_edit']),
+          summary: z.string().max(240),
+          atIso: z.string().max(48),
+        })
+      )
+      .max(12),
+  });
+
   const jarvisTurnSchema = z.object({
     sessionId: z.string().max(120).optional(),
     message: z.string().trim().min(1).max(6000),
     modality: z.enum(['text', 'voice']).optional(),
     activeView: z.string().max(64).optional(),
     activePageId: z.string().max(160).nullable().optional(),
+    environmentTelemetry: jarvisEnvironmentTelemetrySchema.nullable().optional(),
+    privateVaultTitles: z.array(z.string().max(200)).max(50).optional(),
     workspaceEntities: z
       .array(
         z.object({
@@ -10284,8 +10380,10 @@ async function bootstrapServer() {
           owner: z.string().max(80).optional(),
           outcome: z.string().max(400).optional(),
           nextAction: z.string().max(400).optional(),
+          blockerSummary: z.string().max(320).optional(),
           openTaskCount: z.number().int().min(0).max(10000).optional(),
           totalTaskCount: z.number().int().min(0).max(10000).optional(),
+          todoPreview: z.array(z.string().max(200)).max(6).optional(),
           blockSnippet: z.string().max(600).optional(),
         })
       )
@@ -10313,6 +10411,8 @@ async function bootstrapServer() {
       activeView: parsed.data.activeView,
       activePageId: parsed.data.activePageId,
       workspaceEntities: parsed.data.workspaceEntities,
+      environmentTelemetry: parsed.data.environmentTelemetry,
+      privateVaultTitles: parsed.data.privateVaultTitles,
     });
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
@@ -10323,6 +10423,39 @@ async function bootstrapServer() {
       ...result,
       session: sessionDetail,
     });
+  });
+
+  const jarvisReactEventSchema = z.object({
+    sessionId: z.string().max(120).optional(),
+    eventType: z.enum(['theme_changed', 'glass_changed', 'appearance_changed']),
+    humanSummary: z.string().trim().min(3).max(320),
+    fallbackComment: z.string().trim().min(3).max(240),
+    activeView: z.string().max(64).optional(),
+    environmentTelemetry: jarvisEnvironmentTelemetrySchema.nullable().optional(),
+  });
+
+  app.post('/api/jarvis/react-event', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const parsed = jarvisReactEventSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid reactive event payload.' });
+      return;
+    }
+    const reaction = await runJarvisReactiveEvent(prisma, {
+      workspaceId: 'default',
+      sessionId: parsed.data.sessionId,
+      userEmail: caller.email,
+      eventType: parsed.data.eventType,
+      humanSummary: parsed.data.humanSummary,
+      fallbackComment: parsed.data.fallbackComment,
+      activeView: parsed.data.activeView,
+      environmentTelemetry: parsed.data.environmentTelemetry,
+    });
+    res.json(reaction);
   });
 
   const jarvisSttSchema = z.object({
@@ -10381,6 +10514,330 @@ async function bootstrapServer() {
     }
     res.json(result);
   });
+
+  // ---------------------------------------------------------------------------
+  // 16B. SQLITE WAL RELIABILITY & SSRF-SAFE READWISE-STYLE WEB CLIPPER
+  // ---------------------------------------------------------------------------
+  void runSqliteMaintenanceAndRollingBackup(prisma).catch(() => {});
+  const sqliteMaintenanceTimer = setInterval(() => {
+    void runSqliteMaintenanceAndRollingBackup(prisma).catch(() => {});
+  }, 10 * 60 * 1000);
+  sqliteMaintenanceTimer.unref();
+
+  app.get('/api/system/db-health', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const telemetry = await getSqliteHealthTelemetry(prisma);
+    res.json({ ok: true, ...telemetry });
+  });
+
+  app.post('/api/system/db-checkpoint', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const telemetry = await runSqliteMaintenanceAndRollingBackup(prisma, {
+      forceSnapshot: true,
+    });
+    res.json({ ok: true, ...telemetry });
+  });
+
+  const webClipperSchema = z.object({
+    url: z.string().trim().url().max(2048),
+  });
+
+  app.post('/api/clipper/extract', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const parsed = webClipperSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Enter a valid http:// or https:// URL to clip.' });
+      return;
+    }
+    try {
+      const clipped = await clipExternalUrlToMarkdown(parsed.data.url);
+      res.json({ ok: true, article: clipped });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not clip URL.';
+      const status = /rejected|private|loopback|metadata|http\/https|credentials/i.test(msg)
+        ? 400
+        : 422;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  const meetingSynthesizeSchema = z.object({
+    meetingTitle: z.string().max(240).optional(),
+    roughNotes: z.string().max(25000).optional(),
+    transcript: z.string().max(25000).optional(),
+    projectName: z.string().max(160).optional(),
+  });
+
+  app.post('/api/meetings/synthesize', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const parsed = meetingSynthesizeSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid meeting notes payload.' });
+      return;
+    }
+    const result = await synthesizeMeetingNotesWithGemini(caller.email, parsed.data);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, synthesis: result.synthesis });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 16K. START FRESH ONBOARDING, WALKTHROUGH CLIPS, PUBLIC FORMS & BOOKINGS
+  // ---------------------------------------------------------------------------
+  app.post('/api/onboarding/build-workspace', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const result = await generateStartFreshWorkspacePlanWithGemini(caller.email, body);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    for (let i = 0; i < result.plan.jarvisMemories.length; i++) {
+      const fact = result.plan.jarvisMemories[i];
+      try {
+        await upsertJarvisMemory(prisma, {
+          category: 'project',
+          memoryKey: `start_fresh_${i}_${fact.slice(0, 28)}`,
+          content: fact,
+          importance: 4,
+          pinned: i === 0,
+        });
+      } catch {
+        // Non-fatal if SQLite memory row already exists
+      }
+    }
+    res.json({ ok: true, plan: result.plan });
+  });
+
+  app.post('/api/walkthroughs/upload', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const saved = saveWalkthroughClip(body);
+    if (!saved.ok) {
+      res.status(saved.status).json({ error: saved.error });
+      return;
+    }
+    if (saved.transcript) {
+      try {
+        await upsertJarvisMemory(prisma, {
+          category: 'fact',
+          memoryKey: `walkthrough_${saved.fileName}`,
+          content: `Walkthrough clip "${saved.title}": ${saved.transcript.slice(0, 320)}`,
+          importance: 3,
+        });
+      } catch {
+        // Ignore duplicate memory
+      }
+    }
+    res.json({
+      ok: true,
+      fileName: saved.fileName,
+      mediaPath: `/api/walkthroughs/media/${saved.fileName}`,
+      kind: saved.kind,
+      mimeType: saved.mimeType,
+      title: saved.title,
+      durationSeconds: saved.durationSeconds,
+      transcript: saved.transcript,
+    });
+  });
+
+  app.get('/api/walkthroughs/media/:fileName', (req, res) => {
+    const rawFileName = typeof req.params.fileName === 'string' ? req.params.fileName : '';
+    const resolved = resolveWalkthroughClipPath(rawFileName);
+    if (!resolved) {
+      res.status(400).json({ error: 'Invalid or missing walkthrough media clip.' });
+      return;
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', resolved.mimeType);
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.sendFile(resolved.filePath);
+  });
+
+  function readOwnerKeyHeader(req: Request): string {
+    const headerVal = req.headers['x-folio-owner-key'];
+    if (typeof headerVal === 'string' && headerVal.trim()) {
+      return headerVal.trim();
+    }
+    if (req.body && typeof req.body === 'object' && typeof (req.body as Record<string, unknown>).ownerKey === 'string') {
+      return ((req.body as Record<string, unknown>).ownerKey as string).trim();
+    }
+    return '';
+  }
+
+  app.post('/api/public-forms/publish', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const ownerKey = readOwnerKeyHeader(req);
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const result = publishPublicForm({
+      ownerKey,
+      existingToken: typeof body.existingToken === 'string' ? body.existingToken : undefined,
+      databaseId: typeof body.databaseId === 'string' ? body.databaseId : '',
+      databasePageId: typeof body.databasePageId === 'string' ? body.databasePageId : '',
+      title: typeof body.title === 'string' ? body.title : '',
+      description: typeof body.description === 'string' ? body.description : undefined,
+      submitLabel: typeof body.submitLabel === 'string' ? body.submitLabel : undefined,
+      fields: Array.isArray(body.fields) ? body.fields : [],
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, form: result.form });
+  });
+
+  app.post('/api/public-forms/drain', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const ownerKey = readOwnerKeyHeader(req);
+    const result = drainPublicFormSubmissions(ownerKey);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, submissions: result.submissions });
+  });
+
+  app.get('/api/public-forms/:token', (req, res) => {
+    const token = typeof req.params.token === 'string' ? req.params.token : '';
+    const form = getPublicFormByToken(token);
+    if (!form) {
+      res.status(404).json({ error: 'Public form not found.' });
+      return;
+    }
+    res.json({ ok: true, form });
+  });
+
+  app.post('/api/public-forms/:token/submit', (req, res) => {
+    const token = typeof req.params.token === 'string' ? req.params.token : '';
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const result = submitPublicFormEntry(token, body);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, submissionId: result.submissionId });
+  });
+
+  app.post('/api/public-bookings/publish', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const ownerKey = readOwnerKeyHeader(req);
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const configRaw =
+      body.config && typeof body.config === 'object'
+        ? (body.config as Record<string, unknown>)
+        : {};
+    const result = publishBookingProfile({
+      ownerKey,
+      existingToken: typeof body.existingToken === 'string' ? body.existingToken : undefined,
+      config: {
+        title: typeof configRaw.title === 'string' ? configRaw.title : '30-Minute Meeting',
+        hostName: typeof configRaw.hostName === 'string' ? configRaw.hostName : caller.name || 'Host',
+        description: typeof configRaw.description === 'string' ? configRaw.description : '',
+        durationMinutes:
+          configRaw.durationMinutes === 15 ||
+          configRaw.durationMinutes === 30 ||
+          configRaw.durationMinutes === 45 ||
+          configRaw.durationMinutes === 60
+            ? configRaw.durationMinutes
+            : 30,
+        dayStartMinutes: Number(configRaw.dayStartMinutes) || 540,
+        dayEndMinutes: Number(configRaw.dayEndMinutes) || 1020,
+        protectFocusBlocks: configRaw.protectFocusBlocks !== false,
+      },
+      busyIntervals: Array.isArray(body.busyIntervals) ? body.busyIntervals : [],
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      profile: result.profile,
+      confirmedCount: result.confirmedCount,
+    });
+  });
+
+  app.post('/api/public-bookings/owner/drain', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const ownerKey = readOwnerKeyHeader(req);
+    const result = drainConfirmedBookings(ownerKey);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, bookings: result.bookings });
+  });
+
+  app.get('/api/public-bookings/:token', (req, res) => {
+    const token = typeof req.params.token === 'string' ? req.params.token : '';
+    const rawDate = typeof req.query.date === 'string' ? req.query.date : '';
+    const fallbackDate = new Date();
+    const defaultDateKey = `${fallbackDate.getFullYear()}-${String(
+      fallbackDate.getMonth() + 1
+    ).padStart(2, '0')}-${String(fallbackDate.getDate()).padStart(2, '0')}`;
+    const dateKey = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : defaultDateKey;
+
+    const view = getPublicBookingView(token, dateKey);
+    if (!view) {
+      res.status(404).json({ error: 'Booking page not found.' });
+      return;
+    }
+    res.json({ ok: true, ...view });
+  });
+
+  app.post('/api/public-bookings/:token/book', (req, res) => {
+    const token = typeof req.params.token === 'string' ? req.params.token : '';
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const result = createGuestBooking(token, body);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, booking: result.booking });
+  });
+
 
   // Express error boundary for API routes so database/runtime errors return JSON 500
   // instead of crashing the HTTP + WebSocket server process.
