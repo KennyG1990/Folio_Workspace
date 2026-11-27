@@ -42,10 +42,16 @@ import {
   type JarvisWorkspaceEntityDigest,
 } from './lib/jarvisHarness';
 import {
+  computeTodayFocusSummary,
   cycleLinearPriority,
   extractActionableWorkspaceTasks,
+  extractCalendarBusyRangesForDate,
+  filterCalendarEventsForDate,
   formatDateKeyLocal,
   formatMinutesAsClock,
+  insertTaskAtTimelineIndex,
+  reconcilePlannerWithWorkspacePages,
+  reorderScheduledBlocksWithCascade,
   rolloverUnfinishedBlocks,
   scheduleTaskIntoToday,
   type LinearQuickIssueDraft,
@@ -53,6 +59,14 @@ import {
   type TodayScheduledBlock,
   type WorkspaceActionableTask,
 } from './lib/todayAndLinearEngine';
+import {
+  clearCachedWorkspaceAccessToken,
+  subscribeGoogleWorkspaceAuth,
+} from './lib/googleDriveAuth';
+import {
+  fetchUpcomingGoogleCalendarEvents,
+  GoogleCalendarAuthError,
+} from './lib/googleCalendar';
 import {
   resolveAppearanceDescriptor,
   type JarvisEnvironmentTelemetry,
@@ -78,8 +92,41 @@ import {
   PublicBookingPageView,
   PublicIntakeFormView,
 } from './components/PublicFormAndBookingViews';
+import {
+  ClientPortalPublishModal,
+  PublicClientPortalGuestView,
+  PublicProposalGuestView,
+} from './components/PublicProposalAndPortalViews';
+import {
+  createDefaultFlowchartConfig,
+  createDefaultProposalEstimateConfig,
+  formatProposalMoney,
+} from './lib/clientsAndFlowchartEngine';
 import { MobileBottomNav } from './components/JarvisCommuteModal';
 import { OfflineIndicator } from './components/PWAInstallBanner';
+import { PublicSaasLandingPage } from './components/PublicSaasLandingPage';
+import { PublicTrustCenterModal } from './components/PublicTrustCenterModal';
+import {
+  WorkspaceBillingAndTeamModal,
+  type SaasWorkspaceListItemDto,
+  type WorkspaceAdminTabId,
+} from './components/WorkspaceBillingAndTeamModal';
+import {
+  SelfHostedUpdateModal,
+  type ClientUpdateStatusDto,
+} from './components/SelfHostedUpdateModal';
+import type { ImportModalTabId } from './components/NotionObsidianImportModal';
+import {
+  buildPortableWorkspaceExportBundle,
+  mergeTodayPlannerStates,
+  SAAS_PLAN_DEFINITIONS,
+  type SaasPlanTierId,
+  type SyncedTodayPlannerEnvelopePayload,
+} from './lib/saasSwitchingEngine';
+
+const ClientsHubView = React.lazy(() =>
+  import('./components/ClientsHubView').then((m) => ({ default: m.ClientsHubView }))
+);
 
 const JarvisCommuteModal = React.lazy(() =>
   import('./components/JarvisCommuteModal').then((m) => ({ default: m.JarvisCommuteModal }))
@@ -213,8 +260,91 @@ import type {
   WorkspaceNotificationRecord,
 } from './types/notion';
 
+function getPlannerStorageKey(workspaceId: string): string {
+  const normalized = (workspaceId || 'default').trim() || 'default';
+  return normalized === 'default'
+    ? 'folio_today_planner_v1'
+    : `folio_today_planner_v1::${normalized}`;
+}
+
+function loadPlannerStateFromStorage(workspaceId: string): TodayPlannerPersistedState {
+  if (typeof window === 'undefined') {
+    return { dailyCapacityMinutes: 360, blocksByDate: {} };
+  }
+  try {
+    const raw = localStorage.getItem(getPlannerStorageKey(workspaceId));
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<TodayPlannerPersistedState>;
+      return {
+        dailyCapacityMinutes:
+          typeof parsed.dailyCapacityMinutes === 'number' && parsed.dailyCapacityMinutes >= 60
+            ? parsed.dailyCapacityMinutes
+            : 360,
+        blocksByDate:
+          parsed.blocksByDate && typeof parsed.blocksByDate === 'object'
+            ? parsed.blocksByDate
+            : {},
+      };
+    }
+  } catch {
+    // Ignore storage parse error
+  }
+  return { dailyCapacityMinutes: 360, blocksByDate: {} };
+}
+
 export default function App() {
-  const engine = useWorkspaceEngine();
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>(() => {
+    if (typeof window === 'undefined') return 'default';
+    return sessionStorage.getItem('folio_active_workspace_id') || 'default';
+  });
+  // Self-hosted User Account & Session State (token held strictly in React memory + HttpOnly cookie)
+  const [authLoaded, setAuthLoaded] = useState(false);
+  const [authUser, setAuthUser] = useState<AuthUserProfile | null>(null);
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [accountCount, setAccountCount] = useState<number>(0);
+  const [publicDemoMode, setPublicDemoMode] = useState<boolean>(false);
+  const [updateStatus, setUpdateStatus] = useState<ClientUpdateStatusDto | null>(null);
+  const [selfHostModal, setSelfHostModal] = useState<{
+    open: boolean;
+    tab: 'updates' | 'license' | 'setup';
+  }>({ open: false, tab: 'updates' });
+  const [sandboxActive, setSandboxActive] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('sandbox') === '1';
+  });
+
+  const isPublicSandboxSession = sandboxActive && !authUser;
+  const effectiveWorkspaceId = isPublicSandboxSession
+    ? 'public_sandbox_demo'
+    : activeWorkspaceId;
+
+  const plannerUpdatedAtRef = useRef<number>(Date.now());
+  const skipNextPlannerPushRef = useRef<boolean>(false);
+
+  const [todayPlannerState, setTodayPlannerState] = useState<TodayPlannerPersistedState>(() =>
+    loadPlannerStateFromStorage(
+      typeof window !== 'undefined'
+        ? new URLSearchParams(window.location.search).get('sandbox') === '1'
+          ? 'public_sandbox_demo'
+          : sessionStorage.getItem('folio_active_workspace_id') || 'default'
+        : 'default'
+    )
+  );
+
+  const handleRemotePlannerPayload = (remote: SyncedTodayPlannerEnvelopePayload) => {
+    setTodayPlannerState((prev) => {
+      const res = mergeTodayPlannerStates(prev, plannerUpdatedAtRef.current, remote);
+      if (!res.changed) return prev;
+      plannerUpdatedAtRef.current = res.mergedUpdatedAtMs;
+      skipNextPlannerPushRef.current = true;
+      return res.merged;
+    });
+  };
+
+  const engine = useWorkspaceEngine({
+    workspaceId: effectiveWorkspaceId,
+    onRemotePlannerPayload: handleRemotePlannerPayload,
+  });
 
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
@@ -275,6 +405,7 @@ export default function App() {
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [importInitialTab, setImportInitialTab] = useState<ImportModalTabId>('notion');
   const [captureOpen, setCaptureOpen] = useState(false);
   const [publishOpen, setPublishOpen] = useState(false);
   const [quickIssueOpen, setQuickIssueOpen] = useState(false);
@@ -300,30 +431,6 @@ export default function App() {
     }
     return DEFAULT_PERSONA_PREFERENCES;
   });
-  const [todayPlannerState, setTodayPlannerState] = useState<TodayPlannerPersistedState>(() => {
-    if (typeof window === 'undefined') {
-      return { dailyCapacityMinutes: 360, blocksByDate: {} };
-    }
-    try {
-      const raw = localStorage.getItem('folio_today_planner_v1');
-      if (raw) {
-        const parsed = JSON.parse(raw) as Partial<TodayPlannerPersistedState>;
-        return {
-          dailyCapacityMinutes:
-            typeof parsed.dailyCapacityMinutes === 'number' && parsed.dailyCapacityMinutes >= 60
-              ? parsed.dailyCapacityMinutes
-              : 360,
-          blocksByDate:
-            parsed.blocksByDate && typeof parsed.blocksByDate === 'object'
-              ? parsed.blocksByDate
-              : {},
-        };
-      }
-    } catch {
-      // Ignore storage parse error
-    }
-    return { dailyCapacityMinutes: 360, blocksByDate: {} };
-  });
   const [commentsDrawer, setCommentsDrawer] = useState<{
     open: boolean;
     blockId: string | null;
@@ -336,12 +443,33 @@ export default function App() {
   const [libraryInitialTab, setLibraryInitialTab] = useState<LibraryTabId>('recents');
   const [commandToast, setCommandToast] = useState<string | null>(null);
 
-  // Self-hosted User Account & Session State (token held strictly in React memory + HttpOnly cookie)
-  const [authLoaded, setAuthLoaded] = useState(false);
-  const [authUser, setAuthUser] = useState<AuthUserProfile | null>(null);
-  const [authToken, setAuthToken] = useState<string | null>(null);
-  const [accountCount, setAccountCount] = useState<number>(0);
-  const [showAuthScreen, setShowAuthScreen] = useState<boolean>(false);
+  const [initialMagicToken, setInitialMagicToken] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('magicToken');
+  });
+  const [initialResetToken, setInitialResetToken] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('resetToken');
+  });
+  const [showAuthScreen, setShowAuthScreen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const p = new URLSearchParams(window.location.search);
+    return Boolean(p.get('login') === '1' || p.get('magicToken') || p.get('resetToken'));
+  });
+  const [authInitialMode, setAuthInitialMode] = useState<'login' | 'register'>('login');
+  const [pendingPlanSelection, setPendingPlanSelection] = useState<{
+    tier: SaasPlanTierId;
+    cadence: 'monthly' | 'annual';
+  } | null>(null);
+  const [trustCenterOpen, setTrustCenterOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('trust') === '1';
+  });
+  const [workspaceAdminModal, setWorkspaceAdminModal] = useState<{
+    open: boolean;
+    tab: WorkspaceAdminTabId;
+  }>({ open: false, tab: 'workspaces' });
+  const [saasWorkspaces, setSaasWorkspaces] = useState<SaasWorkspaceListItemDto[]>([]);
   const [offlineBypass, setOfflineBypass] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     return new URLSearchParams(window.location.search).get('autostart') === '1';
@@ -360,26 +488,61 @@ export default function App() {
     if (typeof window === 'undefined') return null;
     return new URLSearchParams(window.location.search).get('publicBooking');
   });
+  const [publicProposalToken, setPublicProposalToken] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('publicProposal');
+  });
+  const [clientPortalToken, setClientPortalToken] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('clientPortal');
+  });
+  const [portalModalState, setPortalModalState] = useState<{
+    open: boolean;
+    project: NotionPage | null;
+  }>({ open: false, project: null });
   const [meetingsActiveTab, setMeetingsActiveTab] = useState<'meetings' | 'booking'>('meetings');
   const [publishedBookingToken, setPublishedBookingToken] = useState<string | null>(null);
 
   useEffect(() => {
     const handleOpenPreview = (e: Event) => {
-      const detail = (e as CustomEvent<{ publicForm?: string; publicBooking?: string }>).detail;
+      const detail = (
+        e as CustomEvent<{
+          publicForm?: string;
+          publicBooking?: string;
+          publicProposal?: string;
+          clientPortal?: string;
+        }>
+      ).detail;
       if (detail?.publicForm) {
         setPublicBookingToken(null);
+        setPublicProposalToken(null);
+        setClientPortalToken(null);
         setPublicFormToken(detail.publicForm);
       } else if (detail?.publicBooking) {
         setPublicFormToken(null);
+        setPublicProposalToken(null);
+        setClientPortalToken(null);
         setActiveView('meetings');
         setMeetingsActiveTab('booking');
         setPublicBookingToken(detail.publicBooking);
+      } else if (detail?.publicProposal) {
+        setPublicFormToken(null);
+        setPublicBookingToken(null);
+        setClientPortalToken(null);
+        setPublicProposalToken(detail.publicProposal);
+      } else if (detail?.clientPortal) {
+        setPublicFormToken(null);
+        setPublicBookingToken(null);
+        setPublicProposalToken(null);
+        setClientPortalToken(detail.clientPortal);
       }
     };
     const handlePopState = () => {
       const params = new URLSearchParams(window.location.search);
       setPublicFormToken(params.get('publicForm'));
       setPublicBookingToken(params.get('publicBooking'));
+      setPublicProposalToken(params.get('publicProposal'));
+      setClientPortalToken(params.get('clientPortal'));
     };
     window.addEventListener('folio:open-public-preview', handleOpenPreview);
     window.addEventListener('popstate', handlePopState);
@@ -513,17 +676,27 @@ export default function App() {
     let active = true;
     fetch('/api/auth/status', { credentials: 'same-origin' })
       .then((r) => (r.ok ? r.json() : null))
-      .then((data: { accountCount?: number; authenticated?: boolean; user?: AuthUserProfile | null } | null) => {
-        if (!active) return;
-        if (data) {
-          setAccountCount(typeof data.accountCount === 'number' ? data.accountCount : 0);
-          if (data.authenticated && data.user) {
-            setAuthUser(data.user);
-            engine.setDisplayName(data.user.displayName);
+      .then(
+        (
+          data: {
+            accountCount?: number;
+            authenticated?: boolean;
+            publicDemoMode?: boolean;
+            user?: AuthUserProfile | null;
+          } | null
+        ) => {
+          if (!active) return;
+          if (data) {
+            setAccountCount(typeof data.accountCount === 'number' ? data.accountCount : 0);
+            setPublicDemoMode(Boolean(data.publicDemoMode));
+            if (data.authenticated && data.user) {
+              setAuthUser(data.user);
+              engine.setDisplayName(data.user.displayName);
+            }
           }
+          setAuthLoaded(true);
         }
-        setAuthLoaded(true);
-      })
+      )
       .catch(() => {
         if (!active) return;
         setAuthLoaded(true);
@@ -533,8 +706,38 @@ export default function App() {
     };
   }, []);
 
+  // Poll self-hosted update status on boot and every 15 minutes so online hosts surface
+  // "Update vX.Y.Z Available — Click to Update" automatically.
+  useEffect(() => {
+    let cancelled = false;
+    const checkUpdates = () => {
+      fetch('/api/system/update/status', { credentials: 'same-origin' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: ClientUpdateStatusDto | null) => {
+          if (!cancelled && data && typeof data.installedVersion === 'string') {
+            setUpdateStatus(data);
+          }
+        })
+        .catch(() => {
+          // Offline / LAN-only environment — manual .tar.gz update remains available
+        });
+    };
+    checkUpdates();
+    const timer = window.setInterval(checkUpdates, 15 * 60 * 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
   // Initial load of open blocker count + reviewable proposals + continuity signals
   const refreshContinuityState = () => {
+    if (isPublicSandboxSession) {
+      setProposals([]);
+      setOpenCommentThreads([]);
+      setUnreadMentions([]);
+      return;
+    }
     fetch('/api/proposals')
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
@@ -558,6 +761,13 @@ export default function App() {
   };
 
   useEffect(() => {
+    if (isPublicSandboxSession) {
+      setProposals([]);
+      setOpenCommentThreads([]);
+      setUnreadMentions([]);
+      setOpenAgentBlockers(0);
+      return;
+    }
     refreshContinuityState();
     fetch('/api/agents/channels')
       .then((r) => (r.ok ? r.json() : null))
@@ -573,7 +783,7 @@ export default function App() {
       .catch(() => {
         // Offline safe
       });
-  }, [engine.agentBoardEventTick, inboxRefreshTick]);
+  }, [engine.agentBoardEventTick, inboxRefreshTick, isPublicSandboxSession]);
 
   // Browser Back / Forward navigation synchronization
   useEffect(() => {
@@ -632,13 +842,102 @@ export default function App() {
     }, 2600);
   };
 
+  const [workspaceCalendarEvents, setWorkspaceCalendarEvents] = useState<SidebarCalendarEvent[]>(
+    []
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const unsubscribe = subscribeGoogleWorkspaceAuth((state) => {
+      if (!state.accessToken || state.needsAuth) {
+        if (!cancelled) setWorkspaceCalendarEvents([]);
+        return;
+      }
+      fetchUpcomingGoogleCalendarEvents(state.accessToken, {
+        maxResults: 30,
+        daysAhead: 14,
+      })
+        .then((events) => {
+          if (!cancelled) setWorkspaceCalendarEvents(events);
+        })
+        .catch((err) => {
+          if (err instanceof GoogleCalendarAuthError) {
+            clearCachedWorkspaceAccessToken();
+          }
+          if (!cancelled) setWorkspaceCalendarEvents([]);
+        });
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, []);
+
+  const refreshSaasWorkspaces = () => {
+    if (isPublicSandboxSession) {
+      setSaasWorkspaces([]);
+      return;
+    }
+    fetch('/api/saas/workspaces', {
+      credentials: 'same-origin',
+      headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { workspaces?: SaasWorkspaceListItemDto[] } | null) => {
+        if (Array.isArray(data?.workspaces)) {
+          setSaasWorkspaces(data.workspaces);
+        }
+      })
+      .catch(() => null);
+  };
+
+  useEffect(() => {
+    if (!authLoaded) return;
+    refreshSaasWorkspaces();
+  }, [authLoaded, authUser?.id, authToken, isPublicSandboxSession]);
+
+  useEffect(() => {
+    if (!isPublicSandboxSession) {
+      try {
+        sessionStorage.setItem('folio_active_workspace_id', activeWorkspaceId);
+      } catch {
+        // Ignore storage failure
+      }
+    }
+    skipNextPlannerPushRef.current = true;
+    setTodayPlannerState(loadPlannerStateFromStorage(effectiveWorkspaceId));
+  }, [activeWorkspaceId, effectiveWorkspaceId, isPublicSandboxSession]);
+
+  useEffect(() => {
+    setTodayPlannerState((prev) =>
+      reconcilePlannerWithWorkspacePages(prev, engine.workspace.pages)
+    );
+  }, [engine.workspace.pages]);
+
   useEffect(() => {
     try {
-      localStorage.setItem('folio_today_planner_v1', JSON.stringify(todayPlannerState));
+      localStorage.setItem(
+        getPlannerStorageKey(effectiveWorkspaceId),
+        JSON.stringify(todayPlannerState)
+      );
     } catch {
       // Ignore storage quota failure
     }
-  }, [todayPlannerState]);
+    if (skipNextPlannerPushRef.current || isPublicSandboxSession) {
+      skipNextPlannerPushRef.current = false;
+      return;
+    }
+    plannerUpdatedAtRef.current = Date.now();
+    const timer = window.setTimeout(() => {
+      void engine.syncEncryptedPlannerState(todayPlannerState);
+    }, 650);
+    return () => window.clearTimeout(timer);
+  }, [
+    effectiveWorkspaceId,
+    isPublicSandboxSession,
+    engine.syncEncryptedPlannerState,
+    todayPlannerState,
+  ]);
 
   useEffect(() => {
     try {
@@ -659,6 +958,7 @@ export default function App() {
       captureOpen ||
       publishOpen ||
       settingsModal.open ||
+      selfHostModal.open ||
       aiPanel.open ||
       quickIssueOpen ||
       webClipperOpen ||
@@ -862,6 +1162,19 @@ export default function App() {
         pr.status === 'conflict'
     ).length;
 
+    const todayKey = formatDateKeyLocal();
+    const todayBlocks = todayPlannerState.blocksByDate[todayKey] ?? [];
+    const todayCalEvents = filterCalendarEventsForDate(workspaceCalendarEvents, todayKey);
+    const todaySummary = computeTodayFocusSummary(
+      todayBlocks,
+      todayCalEvents,
+      todayPlannerState.dailyCapacityMinutes || 360
+    );
+    const nextOpenBlock = todayBlocks.find((b) => !b.completed) ?? null;
+    const todayNextBlockSummary = nextOpenBlock
+      ? `${formatMinutesAsClock(nextOpenBlock.startMinutes)} ${nextOpenBlock.title} (${nextOpenBlock.durationMinutes}m)`
+      : null;
+
     return {
       workspaceName: (engine.workspace.workspaceName || 'Folio Workspace').slice(0, 120),
       themeMode: appearance.themeMode,
@@ -879,6 +1192,11 @@ export default function App() {
       unreadMentionsCount: unreadMentions.length,
       localTimeLabel: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       recentUiEvents: [],
+      todayScheduledCount: todaySummary.totalBlocksCount,
+      todayCompletedCount: todaySummary.completedBlocksCount,
+      todayTaskCompletionPct: todaySummary.taskCompletionPercent,
+      todayFocusCompletionPct: todaySummary.focusCompletionPercent,
+      todayNextBlockSummary,
     };
   }, [
     aeroGlassMode,
@@ -892,7 +1210,10 @@ export default function App() {
     proposals,
     sidebarOpen,
     splitPageId,
+    todayPlannerState.blocksByDate,
+    todayPlannerState.dailyCapacityMinutes,
     unreadMentions.length,
+    workspaceCalendarEvents,
   ]);
 
   const executeJarvisActionsRef = useRef<(actions: JarvisClientAction[]) => void>(() => {});
@@ -1079,8 +1400,12 @@ export default function App() {
 
         setTodayPlannerState((prev) => {
           const existing = prev.blocksByDate[bk.dateKey] || [];
+          const bookingBlkId = `booking_blk_${bk.id}`;
+          if (existing.some((b) => b.id === bookingBlkId)) {
+            return prev;
+          }
           const nextBlock: TodayScheduledBlock = {
-            id: `booking_blk_${bk.id}`,
+            id: bookingBlkId,
             dateKey: bk.dateKey,
             taskId: null,
             pageId: createdPageId,
@@ -1093,6 +1418,7 @@ export default function App() {
             priority: 'high',
             completed: false,
             rolledOverCount: 0,
+            isFixedTimeSlot: true,
           };
           return {
             ...prev,
@@ -1115,21 +1441,189 @@ export default function App() {
     }
   };
 
+  const handleSyncProposalSignatures = async (): Promise<number> => {
+    try {
+      const resp = await fetch('/api/public-proposals/drain', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-folio-owner-key': getOrCreateInMemoryOwnerKey(),
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+        body: JSON.stringify({}),
+      });
+      if (!resp.ok) return 0;
+      const data = await resp.json().catch(() => ({}));
+      const events = Array.isArray(data?.events) ? data.events : [];
+      if (events.length === 0) return 0;
+
+      for (const ev of events) {
+        if (ev.sourcePageId && ev.sourceBlockId) {
+          const srcPage = engine.workspace.pages[ev.sourcePageId];
+          const srcBlk = srcPage?.blocks?.[ev.sourceBlockId];
+          if (srcPage && srcBlk?.proposalConfig) {
+            engine.updateBlock(srcPage.id, srcBlk.id, {
+              proposalConfig: {
+                ...srcBlk.proposalConfig,
+                publishedToken: ev.token,
+                status: 'signed',
+                signatureReceipt: ev.receipt,
+              },
+            });
+          }
+        }
+        const targetActionPage =
+          (ev.linkedProjectId && engine.workspace.pages[ev.linkedProjectId]) ||
+          (ev.sourcePageId && engine.workspace.pages[ev.sourcePageId]) ||
+          null;
+        if (targetActionPage && !targetActionPage.isTrashed && !targetActionPage.isReadOnly) {
+          const ordered = getOrderedBlocks(targetActionPage);
+          const lastBlkId = ordered.length > 0 ? ordered[ordered.length - 1].id : null;
+          const calloutId = engine.addBlock(targetActionPage.id, lastBlkId, {
+            type: 'callout',
+            icon: '✅',
+            bgColor: 'green',
+            content: `Proposal "${ev.proposalTitle}" signed by ${ev.receipt.signerName} (${formatProposalMoney(
+              ev.receipt.acceptedTotal,
+              ev.currency || 'USD'
+            )})`,
+          });
+          engine.addBlock(targetActionPage.id, calloutId, {
+            type: 'todo',
+            content: `Kickoff: ${ev.proposalTitle} (${ev.receipt.signerName})`,
+            checked: false,
+          });
+        }
+      }
+
+      showCommandToast(
+        `Synced ${events.length} signed client proposal${events.length === 1 ? '' : 's'}`
+      );
+      return events.length;
+    } catch {
+      return 0;
+    }
+  };
+
+  const handleSyncClientPortalResponses = async (): Promise<number> => {
+    try {
+      const resp = await fetch('/api/client-portals/drain', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-folio-owner-key': getOrCreateInMemoryOwnerKey(),
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+        body: JSON.stringify({}),
+      });
+      if (!resp.ok) return 0;
+      const data = await resp.json().catch(() => ({}));
+      const events = Array.isArray(data?.events) ? data.events : [];
+      if (events.length === 0) return 0;
+
+      for (const ev of events) {
+        const proj = engine.workspace.pages[ev.projectId];
+        if (!proj || proj.isTrashed || proj.isReadOnly) continue;
+        const ordered = getOrderedBlocks(proj);
+        const lastBlkId = ordered.length > 0 ? ordered[ordered.length - 1].id : null;
+
+        if (ev.item?.kind === 'approve_milestone') {
+          const rawBlkId =
+            typeof ev.item.milestoneId === 'string' && ev.item.milestoneId.startsWith('ms_')
+              ? ev.item.milestoneId.slice(3)
+              : '';
+          if (rawBlkId && proj.blocks[rawBlkId] && proj.blocks[rawBlkId].type === 'todo') {
+            engine.updateBlock(proj.id, rawBlkId, { checked: true });
+          }
+          engine.addBlock(proj.id, lastBlkId, {
+            type: 'callout',
+            icon: '✅',
+            bgColor: 'green',
+            content: `Client milestone approved by ${ev.item.authorName}: ${ev.item.milestoneTitle || 'Deliverable'}`,
+          });
+        } else if (ev.item) {
+          const noteBlkId = engine.addBlock(proj.id, lastBlkId, {
+            type: 'callout',
+            icon: '💬',
+            bgColor: 'blue',
+            content: `Client note from ${ev.item.authorName} (${ev.item.authorEmail}): ${ev.item.message}`,
+          });
+          const snippet = String(ev.item.message || '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 96);
+          if (snippet) {
+            engine.addBlock(proj.id, noteBlkId, {
+              type: 'todo',
+              content: `Reply to ${ev.item.authorName}: ${snippet}`,
+              checked: false,
+            });
+          }
+        }
+      }
+
+      showCommandToast(
+        `Synced ${events.length} client portal update${events.length === 1 ? '' : 's'}`
+      );
+      return events.length;
+    } catch {
+      return 0;
+    }
+  };
+
+  const clientSyncInFlightRef = useRef(false);
+  const handleSyncAllClientActivity = async (): Promise<number> => {
+    if (clientSyncInFlightRef.current) return 0;
+    clientSyncInFlightRef.current = true;
+    try {
+      const [a, b, c, d] = await Promise.all([
+        handleSyncPublicFormSubmissions(),
+        handleSyncConfirmedBookings(),
+        handleSyncProposalSignatures(),
+        handleSyncClientPortalResponses(),
+      ]);
+      return a + b + c + d;
+    } finally {
+      clientSyncInFlightRef.current = false;
+    }
+  };
+  const latestClientSyncRef = useRef(handleSyncAllClientActivity);
+  latestClientSyncRef.current = handleSyncAllClientActivity;
+
   useEffect(() => {
-    if (publicFormToken || publicBookingToken || publicSnapshotParams) return;
+    if (
+      publicFormToken ||
+      publicBookingToken ||
+      publicProposalToken ||
+      clientPortalToken ||
+      publicSnapshotParams
+    ) {
+      return;
+    }
     if (!authUser && !offlineBypass) return;
 
     const runSync = () => {
-      void handleSyncPublicFormSubmissions();
-      void handleSyncConfirmedBookings();
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void latestClientSyncRef.current();
     };
+    runSync();
     window.addEventListener('focus', runSync);
-    const intervalId = window.setInterval(runSync, 12000);
+    document.addEventListener('visibilitychange', runSync);
+    const intervalId = window.setInterval(runSync, 20000);
     return () => {
       window.removeEventListener('focus', runSync);
+      document.removeEventListener('visibilitychange', runSync);
       window.clearInterval(intervalId);
     };
-  }, [authUser, offlineBypass, publicBookingToken, publicFormToken, publicSnapshotParams]);
+  }, [
+    authUser,
+    clientPortalToken,
+    offlineBypass,
+    publicBookingToken,
+    publicFormToken,
+    publicProposalToken,
+    publicSnapshotParams,
+  ]);
 
   const handleApplyStartFreshPlan = (
     chosenPersonaId: WorkspacePersonaId,
@@ -1289,6 +1783,36 @@ export default function App() {
     );
   }
 
+  if (publicProposalToken) {
+    return (
+      <PublicProposalGuestView
+        token={publicProposalToken}
+        onExitToWorkspace={() => {
+          const url = new URL(window.location.href);
+          url.searchParams.delete('publicProposal');
+          window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+          setPublicProposalToken(null);
+          void handleSyncProposalSignatures();
+        }}
+      />
+    );
+  }
+
+  if (clientPortalToken) {
+    return (
+      <PublicClientPortalGuestView
+        token={clientPortalToken}
+        onExitToWorkspace={() => {
+          const url = new URL(window.location.href);
+          url.searchParams.delete('clientPortal');
+          window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+          setClientPortalToken(null);
+          void handleSyncClientPortalResponses();
+        }}
+      />
+    );
+  }
+
   if (publicSnapshotParams) {
     return (
       <PublicSnapshotViewer
@@ -1358,15 +1882,132 @@ export default function App() {
     }
   };
 
-  if (authLoaded && (showAuthScreen || (!authUser && !offlineBypass))) {
+  const handleQuickDownloadPortableBundle = () => {
+    const activeWsName =
+      saasWorkspaces.find((w) => w.id === activeWorkspaceId)?.name ||
+      engine.workspace.workspaceName ||
+      'Folio Workspace';
+    const bundle = buildPortableWorkspaceExportBundle({
+      workspaceId: activeWorkspaceId,
+      workspaceName: activeWsName,
+      pages: engine.workspace.pages,
+      todayPlannerState,
+      exportedBy: authUser?.displayName || engine.displayName || 'Workspace Owner',
+    });
+    const slug = activeWsName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '');
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${slug || 'folio-workspace'}-${new Date().toISOString().slice(0, 10)}.folio-portable.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    showCommandToast('Downloaded zero-lock-in Portable Workspace Export (.json)');
+  };
+
+  const clearUrlAuthTokens = () => {
+    setInitialMagicToken(null);
+    setInitialResetToken(null);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('magicToken');
+      url.searchParams.delete('resetToken');
+      url.searchParams.delete('login');
+      window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+    }
+  };
+
+  if (!authLoaded && !offlineBypass && !sandboxActive) {
+    return (
+      <div
+        data-testid="auth-bootstrap-shell"
+        className="min-h-screen bg-[#FBFbfa] dark:bg-[#191919]"
+        aria-busy="true"
+      />
+    );
+  }
+
+  if (authLoaded && !authUser && !offlineBypass && !sandboxActive && !showAuthScreen) {
+    return (
+      <>
+        <PublicSaasLandingPage
+          darkMode={darkMode}
+          publicDemoMode={publicDemoMode}
+          accountCount={accountCount}
+          onLaunchSandbox={() => {
+            setSandboxActive(true);
+            setShowAuthScreen(false);
+            if (typeof window !== 'undefined') {
+              const url = new URL(window.location.href);
+              url.searchParams.set('sandbox', '1');
+              window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+            }
+          }}
+          onLaunchImporterInSandbox={() => {
+            setSandboxActive(true);
+            setShowAuthScreen(false);
+            setImportInitialTab('switchers');
+            setImportOpen(true);
+          }}
+          onOpenTrustCenter={() => setTrustCenterOpen(true)}
+          onOpenAuth={(mode, selectedPlan, cadence) => {
+            setAuthInitialMode(mode);
+            setPendingPlanSelection(
+              selectedPlan ? { tier: selectedPlan, cadence: cadence || 'annual' } : null
+            );
+            setShowAuthScreen(true);
+          }}
+        />
+        <PublicTrustCenterModal
+          isOpen={trustCenterOpen}
+          onClose={() => setTrustCenterOpen(false)}
+          onDownloadPortableExport={handleQuickDownloadPortableBundle}
+          workspacePageCount={
+            Object.values(engine.workspace.pages).filter((p) => !p.isTrashed).length
+          }
+        />
+      </>
+    );
+  }
+
+  if (authLoaded && showAuthScreen) {
     return (
       <>
         <AuthScreen
-          initialMode={accountCount === 0 ? 'register' : 'login'}
+          initialMode={
+            initialMagicToken || initialResetToken
+              ? 'login'
+              : authInitialMode || (accountCount === 0 ? 'register' : 'login')
+          }
           accountCount={accountCount}
           darkMode={darkMode}
           selectedPersonaId={personaPrefs.personaId}
           onSelectPersona={handleSelectPersonaPreferences}
+          onBackToLanding={() => {
+            clearUrlAuthTokens();
+            setShowAuthScreen(false);
+            setSandboxActive(false);
+          }}
+          onLaunchSandbox={() => {
+            clearUrlAuthTokens();
+            setShowAuthScreen(false);
+            setSandboxActive(true);
+          }}
+          initialMagicToken={initialMagicToken}
+          initialResetToken={initialResetToken}
+          pendingPlanLabel={
+            pendingPlanSelection
+              ? SAAS_PLAN_DEFINITIONS[pendingPlanSelection.tier]?.name ?? null
+              : null
+          }
+          onClearUrlTokens={clearUrlAuthTokens}
           onStartFreshWithJarvis={(pid) => {
             setPersonaPrefs(applyPersonaSelection(pid));
             setStartFreshModalOpen(true);
@@ -1376,9 +2017,13 @@ export default function App() {
             setAuthToken(token);
             setAccountCount((c) => Math.max(c, 1));
             setShowAuthScreen(false);
+            setSandboxActive(false);
             setOfflineBypass(false);
             engine.setDisplayName(user.displayName);
             showCommandToast(`Signed in as ${user.displayName}`);
+            if (pendingPlanSelection && pendingPlanSelection.tier !== 'free_trial') {
+              setWorkspaceAdminModal({ open: true, tab: 'billing' });
+            }
           }}
           onContinueOffline={() => {
             setOfflineBypass(true);
@@ -2253,6 +2898,7 @@ export default function App() {
           const blockTitle = (action.title || '').trim();
           if (!blockTitle) break;
           const todayKey = formatDateKeyLocal();
+          const busyRanges = extractCalendarBusyRangesForDate(workspaceCalendarEvents, todayKey);
           const matchedTask = extractActionableWorkspaceTasks(engine.workspace.pages).find(
             (t) =>
               !t.completed &&
@@ -2284,10 +2930,26 @@ export default function App() {
               durationMinutes: action.durationMinutes ?? 60,
               preferredStartMinutes: preferredStart,
               priority: action.priority ?? matchedTask?.priority ?? 'medium',
+              calendarBusyRanges: busyRanges,
             })
           );
           navigateToView('home');
           showCommandToast(`Scheduled "${(matchedTask?.title ?? blockTitle).slice(0, 42)}" on Today`);
+          break;
+        }
+        case 'complete_today_block': {
+          const query = (action.title || action.todoQuery || '').trim().toLowerCase();
+          if (!query) break;
+          const todayKey = formatDateKeyLocal();
+          const todayBlocks = todayPlannerState.blocksByDate[todayKey] ?? [];
+          const nextChecked = action.checked !== false;
+          const targetBlk =
+            todayBlocks.find(
+              (b) => b.completed !== nextChecked && b.title.toLowerCase().includes(query)
+            ) ?? todayBlocks.find((b) => b.title.toLowerCase().includes(query));
+          if (targetBlk) {
+            handleToggleTodayBlockComplete(targetBlk, nextChecked);
+          }
           break;
         }
       }
@@ -2375,18 +3037,23 @@ export default function App() {
     }
 
     if (payload.scheduleSelectedIntoToday && payload.selectedActions.length > 0) {
+      const busyRanges = extractCalendarBusyRangesForDate(workspaceCalendarEvents, todayKey);
       setTodayPlannerState((prev) => {
         let next = prev;
         for (const act of payload.selectedActions) {
+          const linkedMeetingBlk = compiledBlocks.find((b) => b.actionItemId === act.id);
+          const linkedBlockId = linkedMeetingBlk?.id;
           next = scheduleTaskIntoToday(next, todayKey, {
-            taskId: null,
+            taskId: linkedBlockId ? `todo_${createdMeetingId}_${linkedBlockId}` : null,
             pageId: createdMeetingId,
+            blockId: linkedBlockId,
             projectId: targetProject?.id ?? lastActiveProjectId,
             projectTitle: targetProject?.title || 'Meeting Follow-Ups',
             projectIcon: targetProject?.icon || '🎙️',
             title: act.title,
             durationMinutes: act.durationMinutes,
             priority: act.priority,
+            calendarBusyRanges: busyRanges,
           });
         }
         return next;
@@ -2401,11 +3068,12 @@ export default function App() {
     showCommandToast(`Saved "${payload.synthesis.title.slice(0, 38)}"${taskSuffix}`);
   };
 
-  const effectiveViewerName =
-    authUser?.displayName ||
-    (engine.displayName && !engine.displayName.startsWith('Author ')
-      ? engine.displayName
-      : 'Ken');
+  const effectiveViewerName = isPublicSandboxSession
+    ? 'Guest'
+    : authUser?.displayName ||
+      (engine.displayName && !engine.displayName.startsWith('Author ')
+        ? engine.displayName
+        : 'Ken');
 
   const handleCreateProject = () => {
     const reviewer = effectiveViewerName;
@@ -2438,11 +3106,12 @@ export default function App() {
 
   const handleScheduleTaskIntoToday = (
     task: WorkspaceActionableTask,
-    durationMinutes: number
+    durationMinutes: number,
+    targetDateKey: string = formatDateKeyLocal()
   ) => {
-    const todayKey = formatDateKeyLocal();
+    const busyRanges = extractCalendarBusyRangesForDate(workspaceCalendarEvents, targetDateKey);
     setTodayPlannerState((prev) =>
-      scheduleTaskIntoToday(prev, todayKey, {
+      scheduleTaskIntoToday(prev, targetDateKey, {
         taskId: task.id,
         pageId: task.pageId,
         blockId: task.blockId,
@@ -2455,17 +3124,22 @@ export default function App() {
         title: task.title,
         durationMinutes,
         priority: task.priority,
+        calendarBusyRanges: busyRanges,
       })
     );
     showCommandToast(`Scheduled "${task.title.slice(0, 42)}" (${durationMinutes}m)`);
   };
 
-  const handleAddCustomTodayBlock = (title: string, durationMinutes: number) => {
-    const todayKey = formatDateKeyLocal();
+  const handleAddCustomTodayBlock = (
+    title: string,
+    durationMinutes: number,
+    targetDateKey: string = formatDateKeyLocal()
+  ) => {
+    const busyRanges = extractCalendarBusyRangesForDate(workspaceCalendarEvents, targetDateKey);
     const activeProj =
       (lastActiveProjectId && engine.workspace.pages[lastActiveProjectId]) || null;
     setTodayPlannerState((prev) =>
-      scheduleTaskIntoToday(prev, todayKey, {
+      scheduleTaskIntoToday(prev, targetDateKey, {
         taskId: null,
         pageId: activeProj?.id ?? null,
         projectId: activeProj?.id ?? null,
@@ -2474,15 +3148,59 @@ export default function App() {
         title,
         durationMinutes,
         priority: 'medium',
+        calendarBusyRanges: busyRanges,
       })
     );
     showCommandToast(`Blocked ${durationMinutes}m for "${title.slice(0, 42)}"`);
   };
 
-  const handleToggleTodayBlockComplete = (
+  const handleReorderTodayBlock = (
+    dateKey: string,
+    blockId: string,
+    targetIndex: number
+  ) => {
+    const busyRanges = extractCalendarBusyRangesForDate(workspaceCalendarEvents, dateKey);
+    setTodayPlannerState((prev) =>
+      reorderScheduledBlocksWithCascade(prev, dateKey, blockId, targetIndex, busyRanges)
+    );
+  };
+
+  const handleDropTaskIntoTodayAtIndex = (
+    dateKey: string,
+    task: WorkspaceActionableTask,
+    targetIndex: number,
+    durationMinutes = 60
+  ) => {
+    const busyRanges = extractCalendarBusyRangesForDate(workspaceCalendarEvents, dateKey);
+    setTodayPlannerState((prev) =>
+      insertTaskAtTimelineIndex(
+        prev,
+        dateKey,
+        {
+          taskId: task.id,
+          pageId: task.pageId,
+          blockId: task.blockId,
+          rowId: task.rowId,
+          statusPropId: task.statusPropId,
+          doneStatusValue: task.doneStatusValue,
+          projectId: task.projectId,
+          projectTitle: task.projectTitle,
+          projectIcon: task.projectIcon,
+          title: task.title,
+          durationMinutes,
+          priority: task.priority,
+        },
+        targetIndex,
+        busyRanges
+      )
+    );
+    showCommandToast(`Scheduled "${task.title.slice(0, 42)}" (${durationMinutes}m)`);
+  };
+
+  function handleToggleTodayBlockComplete(
     blk: TodayScheduledBlock,
     nextCompleted: boolean
-  ) => {
+  ) {
     setTodayPlannerState((prev) => {
       const nextByDate: Record<string, TodayScheduledBlock[]> = { ...prev.blocksByDate };
       const list = nextByDate[blk.dateKey] ?? [];
@@ -2514,7 +3232,7 @@ export default function App() {
         ? `Completed "${blk.title.slice(0, 38)}"`
         : `Reopened "${blk.title.slice(0, 38)}"`
     );
-  };
+  }
 
   const handleAdjustTodayBlockTiming = (
     blockId: string,
@@ -2969,6 +3687,43 @@ export default function App() {
     .filter((p) => !p.isTrashed && p.objectType === 'project')
     .sort((a, b) => b.updatedAt - a.updatedAt);
 
+  const handleCreateProposalDocument = () => {
+    const defaultLinkedProjectId = projectPagesList[0]?.id ?? null;
+    const newPageId = engine.createPage({
+      title: 'Client Proposal & Delivery Plan',
+      icon: '📄',
+      pageType: 'page',
+      mcpExposed: false,
+      blocks: [
+        {
+          type: 'paragraph',
+          content:
+            'Customize line items, optional add-ons, and the delivery roadmap below, then publish a shareable client sign-off link.',
+        },
+        {
+          type: 'proposal_estimate',
+          content: '',
+          proposalConfig: createDefaultProposalEstimateConfig({
+            linkedProjectId: defaultLinkedProjectId,
+          }),
+        },
+        {
+          type: 'heading2',
+          content: 'Delivery Process & Sign-Off Gates',
+        },
+        {
+          type: 'flowchart',
+          content: '',
+          flowchartConfig: createDefaultFlowchartConfig({
+            title: 'Client Delivery Workflow',
+          }),
+        },
+      ],
+    });
+    navigateToPage(newPageId);
+    showCommandToast('Created interactive Proposal & Estimate page');
+  };
+
   return (
     <>
       <AeroBackdropLayer
@@ -3009,6 +3764,7 @@ export default function App() {
         onToggleCollapse={() => setSidebarOpen(false)}
         onSelectHome={() => navigateToView('home')}
         onSelectProjects={() => navigateToView('projects')}
+        onSelectClients={() => navigateToView('clients')}
         onSelectLibrary={() => {
           setLibraryInitialTab('recents');
           navigateToView('library');
@@ -3058,14 +3814,20 @@ export default function App() {
           setSearchOpen(true);
         }}
         onOpenQuickCapture={() => setCaptureOpen(true)}
-        onOpenImport={() => setImportOpen(true)}
+        onOpenImport={() => {
+          setImportInitialTab('notion');
+          setImportOpen(true);
+        }}
         onOpenTemplates={() => setTemplatesOpen(true)}
         onOpenOnboarding={() => setOnboardingOpen(true)}
         onOpenSettings={(tab = 'mcp') => setSettingsModal({ open: true, tab })}
         onSelectJarvisAgent={() => navigateToView('jarvis-agent')}
         jarvisAgentName={jarvisRuntime.persona.agentName || 'Agent'}
         authUser={authUser}
-        onOpenAuth={() => setShowAuthScreen(true)}
+        onOpenAuth={() => {
+          setAuthInitialMode('login');
+          setShowAuthScreen(true);
+        }}
         onLogout={handleLogout}
         personaPrefs={personaPrefs}
         onChangePersona={(pid) => {
@@ -3079,9 +3841,84 @@ export default function App() {
             enabled ? 'Enabled developer & engineering hubs' : 'Simplified sidebar for everyday focus'
           );
         }}
+        workspacesList={saasWorkspaces}
+        activeWorkspaceId={activeWorkspaceId}
+        onSwitchWorkspace={(wsId) => {
+          setActiveWorkspaceId(wsId);
+          setActiveView('home');
+          const targetName =
+            saasWorkspaces.find((w) => w.id === wsId)?.name || 'Workspace';
+          showCommandToast(`Switched to ${targetName}`);
+        }}
+        onOpenWorkspaceAdmin={(tab = 'workspaces') =>
+          setWorkspaceAdminModal({ open: true, tab })
+        }
+        onOpenTrustCenter={() => setTrustCenterOpen(true)}
+        availableUpdateVersion={
+          updateStatus?.updateAvailable ? updateStatus.latestVersion : null
+        }
+        onOpenSelfHostedUpdater={() => setSelfHostModal({ open: true, tab: 'updates' })}
       />
 
       <div className="folio-aero-window relative z-10 flex min-w-0 flex-1 flex-col overflow-hidden">
+        {sandboxActive && !authUser && (
+          <div
+            data-testid="sandbox-conversion-bar"
+            className="flex min-h-10 flex-wrap items-center justify-between gap-2 border-b border-black/[0.08] bg-[#F7F6F3] px-3.5 py-1.5 text-xs text-[#37352F] dark:border-white/[0.1] dark:bg-[#222220] dark:text-[#E6E5E1]"
+          >
+            <div className="flex min-w-0 items-center gap-2 truncate">
+              <span className="font-semibold text-[#0F7B6C] dark:text-[#4DAB9A]">
+                Isolated Browser Sandbox
+              </span>
+              <span className="hidden text-[#6B6963] sm:inline dark:text-[#A8A7A2]">
+                · Changes stay in your browser only — explore projects, Today time-blocking &amp; portals freely.
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                data-testid="sandbox-open-switchers-btn"
+                onClick={() => {
+                  setImportInitialTab('switchers');
+                  setImportOpen(true);
+                }}
+                className="whitespace-nowrap rounded-md border border-black/[0.12] bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#37352F] hover:bg-black/[0.03] dark:border-white/[0.14] dark:bg-[#2B2B29] dark:text-[#E6E5E1]"
+              >
+                Import Linear / Trello
+              </button>
+              <button
+                type="button"
+                data-testid="sandbox-exit-overview-btn"
+                onClick={() => {
+                  setSandboxActive(false);
+                  if (typeof window !== 'undefined') {
+                    const url = new URL(window.location.href);
+                    url.searchParams.delete('sandbox');
+                    window.history.replaceState(null, '', url.pathname + url.search + '#calculator');
+                  }
+                }}
+                className="whitespace-nowrap px-2 py-1 text-[11.5px] text-[#6B6963] hover:text-[#37352F] dark:text-[#A8A7A2] dark:hover:text-white"
+              >
+                Payback Calculator
+              </button>
+              <button
+                type="button"
+                data-testid="sandbox-save-account-btn"
+                onClick={() => {
+                  setSandboxActive(false);
+                  if (typeof window !== 'undefined') {
+                    const url = new URL(window.location.href);
+                    url.searchParams.delete('sandbox');
+                    window.history.replaceState(null, '', url.pathname + url.search + '#pricing');
+                  }
+                }}
+                className="whitespace-nowrap rounded-md bg-[#2383E2] px-3 py-1 text-[11.5px] font-semibold text-white transition-colors hover:bg-[#1A73CC]"
+              >
+                Get Launch License — $19
+              </button>
+            </div>
+          </div>
+        )}
         <TopBar
           page={activePage}
           pages={engine.workspace.pages}
@@ -3101,6 +3938,10 @@ export default function App() {
           updatesDrawerOpen={updatesDrawerOpen}
           agentDisplayName={jarvisRuntime.persona.agentName || 'Agent'}
           authUser={authUser}
+          availableUpdateVersion={
+            updateStatus?.updateAvailable ? updateStatus.latestVersion : null
+          }
+          onOpenSelfHostedUpdater={() => setSelfHostModal({ open: true, tab: 'updates' })}
           inboxRefreshTick={inboxRefreshTick}
           externalOpenInboxTick={externalOpenInboxTick}
           onUndo={() => {
@@ -3233,8 +4074,11 @@ export default function App() {
                   pages={engine.workspace.pages}
                   allowedProjectIds={allowedProjectIds}
                   plannerState={todayPlannerState}
+                  calendarEvents={workspaceCalendarEvents}
                   onScheduleTask={handleScheduleTaskIntoToday}
                   onAddCustomBlock={handleAddCustomTodayBlock}
+                  onReorderBlock={handleReorderTodayBlock}
+                  onDropTaskAtIndex={handleDropTaskIntoTodayAtIndex}
                   onToggleBlockComplete={handleToggleTodayBlockComplete}
                   onAdjustBlockTiming={handleAdjustTodayBlockTiming}
                   onRemoveBlock={handleRemoveTodayBlock}
@@ -3321,6 +4165,21 @@ export default function App() {
                 refreshContinuityState();
                 showCommandToast('Loaded sample continuity projects');
               }}
+            />
+          ) : activeView === 'clients' ? (
+            <ClientsHubView
+              pages={engine.workspace.pages}
+              authToken={authToken}
+              onOpenPage={(pageId) => navigateToPage(pageId)}
+              onCreateProposalDocument={handleCreateProposalDocument}
+              onOpenPublishPortalModal={(proj) =>
+                setPortalModalState({ open: true, project: proj ?? projectPagesList[0] ?? null })
+              }
+              onOpenBookingSetup={() => {
+                setMeetingsActiveTab('booking');
+                navigateToView('meetings');
+              }}
+              onSyncAllClientActivity={handleSyncAllClientActivity}
             />
           ) : activeView === 'jarvis-agent' ? (
             <JarvisWorkspaceScreen
@@ -3635,6 +4494,10 @@ export default function App() {
                   onReviewProposal={handleReviewProposal}
                   onCreateDecisionForProject={handleCreateDecisionForProject}
                   onHandBriefToAgentBoard={handleHandBriefToAgentBoard}
+                  authToken={authToken}
+                  onOpenClientPortalForProject={(proj) =>
+                    setPortalModalState({ open: true, project: proj })
+                  }
                 >
                   {activePage.database && (
                     <DatabaseView
@@ -4085,8 +4948,35 @@ export default function App() {
         <Suspense fallback={null}>
           <NotionObsidianImportModal
             isOpen={importOpen}
+            initialTab={importInitialTab}
             existingPages={engine.workspace.pages}
+            workspaceId={activeWorkspaceId}
+            workspaceName={
+              saasWorkspaces.find((w) => w.id === activeWorkspaceId)?.name ||
+              engine.workspace.workspaceName
+            }
+            todayPlannerState={todayPlannerState}
+            exportedBy={authUser?.displayName || engine.displayName || 'Workspace Owner'}
             onClose={() => setImportOpen(false)}
+            onQueueTodayBacklogItems={(items) => {
+              const todayKey = formatDateKeyLocal();
+              setTodayPlannerState((prev) =>
+                items.slice(0, 3).reduce(
+                  (acc, item) =>
+                    scheduleTaskIntoToday(acc, todayKey, {
+                      taskId: null,
+                      pageId: null,
+                      projectId: null,
+                      projectTitle: item.projectName,
+                      projectIcon: '📐',
+                      title: item.title,
+                      durationMinutes: item.durationMinutes,
+                      priority: item.priority,
+                    }),
+                  prev
+                )
+              );
+            }}
             onImportPages={(docs) => {
               const ids = engine.importPagesBatch(docs);
               setActiveView('page');
@@ -4418,6 +5308,57 @@ export default function App() {
           navigateToPage(resetPageId);
           showCommandToast(`Monday Top 3 locked (${mondayDateKey}) & Weekly Reset saved`);
         }}
+      />
+
+      <ClientPortalPublishModal
+        isOpen={portalModalState.open}
+        initialProjectPage={portalModalState.project}
+        projects={projectPagesList}
+        hostName={effectiveViewerName}
+        authToken={authToken}
+        onClose={() => setPortalModalState({ open: false, project: null })}
+        onPublished={() => {
+          showCommandToast('Published clean Client Portal snapshot');
+        }}
+      />
+
+      <PublicTrustCenterModal
+        isOpen={trustCenterOpen}
+        onClose={() => setTrustCenterOpen(false)}
+        onDownloadPortableExport={handleQuickDownloadPortableBundle}
+        workspacePageCount={
+          Object.values(engine.workspace.pages).filter((p) => !p.isTrashed).length
+        }
+      />
+
+      <WorkspaceBillingAndTeamModal
+        isOpen={workspaceAdminModal.open}
+        initialTab={workspaceAdminModal.tab}
+        activeWorkspaceId={activeWorkspaceId}
+        workspaces={saasWorkspaces}
+        authToken={authToken}
+        isAuthenticated={Boolean(authUser)}
+        onClose={() => setWorkspaceAdminModal((prev) => ({ ...prev, open: false }))}
+        onSelectWorkspace={(wsId) => {
+          setActiveWorkspaceId(wsId);
+          setActiveView('home');
+        }}
+        onWorkspacesChanged={refreshSaasWorkspaces}
+        onOpenAuth={() => {
+          setWorkspaceAdminModal((prev) => ({ ...prev, open: false }));
+          setAuthInitialMode('register');
+          setShowAuthScreen(true);
+        }}
+      />
+
+      <SelfHostedUpdateModal
+        isOpen={selfHostModal.open}
+        initialTab={selfHostModal.tab}
+        authToken={authToken}
+        isAuthenticated={Boolean(authUser) || (accountCount === 0 && !publicDemoMode)}
+        onClose={() => setSelfHostModal((prev) => ({ ...prev, open: false }))}
+        onStatusUpdated={setUpdateStatus}
+        onDownloadPortableExport={handleQuickDownloadPortableBundle}
       />
 
       <DayNightTransitionVeil state={dayNightTransition} />

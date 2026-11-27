@@ -1229,5 +1229,103 @@ model JarvisEmbeddingChunk {
   @@index([workspaceId, sourceType, updatedAt])
 }
 
+// ---------------------------------------------------------------------------
+// SaaS Commercial Readiness: Multi-Tenant Workspaces, RBAC Memberships,
+// Entitlements & AI Metering, Auth Recovery Tokens & Outbound Event Alerts
+// (Strictly additive tables — preserves zero-downtime SQLite compatibility)
+// ---------------------------------------------------------------------------
 
+model SaasWorkspace {
+  id                   String                @id
+  slug                 String                @unique
+  name                 String
+  ownerUserId          String?
+  planTier             String                @default("free_trial") // free_trial | solo_cloud | agency_cloud | sovereign_self_hosted
+  billingInterval      String                @default("monthly")    // monthly | annual | lifetime
+  seatLimit            Int                   @default(2)
+  aiMonthlyQuota       Int                   @default(200)
+  stripeCustomerId     String?
+  stripeSubscriptionId String?
+  licenseKeyPreview    String?
+  trialEndsAt          DateTime?
+  createdAt            DateTime              @default(now())
+  updatedAt            DateTime              @updatedAt
+  memberships          WorkspaceMembership[]
+  usageLedgers         WorkspaceUsageLedger[]
 
+  @@index([ownerUserId])
+}
+
+model WorkspaceMembership {
+  id              String        @id @default(cuid())
+  workspaceId     String
+  workspace       SaasWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  userId          String?
+  email           String
+  displayName     String        @default("")
+  role            String        @default("member") // owner | admin | member | guest
+  status          String        @default("active") // active | invited | revoked
+  inviteTokenHash String?       @unique
+  invitedByEmail  String        @default("")
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@unique([workspaceId, email])
+  @@index([email, status])
+  @@index([userId, status])
+}
+
+model WorkspaceUsageLedger {
+  id                 String        @id @default(cuid())
+  workspaceId        String
+  workspace          SaasWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  periodKey          String        // YYYY-MM
+  aiActionsUsed      Int           @default(0)
+  voiceTurnsUsed     Int           @default(0)
+  outboundAlertsSent Int           @default(0)
+  updatedAt          DateTime      @updatedAt
+
+  @@unique([workspaceId, periodKey])
+}
+
+model AuthRecoveryToken {
+  id         String    @id @default(cuid())
+  email      String
+  userId     String?
+  kind       String    // password_reset | magic_link
+  tokenHash  String    @unique
+  expiresAt  DateTime
+  consumedAt DateTime?
+  requestIp  String    @default("")
+  createdAt  DateTime  @default(now())
+
+  @@index([email, kind, createdAt])
+  @@index([expiresAt])
+}
+
+model WorkspaceAlertConfig {
+  workspaceId           String   @id @default("default")
+  recipientEmailsJson   String   @default("[]")
+  webhookUrl            String?
+  webhookSecret         String?
+  notifyOnProposalSign  Boolean  @default(true)
+  notifyOnBooking       Boolean  @default(true)
+  notifyOnFormSubmit    Boolean  @default(true)
+  notifyOnPortalComment Boolean  @default(true)
+  enabled               Boolean  @default(true)
+  updatedAt             DateTime @updatedAt
+}
+
+model OutboundDeliveryLog {
+  id          String   @id @default(cuid())
+  workspaceId String   @default("default")
+  channel     String   // email | webhook | server_log
+  eventType   String   // proposal.signed | booking.confirmed | form.submitted | portal.comment | auth.recovery | alert.test
+  recipient   String
+  subject     String
+  status      String   // delivered | logged_no_smtp | failed
+  detail      String   @default("")
+  createdAt   DateTime @default(now())
+
+  @@index([workspaceId, createdAt])
+}

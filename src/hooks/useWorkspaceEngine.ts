@@ -79,6 +79,7 @@ import {
 } from '../lib/backupAndHistory';
 import type { ImportedPagePayload } from '../lib/notionFeatures';
 import { createInitialWorkspace, type PageTemplate } from '../lib/seedData';
+import { createSandboxShowcaseWorkspace } from '../lib/selfHostedReleaseEngine';
 import {
   createSyncChannel,
   getOrCreateDeviceId,
@@ -109,6 +110,8 @@ import {
   splitBlockContentAtCursor,
   type PerPageUndoDeltaEntry,
 } from '../lib/betterThanNotion';
+import type { TodayPlannerPersistedState } from '../lib/todayAndLinearEngine';
+import type { SyncedTodayPlannerEnvelopePayload } from '../lib/saasSwitchingEngine';
 
 const CONTINUITY_SEED_IDS = [
   'page_proj_folio_rollout',
@@ -236,7 +239,20 @@ function getInitialDisplayName(tabId: string): string {
   return `Author ${tabId.slice(-4).toUpperCase()}`;
 }
 
-export function useWorkspaceEngine() {
+export interface UseWorkspaceEngineOptions {
+  workspaceId?: string;
+  onRemotePlannerPayload?: (payload: SyncedTodayPlannerEnvelopePayload) => void;
+}
+
+export function useWorkspaceEngine(options?: UseWorkspaceEngineOptions) {
+  const activeWorkspaceId = (options?.workspaceId || 'default').trim() || 'default';
+  const activeWorkspaceIdRef = useRef<string>(activeWorkspaceId);
+  activeWorkspaceIdRef.current = activeWorkspaceId;
+  const onRemotePlannerRef = useRef<UseWorkspaceEngineOptions['onRemotePlannerPayload']>(
+    options?.onRemotePlannerPayload
+  );
+  onRemotePlannerRef.current = options?.onRemotePlannerPayload;
+
   const deviceIdRef = useRef<string>(getOrCreateDeviceId());
   const tabIdRef = useRef<string>(`tab_${Math.random().toString(36).slice(2, 8)}`);
   const hlcRef = useRef<HlcState>(createHlcState(deviceIdRef.current));
@@ -253,7 +269,9 @@ export function useWorkspaceEngine() {
   const autoSnapshotTimersRef = useRef<Record<string, number>>({});
 
   const [workspace, setWorkspace] = useState<WorkspaceState>(() =>
-    createInitialWorkspace(deviceIdRef.current)
+    activeWorkspaceId === 'public_sandbox_demo'
+      ? createSandboxShowcaseWorkspace(deviceIdRef.current)
+      : createInitialWorkspace(deviceIdRef.current)
   );
   const [activePageId, setActivePageId] = useState<string>('page_welcome');
   const [focusedBlockId, setFocusedBlockId] = useState<string | null>(null);
@@ -477,6 +495,10 @@ export function useWorkspaceEngine() {
 
   const flushOutboxAndPull = useCallback(
     async (currentWs?: WorkspaceState) => {
+      if (activeWorkspaceIdRef.current === 'public_sandbox_demo') {
+        setSyncStatus('synced');
+        return;
+      }
       const key = vaultKeyRef.current;
       if (!key) return;
       if (offlineSimRef.current || (typeof navigator !== 'undefined' && !navigator.onLine)) {
@@ -494,11 +516,13 @@ export function useWorkspaceEngine() {
           const CHUNK_SIZE = 150;
           for (let offset = 0; offset < pendingAll.length; offset += CHUNK_SIZE) {
             const batch = pendingAll.slice(offset, offset + CHUNK_SIZE);
+            const wsId = activeWorkspaceIdRef.current;
             const pushRes = await fetch('/api/sync/push', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
+              credentials: 'same-origin',
               body: JSON.stringify({
-                workspaceId: 'default',
+                workspaceId: wsId,
                 envelopes: batch,
               }),
             });
@@ -510,13 +534,17 @@ export function useWorkspaceEngine() {
               (e) => !pushedIds.has(e.opId ?? e.id)
             );
             setPendingCount(outboxRef.current.length);
-            await savePendingOutbox(outboxRef.current);
+            await savePendingOutbox(outboxRef.current, wsId);
           }
         }
 
         // 2. Pull remote encrypted envelopes from SQLite
+        const wsId = activeWorkspaceIdRef.current;
         const sinceSeq = currentWs?.lastServerSeq ?? 0;
-        const pullRes = await fetch(`/api/sync/pull?workspaceId=default&sinceSeq=${sinceSeq}`);
+        const pullRes = await fetch(
+          `/api/sync/pull?workspaceId=${encodeURIComponent(wsId)}&sinceSeq=${sinceSeq}`,
+          { credentials: 'same-origin' }
+        );
         if (pullRes.ok) {
           const data = (await pullRes.json()) as {
             latestSeq: number;
@@ -526,8 +554,20 @@ export function useWorkspaceEngine() {
           const decryptedPages: NotionPage[] = [];
           for (const env of data.envelopes) {
             try {
+              if (env.entityType === 'today_planner') {
+                const plannerPayload = await decryptJson<SyncedTodayPlannerEnvelopePayload>(
+                  key,
+                  env.iv,
+                  env.ciphertext
+                );
+                if (plannerPayload && plannerPayload.planner) {
+                  hlcRef.current = receiveHlc(hlcRef.current, env.hlc, Date.now()).next;
+                  onRemotePlannerRef.current?.(plannerPayload);
+                }
+                continue;
+              }
               const page = await decryptJson<NotionPage>(key, env.iv, env.ciphertext);
-                  if (page && page.id) {
+              if (page && page.id) {
                 hlcRef.current = receiveHlc(hlcRef.current, page.hlc, Date.now()).next;
                 decryptedPages.push(page);
               }
@@ -550,11 +590,11 @@ export function useWorkspaceEngine() {
                 pages: nextPages,
                 lastServerSeq: Math.max(prev.lastServerSeq, data.latestSeq),
               };
-              const { updated } = mergeUpgradedContinuitySeedPages(
-                baseUpdated,
-                deviceIdRef.current
-              );
-              void saveLocalWorkspace(updated);
+              const { updated } =
+                wsId === 'default'
+                  ? mergeUpgradedContinuitySeedPages(baseUpdated, deviceIdRef.current)
+                  : { updated: baseUpdated };
+              void saveLocalWorkspace(updated, wsId);
               return updated;
             });
           }
@@ -666,6 +706,7 @@ export function useWorkspaceEngine() {
 
   const enqueueEncryptedPage = useCallback(
     async (page: NotionPage, fullPagesMap: Record<string, NotionPage>) => {
+      if (activeWorkspaceIdRef.current === 'public_sandbox_demo') return;
       const key = vaultKeyRef.current;
       if (!key) return;
       const { iv, ciphertext } = await encryptJson(key, page);
@@ -687,7 +728,7 @@ export function useWorkspaceEngine() {
       filtered.push(envelope);
       outboxRef.current = filtered;
       setPendingCount(filtered.length);
-      await savePendingOutbox(filtered);
+      await savePendingOutbox(filtered, activeWorkspaceIdRef.current);
 
       if (offlineSimRef.current || (typeof navigator !== 'undefined' && !navigator.onLine)) {
         setSyncStatus('offline');
@@ -712,9 +753,64 @@ export function useWorkspaceEngine() {
     [flushOutboxAndPull, syncAgentIndex, vaultState.keyVersion]
   );
 
+  const syncEncryptedPlannerState = useCallback(
+    async (planner: TodayPlannerPersistedState, updatedAtMs = Date.now()) => {
+      if (activeWorkspaceIdRef.current === 'public_sandbox_demo') return;
+      const key = vaultKeyRef.current;
+      if (!key) return;
+      const hlc = nextHlc();
+      const payload: SyncedTodayPlannerEnvelopePayload = {
+        schemaVersion: 1,
+        updatedAtMs,
+        deviceId: deviceIdRef.current,
+        planner,
+      };
+      const { iv, ciphertext } = await encryptJson(key, payload);
+      const envelope: EncryptedEnvelope = {
+        id: 'rec_today_planner_v1',
+        opId: `planner_v1:${hlc}`,
+        entityType: 'today_planner',
+        entityId: 'planner_v1',
+        hlc,
+        deviceId: deviceIdRef.current,
+        keyVersion: vaultState.keyVersion,
+        iv,
+        ciphertext,
+        deleted: false,
+      };
+
+      const filtered = outboxRef.current.filter(
+        (e) => !(e.entityType === 'today_planner' && e.entityId === 'planner_v1')
+      );
+      filtered.push(envelope);
+      outboxRef.current = filtered;
+      setPendingCount(filtered.length);
+      await savePendingOutbox(filtered, activeWorkspaceIdRef.current);
+
+      if (offlineSimRef.current || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        setSyncStatus('offline');
+        return;
+      }
+
+      if (envelope.opId) {
+        seenWsOpIdsRef.current.add(envelope.opId);
+      }
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        try {
+          wsRef.current.send(JSON.stringify({ type: 'crdt:envelope', envelope }));
+        } catch {
+          // Will still sync via HTTP outbox push below
+        }
+      }
+
+      void flushOutboxAndPull();
+    },
+    [flushOutboxAndPull, nextHlc, vaultState.keyVersion]
+  );
+
   const enqueueEncryptedPagesBatch = useCallback(
     async (pages: NotionPage[], fullPagesMap: Record<string, NotionPage>) => {
-      if (pages.length === 0) return;
+      if (pages.length === 0 || activeWorkspaceIdRef.current === 'public_sandbox_demo') return;
       const key = vaultKeyRef.current;
       if (!key) return;
 
@@ -775,7 +871,11 @@ export function useWorkspaceEngine() {
 
   // Real-Time WebSocket Collaboration Hub (/ws/collab): Presence + Encrypted CRDT + Agent Board
   useEffect(() => {
-    if (typeof window === 'undefined' || isOfflineSimulated) {
+    if (
+      typeof window === 'undefined' ||
+      isOfflineSimulated ||
+      activeWorkspaceId === 'public_sandbox_demo'
+    ) {
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
@@ -807,7 +907,7 @@ export function useWorkspaceEngine() {
         ws.send(
           JSON.stringify({
             type: 'room:join',
-            workspaceId: 'default',
+            workspaceId: activeWorkspaceIdRef.current,
             deviceId: deviceIdRef.current,
             displayName: displayNameRef.current,
             color: collabColorRef.current,
@@ -839,6 +939,18 @@ export function useWorkspaceEngine() {
             if (env.opId && seenWsOpIdsRef.current.has(env.opId)) return;
             if (env.opId) seenWsOpIdsRef.current.add(env.opId);
             try {
+              if (env.entityType === 'today_planner') {
+                const plannerPayload = await decryptJson<SyncedTodayPlannerEnvelopePayload>(
+                  key,
+                  env.iv,
+                  env.ciphertext
+                );
+                if (plannerPayload && plannerPayload.planner) {
+                  hlcRef.current = receiveHlc(hlcRef.current, env.hlc, Date.now()).next;
+                  onRemotePlannerRef.current?.(plannerPayload);
+                }
+                return;
+              }
               const remotePage = await decryptJson<NotionPage>(key, env.iv, env.ciphertext);
               if (remotePage && remotePage.id) {
                 const received = receiveHlc(hlcRef.current, remotePage.hlc, Date.now());
@@ -850,7 +962,7 @@ export function useWorkspaceEngine() {
                     pages: { ...prev.pages, [remotePage.id]: mergedPage },
                     lastHlc: received.hlc,
                   };
-                  void saveLocalWorkspace(updated);
+                  void saveLocalWorkspace(updated, activeWorkspaceIdRef.current);
                   return updated;
                 });
               }
@@ -888,7 +1000,7 @@ export function useWorkspaceEngine() {
         wsRef.current = null;
       }
     };
-  }, [isOfflineSimulated]);
+  }, [isOfflineSimulated, activeWorkspaceId]);
 
   // Sync local cursor/page presence to live WebSocket collaborators
   useEffect(() => {
@@ -913,23 +1025,31 @@ export function useWorkspaceEngine() {
     let cancelled = false;
 
     async function init() {
+      const wsId = activeWorkspaceId;
       const [localWs, savedOutbox, storedVault] = await Promise.all([
-        loadLocalWorkspace(),
-        loadPendingOutbox(),
-        loadStoredVaultMaterial(),
+        loadLocalWorkspace(wsId),
+        loadPendingOutbox(wsId),
+        loadStoredVaultMaterial(wsId),
       ]);
 
       if (cancelled) return;
 
-      const rawWs = localWs ?? createInitialWorkspace(deviceIdRef.current);
+      const isSandboxDemo = wsId === 'public_sandbox_demo';
+      const rawWs =
+        localWs ??
+        (isSandboxDemo
+          ? createSandboxShowcaseWorkspace(deviceIdRef.current)
+          : createInitialWorkspace(deviceIdRef.current));
       const { updated: initialWs, addedPages: upgradedSeedPages } =
-        mergeUpgradedContinuitySeedPages(rawWs, deviceIdRef.current);
+        wsId === 'default'
+          ? mergeUpgradedContinuitySeedPages(rawWs, deviceIdRef.current)
+          : { updated: rawWs, addedPages: [] as NotionPage[] };
       if (initialWs.lastHlc) {
         hlcRef.current = receiveHlc(hlcRef.current, initialWs.lastHlc, Date.now()).next;
       }
       setWorkspace(initialWs);
-      outboxRef.current = savedOutbox;
-      setPendingCount(savedOutbox.length);
+      outboxRef.current = isSandboxDemo ? [] : savedOutbox;
+      setPendingCount(isSandboxDemo ? 0 : savedOutbox.length);
 
       // Keep activePageId pointing to an existing non-trashed page
       const activeExists = initialWs.pages.page_welcome && !initialWs.pages.page_welcome.isTrashed;
@@ -940,6 +1060,23 @@ export function useWorkspaceEngine() {
 
       // Initialize E2EE Vault Key
       let salt = storedVault.saltBase64 || generateSaltBase64();
+
+      if (isSandboxDemo) {
+        const generated = await generateVaultKey();
+        vaultKeyRef.current = generated.key;
+        setVaultState({
+          ready: true,
+          locked: false,
+          hasPassphrase: false,
+          fingerprint: generated.fingerprint,
+          recoveryKey: generated.recoveryKey,
+          salt,
+          keyVersion: 1,
+        });
+        await saveLocalWorkspace(initialWs, wsId);
+        setSyncStatus('synced');
+        return;
+      }
 
       // Check server vault metadata if online
       let serverVaultMeta: {
@@ -953,7 +1090,10 @@ export function useWorkspaceEngine() {
       let serverRecordCount = 0;
 
       try {
-        const metaRes = await fetch('/api/vault/meta');
+        const metaRes = await fetch(
+          `/api/vault/meta?workspaceId=${encodeURIComponent(wsId)}`,
+          { credentials: 'same-origin' }
+        );
         if (metaRes.ok) {
           const json = await metaRes.json();
           serverVaultMeta = json.vault;
@@ -993,11 +1133,14 @@ export function useWorkspaceEngine() {
         key = generated.key;
         recoveryKey = generated.recoveryKey;
         fingerprint = generated.fingerprint;
-        await saveStoredVaultMaterial({
-          rawKeyBase64: bytesToBase64(rawBytes),
-          saltBase64: salt,
-          passphraseProtected: false,
-        });
+        await saveStoredVaultMaterial(
+          {
+            rawKeyBase64: bytesToBase64(rawBytes),
+            saltBase64: salt,
+            passphraseProtected: false,
+          },
+          wsId
+        );
       }
 
       vaultKeyRef.current = key;
@@ -1017,7 +1160,9 @@ export function useWorkspaceEngine() {
           await fetch('/api/vault/meta', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
             body: JSON.stringify({
+              workspaceId: wsId,
               name: initialWs.workspaceName,
               salt,
               keyFingerprint: fingerprint,
@@ -1070,9 +1215,11 @@ export function useWorkspaceEngine() {
         setPendingCount(outboxRef.current.length);
       }
 
-      await saveLocalWorkspace(initialWs);
+      await saveLocalWorkspace(initialWs, wsId);
       await flushOutboxAndPull(initialWs);
-      await syncAgentIndex(workspacePagesRef.current);
+      if (wsId === 'default') {
+        await syncAgentIndex(workspacePagesRef.current);
+      }
     }
 
     void init();
@@ -1082,7 +1229,7 @@ export function useWorkspaceEngine() {
       if (msg.senderTabId === tabIdRef.current) return;
       setWorkspace((prev) => {
         const merged = mergeWorkspaces(prev, msg.state);
-        void saveLocalWorkspace(merged);
+        void saveLocalWorkspace(merged, activeWorkspaceIdRef.current);
         return merged;
       });
     });
@@ -1104,7 +1251,7 @@ export function useWorkspaceEngine() {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
-  }, [flushOutboxAndPull, syncAgentIndex]);
+  }, [flushOutboxAndPull, syncAgentIndex, activeWorkspaceId]);
 
   const syncHistoryMeta = useCallback(() => {
     setHistoryMeta({
@@ -1311,7 +1458,7 @@ export function useWorkspaceEngine() {
       icon?: string;
       pageType?: 'page' | 'database';
       cover?: string | null;
-      blocks?: Array<Omit<NotionBlock, 'id' | 'order' | 'hlc'>>;
+      blocks?: Array<Omit<NotionBlock, 'id' | 'order' | 'hlc'> & { id?: string }>;
       database?: NotionDatabase;
       mcpExposed?: boolean;
       tags?: string[];
@@ -1343,7 +1490,9 @@ export function useWorkspaceEngine() {
         const blockOrderKeys = generateSequentialOrderKeys(initialBlocksList.length);
         const blocksRecord: Record<string, NotionBlock> = {};
         initialBlocksList.forEach((b, idx) => {
-          const bId = `blk_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
+          const bId =
+            (typeof b.id === 'string' && b.id.trim() ? b.id.trim() : '') ||
+            `blk_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
           blocksRecord[bId] = {
             ...b,
             id: bId,
@@ -1670,6 +1819,8 @@ export function useWorkspaceEngine() {
           sketchStrokes: initial?.sketchStrokes,
           sketchHeight: initial?.sketchHeight,
           linkedDbConfig: initial?.linkedDbConfig,
+          proposalConfig: initial?.proposalConfig,
+          flowchartConfig: initial?.flowchartConfig,
           canvas: initial?.canvas,
           indent: initial?.indent ?? 0,
           order: generateOrderKey(prevOrder, nextOrder),
@@ -1701,6 +1852,8 @@ export function useWorkspaceEngine() {
           'columns' in patch ||
           'tableData' in patch ||
           'embedMeta' in patch ||
+          'proposalConfig' in patch ||
+          'flowchartConfig' in patch ||
           'textAlign' in patch);
 
       if (touchesSyncedContent && syncGroup) {
@@ -1741,6 +1894,8 @@ export function useWorkspaceEngine() {
                   ...('columns' in patch ? { columns: patch.columns } : {}),
                   ...('tableData' in patch ? { tableData: patch.tableData } : {}),
                   ...('embedMeta' in patch ? { embedMeta: patch.embedMeta } : {}),
+                  ...('proposalConfig' in patch ? { proposalConfig: patch.proposalConfig } : {}),
+                  ...('flowchartConfig' in patch ? { flowchartConfig: patch.flowchartConfig } : {}),
                   ...('textAlign' in patch ? { textAlign: patch.textAlign } : {}),
                   hlc,
                 };
@@ -4512,6 +4667,7 @@ export function useWorkspaceEngine() {
     undo,
     redo,
     forceSyncNow: () => flushOutboxAndPull(workspace),
+    syncEncryptedPlannerState,
     toggleOfflineSimulation,
     setVaultPassphrase,
     lockVault,

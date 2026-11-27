@@ -58,6 +58,7 @@ export interface TodayScheduledBlock {
   priority: LinearPriorityId;
   completed: boolean;
   rolledOverCount: number;
+  isFixedTimeSlot?: boolean;
 }
 
 export interface TodayPlannerPersistedState {
@@ -81,6 +82,10 @@ export interface TodayFocusSummary {
   isOverCapacity: boolean;
   overloadMinutes: number;
   completionRatio: number;
+  totalBlocksCount: number;
+  completedBlocksCount: number;
+  taskCompletionPercent: number;
+  focusCompletionPercent: number;
 }
 
 export function formatDateKeyLocal(date: Date = new Date()): string {
@@ -116,6 +121,57 @@ export function formatDurationCompact(minutes: number): string {
   if (h > 0 && m > 0) return `${h}h ${m}m`;
   if (h > 0) return `${h}h`;
   return `${m}m`;
+}
+
+export function filterCalendarEventsForDate(
+  calendarEvents: readonly CalendarSlotInput[],
+  dateKey: string
+): CalendarSlotInput[] {
+  if (!dateKey || calendarEvents.length === 0) return [];
+  return calendarEvents.filter((ev) => {
+    const raw = (ev.startIso || '').trim();
+    if (!raw) return false;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+      return raw === dateKey;
+    }
+    const parsed = new Date(raw);
+    if (Number.isNaN(parsed.getTime())) return false;
+    return formatDateKeyLocal(parsed) === dateKey;
+  });
+}
+
+export function extractCalendarBusyRangesForDate(
+  calendarEvents: readonly CalendarSlotInput[],
+  dateKey: string
+): Array<{ startMinutes: number; endMinutes: number }> {
+  const dayEvents = filterCalendarEventsForDate(calendarEvents, dateKey);
+  const ranges: Array<{ startMinutes: number; endMinutes: number }> = [];
+
+  for (const ev of dayEvents) {
+    const rawStart = (ev.startIso || '').trim();
+    // Skip all-day date-only entries so they don't block the entire clock day
+    if (/^\d{4}-\d{2}-\d{2}$/.test(rawStart)) continue;
+    const startDt = new Date(rawStart);
+    if (Number.isNaN(startDt.getTime())) continue;
+
+    const startMinutes = startDt.getHours() * 60 + startDt.getMinutes();
+    let durationMinutes = 30;
+    if (ev.endIso) {
+      const endDt = new Date(ev.endIso);
+      if (!Number.isNaN(endDt.getTime()) && endDt.getTime() > startDt.getTime()) {
+        durationMinutes = Math.min(
+          480,
+          Math.max(15, Math.round((endDt.getTime() - startDt.getTime()) / 60000))
+        );
+      }
+    }
+    const endMinutes = Math.min(24 * 60, startMinutes + durationMinutes);
+    if (endMinutes > startMinutes) {
+      ranges.push({ startMinutes, endMinutes });
+    }
+  }
+
+  return ranges.sort((a, b) => a.startMinutes - b.startMinutes);
 }
 
 export function normalizePriorityLabel(raw: unknown): LinearPriorityId {
@@ -325,7 +381,295 @@ export interface ScheduleTodayInput {
   preferredStartMinutes?: number;
   explicitStartMinutes?: number;
   priority?: LinearPriorityId;
+  completed?: boolean;
+  isFixedTimeSlot?: boolean;
   calendarBusyRanges?: ReadonlyArray<{ startMinutes: number; endMinutes: number }>;
+}
+
+export function isBlockPinnedInTime(block: TodayScheduledBlock): boolean {
+  return Boolean(block.isFixedTimeSlot || block.id.startsWith('booking_blk_'));
+}
+
+function buildScheduledBlockFromInput(
+  dateKey: string,
+  input: ScheduleTodayInput,
+  startMinutes: number
+): TodayScheduledBlock {
+  const durationMinutes = Math.max(
+    15,
+    Math.min(240, Math.round((input.durationMinutes ?? 60) / 15) * 15)
+  );
+  return {
+    id: input.id || `tblock_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+    dateKey,
+    taskId: input.taskId ?? null,
+    pageId: input.pageId ?? null,
+    blockId: input.blockId,
+    rowId: input.rowId,
+    statusPropId: input.statusPropId,
+    doneStatusValue: input.doneStatusValue,
+    projectId: input.projectId ?? null,
+    projectTitle: input.projectTitle?.trim() || 'Workspace',
+    projectIcon: input.projectIcon || '📁',
+    title: input.title.trim().slice(0, 200),
+    startMinutes,
+    durationMinutes,
+    priority: input.priority ?? 'medium',
+    completed: Boolean(input.completed),
+    rolledOverCount: 0,
+    ...(input.isFixedTimeSlot ? { isFixedTimeSlot: true } : {}),
+  };
+}
+
+function cascadeOrderedBlocksAroundMeetings(
+  orderedMovable: readonly TodayScheduledBlock[],
+  pinnedBlocks: readonly TodayScheduledBlock[],
+  anchorStartMinutes: number,
+  calendarBusyRanges: ReadonlyArray<{ startMinutes: number; endMinutes: number }> = []
+): TodayScheduledBlock[] {
+  const occupiedRanges: Array<{ startMinutes: number; endMinutes: number }> = [
+    ...calendarBusyRanges,
+    ...pinnedBlocks.map((b) => ({
+      startMinutes: b.startMinutes,
+      endMinutes: b.startMinutes + b.durationMinutes,
+    })),
+  ];
+
+  let cursor = Math.max(6 * 60, Math.min(22 * 60, Math.round(anchorStartMinutes / 15) * 15));
+  const cascadedMovable: TodayScheduledBlock[] = [];
+
+  for (const blk of orderedMovable) {
+    const slot = findNextAvailableSlotMinutes([], blk.durationMinutes, cursor, occupiedRanges);
+    cascadedMovable.push(
+      slot === blk.startMinutes ? blk : { ...blk, startMinutes: slot }
+    );
+    occupiedRanges.push({
+      startMinutes: slot,
+      endMinutes: slot + blk.durationMinutes,
+    });
+    cursor = Math.min(22 * 60, slot + blk.durationMinutes);
+  }
+
+  return [...cascadedMovable, ...pinnedBlocks].sort((a, b) => a.startMinutes - b.startMinutes);
+}
+
+export function reorderScheduledBlocksWithCascade(
+  state: TodayPlannerPersistedState,
+  dateKey: string,
+  blockId: string,
+  targetIndex: number,
+  calendarBusyRanges: ReadonlyArray<{ startMinutes: number; endMinutes: number }> = []
+): TodayPlannerPersistedState {
+  const existing = state.blocksByDate[dateKey] ?? [];
+  const fromIndex = existing.findIndex((b) => b.id === blockId);
+  if (fromIndex === -1 || existing.length <= 1) return state;
+
+  const movingBlock = existing[fromIndex];
+  if (isBlockPinnedInTime(movingBlock)) {
+    return state;
+  }
+
+  const clampedTarget = Math.max(0, Math.min(existing.length - 1, targetIndex));
+  if (clampedTarget === fromIndex) return state;
+
+  const priorMovable = existing.filter((b) => !isBlockPinnedInTime(b));
+  const pinnedBlocks = existing.filter((b) => isBlockPinnedInTime(b));
+  const anchorStartMinutes =
+    priorMovable.length > 0
+      ? Math.min(...priorMovable.map((b) => b.startMinutes))
+      : 9 * 60;
+
+  const reorderedAll = [...existing];
+  reorderedAll.splice(fromIndex, 1);
+  reorderedAll.splice(clampedTarget, 0, movingBlock);
+
+  const nextMovable = reorderedAll.filter((b) => !isBlockPinnedInTime(b));
+  const prevMovableIdx = priorMovable.findIndex((b) => b.id === blockId);
+  const nextMovableIdx = nextMovable.findIndex((b) => b.id === blockId);
+
+  // If moving across a pinned booking kept the same relative movable index, step past it cleanly
+  if (nextMovableIdx === prevMovableIdx && prevMovableIdx !== -1) {
+    const delta = clampedTarget < fromIndex ? -1 : 1;
+    const steppedIdx = Math.max(0, Math.min(nextMovable.length - 1, prevMovableIdx + delta));
+    if (steppedIdx !== prevMovableIdx) {
+      nextMovable.splice(prevMovableIdx, 1);
+      nextMovable.splice(steppedIdx, 0, movingBlock);
+    }
+  }
+
+  const nextDayBlocks = cascadeOrderedBlocksAroundMeetings(
+    nextMovable,
+    pinnedBlocks,
+    anchorStartMinutes,
+    calendarBusyRanges
+  );
+
+  return {
+    ...state,
+    blocksByDate: {
+      ...state.blocksByDate,
+      [dateKey]: nextDayBlocks,
+    },
+  };
+}
+
+export function insertTaskAtTimelineIndex(
+  state: TodayPlannerPersistedState,
+  dateKey: string,
+  input: ScheduleTodayInput,
+  targetIndex: number,
+  calendarBusyRanges: ReadonlyArray<{ startMinutes: number; endMinutes: number }> = []
+): TodayPlannerPersistedState {
+  const cleanTitle = input.title.trim();
+  if (!cleanTitle) return state;
+
+  const existing = state.blocksByDate[dateKey] ?? [];
+  if (input.taskId && existing.some((b) => b.taskId === input.taskId && !b.completed)) {
+    return state;
+  }
+
+  if (existing.length === 0) {
+    return scheduleTaskIntoToday(state, dateKey, {
+      ...input,
+      calendarBusyRanges,
+    });
+  }
+
+  const priorMovable = existing.filter((b) => !isBlockPinnedInTime(b));
+  const pinnedBlocks = existing.filter((b) => isBlockPinnedInTime(b));
+  const anchorStartMinutes =
+    priorMovable.length > 0
+      ? Math.min(...priorMovable.map((b) => b.startMinutes))
+      : input.preferredStartMinutes ?? 9 * 60;
+
+  const insertedBlock = buildScheduledBlockFromInput(dateKey, input, anchorStartMinutes);
+  const clampedTarget = Math.max(0, Math.min(existing.length, targetIndex));
+  const combined = [...existing];
+  combined.splice(clampedTarget, 0, insertedBlock);
+
+  const orderedMovable = combined.filter((b) => !isBlockPinnedInTime(b));
+  const nextDayBlocks = cascadeOrderedBlocksAroundMeetings(
+    orderedMovable,
+    pinnedBlocks,
+    anchorStartMinutes,
+    calendarBusyRanges
+  );
+
+  return {
+    ...state,
+    blocksByDate: {
+      ...state.blocksByDate,
+      [dateKey]: nextDayBlocks,
+    },
+  };
+}
+
+export function reconcilePlannerWithWorkspacePages(
+  state: TodayPlannerPersistedState,
+  pages: Record<string, NotionPage>
+): TodayPlannerPersistedState {
+  const pageKeys = Object.keys(pages);
+  if (pageKeys.length === 0) return state;
+
+  let anyChanged = false;
+  const nextByDate: Record<string, TodayScheduledBlock[]> = {};
+
+  for (const [dateKey, list] of Object.entries(state.blocksByDate)) {
+    let dayChanged = false;
+    const nextList: TodayScheduledBlock[] = [];
+
+    for (const blk of list) {
+      if (!blk.pageId) {
+        nextList.push(blk);
+        continue;
+      }
+
+      const page = pages[blk.pageId];
+      if (!page) {
+        nextList.push(blk);
+        continue;
+      }
+
+      if (page.isTrashed) {
+        dayChanged = true;
+        continue;
+      }
+
+      let updatedBlk = blk;
+
+      if (blk.blockId) {
+        const targetBlock = page.blocks?.[blk.blockId];
+        if (!targetBlock) {
+          dayChanged = true;
+          continue;
+        }
+        if (targetBlock.type === 'todo') {
+          const nextCompleted = Boolean(targetBlock.checked);
+          const cleanText = targetBlock.content.replace(/\s+/g, ' ').trim();
+          const shouldSyncTitle =
+            Boolean(cleanText) &&
+            cleanText !== blk.title &&
+            !cleanText.startsWith(`${blk.title} (`);
+          const nextTitle = shouldSyncTitle ? cleanText.slice(0, 200) : blk.title;
+
+          if (blk.completed !== nextCompleted || blk.title !== nextTitle) {
+            updatedBlk = {
+              ...blk,
+              completed: nextCompleted,
+              title: nextTitle,
+            };
+            dayChanged = true;
+          }
+        }
+      } else if (blk.rowId && page.database) {
+        const row = page.database.rows?.[blk.rowId];
+        if (!row) {
+          dayChanged = true;
+          continue;
+        }
+        const statusProp =
+          (blk.statusPropId
+            ? page.database.properties.find((p) => p.id === blk.statusPropId)
+            : undefined) ??
+          page.database.properties.find(
+            (prop) =>
+              prop.type === 'status' ||
+              (prop.type === 'select' && /status|state/i.test(prop.name))
+          );
+        const titleProp = page.database.properties.find((prop) => prop.type === 'title');
+        const doneOptions = statusProp?.statusGroups?.complete ?? ['Done', 'Completed', 'Shipped'];
+        const doneSet = new Set(doneOptions.map((s) => s.toLowerCase()));
+        const rawStatus = statusProp ? String(row.properties[statusProp.id] ?? '') : '';
+        const nextCompleted =
+          doneSet.has(rawStatus.trim().toLowerCase()) ||
+          normalizeLinearStatus(rawStatus) === 'Done';
+        const rawTitle = titleProp
+          ? String(row.properties[titleProp.id] ?? '').trim().slice(0, 200)
+          : '';
+        const nextTitle = rawTitle || blk.title;
+
+        if (blk.completed !== nextCompleted || blk.title !== nextTitle) {
+          updatedBlk = {
+            ...blk,
+            completed: nextCompleted,
+            title: nextTitle,
+          };
+          dayChanged = true;
+        }
+      }
+
+      nextList.push(updatedBlk);
+    }
+
+    if (dayChanged) {
+      anyChanged = true;
+      nextByDate[dateKey] = nextList;
+    } else {
+      nextByDate[dateKey] = list;
+    }
+  }
+
+  return anyChanged ? { ...state, blocksByDate: nextByDate } : state;
 }
 
 export function scheduleTaskIntoToday(
@@ -355,25 +699,11 @@ export function scheduleTaskIntoToday(
           input.calendarBusyRanges ?? []
         );
 
-  const nextBlock: TodayScheduledBlock = {
-    id: input.id || `tblock_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+  const nextBlock = buildScheduledBlockFromInput(
     dateKey,
-    taskId: input.taskId ?? null,
-    pageId: input.pageId ?? null,
-    blockId: input.blockId,
-    rowId: input.rowId,
-    statusPropId: input.statusPropId,
-    doneStatusValue: input.doneStatusValue,
-    projectId: input.projectId ?? null,
-    projectTitle: input.projectTitle?.trim() || 'Workspace',
-    projectIcon: input.projectIcon || '📁',
-    title: cleanTitle.slice(0, 200),
-    startMinutes,
-    durationMinutes,
-    priority: input.priority ?? 'medium',
-    completed: false,
-    rolledOverCount: 0,
-  };
+    { ...input, durationMinutes },
+    startMinutes
+  );
 
   const nextDayBlocks = [...existing, nextBlock].sort((a, b) => a.startMinutes - b.startMinutes);
   return {
@@ -444,11 +774,14 @@ export function computeTodayFocusSummary(
   const safeCapacity = Math.max(60, Math.min(720, capacityMinutes));
   let plannedMinutes = 0;
   let completedMinutes = 0;
+  let completedBlocksCount = 0;
+  const totalBlocksCount = blocks.length;
 
   for (const blk of blocks) {
     plannedMinutes += blk.durationMinutes;
     if (blk.completed) {
       completedMinutes += blk.durationMinutes;
+      completedBlocksCount += 1;
     }
   }
 
@@ -464,6 +797,16 @@ export function computeTodayFocusSummary(
   const totalCommitted = plannedMinutes + meetingMinutes;
   const remainingMinutes = Math.max(0, plannedMinutes - completedMinutes);
   const overloadMinutes = Math.max(0, totalCommitted - safeCapacity);
+  const completionRatio =
+    plannedMinutes > 0 ? Math.min(1, completedMinutes / plannedMinutes) : 0;
+  const taskCompletionPercent =
+    totalBlocksCount > 0
+      ? Math.min(100, Math.max(0, Math.round((completedBlocksCount / totalBlocksCount) * 100)))
+      : 0;
+  const focusCompletionPercent =
+    plannedMinutes > 0
+      ? Math.min(100, Math.max(0, Math.round((completedMinutes / plannedMinutes) * 100)))
+      : 0;
 
   return {
     plannedMinutes,
@@ -473,7 +816,11 @@ export function computeTodayFocusSummary(
     capacityMinutes: safeCapacity,
     isOverCapacity: overloadMinutes > 0,
     overloadMinutes,
-    completionRatio: plannedMinutes > 0 ? Math.min(1, completedMinutes / plannedMinutes) : 0,
+    completionRatio,
+    totalBlocksCount,
+    completedBlocksCount,
+    taskCompletionPercent,
+    focusCompletionPercent,
   };
 }
 

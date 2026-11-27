@@ -1229,6 +1229,26 @@ export function buildJarvisFunctionDeclarations(forLiveApi = false): FunctionDec
         required: ['title'],
       },
     },
+    {
+      name: 'complete_today_block',
+      description:
+        'Marks a scheduled focus block on the Home Today Timeline complete (or reopens it) and syncs completion back to its linked project page or board.',
+      ...nonBlocking,
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          title: {
+            type: Type.STRING,
+            description: 'Title or partial match of the scheduled Today focus block.',
+          },
+          checked: {
+            type: Type.BOOLEAN,
+            description: 'True to mark complete (default), false to reopen.',
+          },
+        },
+        required: ['title'],
+      },
+    },
   ];
 }
 

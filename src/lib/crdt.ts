@@ -479,6 +479,8 @@ export function mergePage(local: NotionPage | undefined, remote: NotionPage): No
               ? { ...v.tableData, rows: v.tableData.rows.map((r) => [...r]) }
               : undefined,
             embedMeta: v.embedMeta ? { ...v.embedMeta } : undefined,
+            proposalConfig: v.proposalConfig ? structuredClone(v.proposalConfig) : undefined,
+            flowchartConfig: v.flowchartConfig ? structuredClone(v.flowchartConfig) : undefined,
             sketchStrokes: v.sketchStrokes ? v.sketchStrokes.map((s) => ({ ...s, points: [...s.points] })) : undefined,
           },
         ])

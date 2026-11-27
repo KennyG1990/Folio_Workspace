@@ -10,6 +10,7 @@ import {
   ExternalLink,
   FileText,
   GitPullRequest,
+  Link2,
   Lock,
   Plus,
   RefreshCw,
@@ -57,6 +58,7 @@ interface ProjectContinuityPanelProps {
     supersedesDecisionId?: string | null
   ) => void;
   onHandBriefToAgentBoard?: (markdown: string, summaryTitle: string) => void;
+  onOpenClientPortal?: () => void;
 }
 
 type BriefRecipientScope = 'owner' | 'collaborator' | 'scoped_agent';
@@ -72,6 +74,7 @@ export function ProjectContinuityPanel({
   onReviewProposal,
   onCreateDecisionForProject,
   onHandBriefToAgentBoard,
+  onOpenClientPortal,
 }: ProjectContinuityPanelProps) {
   const [ownerInput, setOwnerInput] = useState('');
   const [briefScope, setBriefScope] = useState<BriefRecipientScope>('owner');
@@ -453,6 +456,17 @@ export function ProjectContinuityPanel({
                 <span>Repository</span>
                 <ExternalLink className="h-3 w-3" />
               </a>
+            )}
+            {page.objectType === 'project' && onOpenClientPortal && (
+              <button
+                type="button"
+                data-testid="project-client-portal-btn"
+                onClick={onOpenClientPortal}
+                className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-black/[0.09] bg-white px-3 text-xs font-medium text-[#2C2B28] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.03] dark:border-white/[0.12] dark:bg-[#282828] dark:text-[#E6E5E1]"
+              >
+                <Link2 className="h-3.5 w-3.5" />
+                <span>Client Portal</span>
+              </button>
             )}
             {!readOnly && onCreateDecisionForProject && (
               <button

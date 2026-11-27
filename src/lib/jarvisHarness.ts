@@ -16,6 +16,7 @@ export const JARVIS_VOICE_OPTIONS: readonly JarvisVoiceName[] = [
 export const JARVIS_ALLOWED_VIEWS = [
   'home',
   'projects',
+  'clients',
   'library',
   'meetings',
   'daily-notes',
@@ -82,7 +83,8 @@ export interface JarvisClientAction {
     | 'quick_capture'
     | 'dispatch_agent_handoff'
     | 'undo_redo_workspace'
-    | 'schedule_today_block';
+    | 'schedule_today_block'
+    | 'complete_today_block';
   agentName?: string;
   userName?: string;
   voiceName?: JarvisVoiceName;
@@ -1283,6 +1285,29 @@ export function validateJarvisClientAction(
           title,
           durationMinutes,
           startHour,
+        },
+      };
+    }
+    case 'complete_today_block': {
+      const rawQuery =
+        typeof raw.title === 'string' && raw.title.trim()
+          ? raw.title.trim()
+          : typeof raw.todoQuery === 'string' && raw.todoQuery.trim()
+            ? raw.todoQuery.trim()
+            : '';
+      if (!rawQuery) {
+        return {
+          ok: false,
+          error: 'complete_today_block requires a non-empty title or todoQuery.',
+        };
+      }
+      const checked = typeof raw.checked === 'boolean' ? raw.checked : true;
+      return {
+        ok: true,
+        action: {
+          type: 'complete_today_block',
+          title: rawQuery.slice(0, 180),
+          checked,
         },
       };
     }

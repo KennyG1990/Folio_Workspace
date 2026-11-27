@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Copy,
   Database,
+  Download,
   ExternalLink,
   FileJson,
   FileText,
@@ -37,6 +38,14 @@ import {
   type NotionConflictPolicy,
   type NotionWorkspaceSnapshot,
 } from '../lib/notionSyncEngine';
+import {
+  buildPortableWorkspaceExportBundle,
+  COMPETITOR_SAMPLE_EXPORTS,
+  parseAndDryRunCompetitorImport,
+  type CompetitorImportDryRunReport,
+  type CompetitorPlatformId,
+} from '../lib/saasSwitchingEngine';
+import type { TodayPlannerPersistedState } from '../lib/todayAndLinearEngine';
 
 interface NotionWorkspaceConnectionItemDto {
   workspaceId: string;
@@ -62,11 +71,21 @@ interface NotionConnectionStatusDto {
   connections?: NotionWorkspaceConnectionItemDto[];
 }
 
+export type ImportModalTabId = 'notion' | 'switchers' | 'files' | 'export';
+
 interface NotionObsidianImportModalProps {
   isOpen: boolean;
+  initialTab?: ImportModalTabId;
   existingPages?: Record<string, NotionPage>;
+  workspaceId?: string;
+  workspaceName?: string;
+  todayPlannerState?: TodayPlannerPersistedState;
+  exportedBy?: string;
   onClose: () => void;
   onImportPages: (docs: ImportedPagePayload[]) => string[];
+  onQueueTodayBacklogItems?: (
+    items: CompetitorImportDryRunReport['todayBacklogCandidates']
+  ) => void;
   onApplyMigrationPlan?: (
     report: MigrationDryRunReport
   ) => Promise<{ pageIds: string[]; attachmentsSaved: number }>;
@@ -114,16 +133,33 @@ function mergeSnapshotLists(
 
 export function NotionObsidianImportModal({
   isOpen,
+  initialTab = 'notion',
   existingPages = {},
+  workspaceId = 'default',
+  workspaceName = 'Folio Workspace',
+  todayPlannerState,
+  exportedBy = 'Workspace Owner',
   onClose,
   onImportPages,
+  onQueueTodayBacklogItems,
   onApplyMigrationPlan,
 }: NotionObsidianImportModalProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const snapshotInputRef = useRef<HTMLInputElement | null>(null);
+  const competitorFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [activeTab, setActiveTab] = useState<'notion' | 'files'>('notion');
+  const [activeTab, setActiveTab] = useState<ImportModalTabId>(initialTab);
+
+  // Competitor Switchers (Linear / Trello / Todoist) state
+  const [competitorReport, setCompetitorReport] = useState<CompetitorImportDryRunReport | null>(
+    null
+  );
+  const [competitorError, setCompetitorError] = useState<string | null>(null);
+  const [competitorFileName, setCompetitorFileName] = useState('linear-issues-export.csv');
+  const [competitorRawText, setCompetitorRawText] = useState('');
+  const [queueOpenIntoToday, setQueueOpenIntoToday] = useState(true);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
 
   // Notion Multi-Workspace Connection & Snapshot Fleet state
   const [notionStatus, setNotionStatus] = useState<NotionConnectionStatusDto | null>(null);
@@ -156,6 +192,18 @@ export function NotionObsidianImportModal({
   const [pasteContent, setPasteContent] = useState('');
   const [isDragging, setIsDragging] = useState(false);
 
+  const portableBundle = useMemo(
+    () =>
+      buildPortableWorkspaceExportBundle({
+        workspaceId,
+        workspaceName,
+        pages: existingPages,
+        todayPlannerState: todayPlannerState ?? { dailyCapacityMinutes: 360, blocksByDate: {} },
+        exportedBy,
+      }),
+    [existingPages, exportedBy, todayPlannerState, workspaceId, workspaceName]
+  );
+
   const refreshNotionStatus = useCallback(async () => {
     setLoadingStatus(true);
     try {
@@ -175,9 +223,12 @@ export function NotionObsidianImportModal({
 
   useEffect(() => {
     if (!isOpen) return;
+    setActiveTab(initialTab);
     setNotionError(null);
+    setCompetitorError(null);
+    setExportNotice(null);
     void refreshNotionStatus();
-  }, [isOpen, refreshNotionStatus]);
+  }, [initialTab, isOpen, refreshNotionStatus]);
 
   const connectionsList = useMemo(
     () => notionStatus?.connections ?? [],
@@ -539,7 +590,91 @@ export function NotionObsidianImportModal({
     setStagedMigrationReport(report);
   };
 
+  const triggerBrowserFileDownload = (filename: string, mimeType: string, content: string) => {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleDownloadFullPortableJson = () => {
+    const slug = (workspaceName || 'folio-workspace')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '');
+    const fileName = `${slug || 'folio-workspace'}-${new Date().toISOString().slice(0, 10)}.folio-portable.json`;
+    triggerBrowserFileDownload(
+      fileName,
+      'application/json;charset=utf-8',
+      JSON.stringify(portableBundle, null, 2)
+    );
+    setExportNotice(`Downloaded ${fileName} (${portableBundle.summary.pageCount} Markdown pages, ${portableBundle.summary.databaseCount} CSV tables).`);
+  };
+
+  const handleLoadCompetitorSample = (platform: CompetitorPlatformId) => {
+    setCompetitorError(null);
+    try {
+      const sample = COMPETITOR_SAMPLE_EXPORTS[platform];
+      const report = parseAndDryRunCompetitorImport(sample.fileName, sample.content);
+      setCompetitorReport(report);
+    } catch (err) {
+      setCompetitorError(err instanceof Error ? err.message : 'Could not parse sample export.');
+    }
+  };
+
+  const handleCompetitorFileUpload = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setCompetitorError(null);
+    const file = files[0];
+    if (file.size > 25_000_000) {
+      setCompetitorError(`${file.name} exceeds the 25 MB safety limit.`);
+      return;
+    }
+    try {
+      const raw = await file.text();
+      const report = parseAndDryRunCompetitorImport(file.name, raw);
+      setCompetitorReport(report);
+    } catch (err) {
+      setCompetitorError(err instanceof Error ? err.message : 'Failed to parse competitor export.');
+    }
+  };
+
+  const handleParseCompetitorPaste = () => {
+    setCompetitorError(null);
+    try {
+      const report = parseAndDryRunCompetitorImport(
+        competitorFileName.trim() || 'export.csv',
+        competitorRawText
+      );
+      setCompetitorReport(report);
+      setCompetitorRawText('');
+    } catch (err) {
+      setCompetitorError(err instanceof Error ? err.message : 'Failed to parse pasted export.');
+    }
+  };
+
   const handleConfirmImport = async () => {
+    if (activeTab === 'export') {
+      handleDownloadFullPortableJson();
+      return;
+    }
+
+    if (activeTab === 'switchers') {
+      if (!competitorReport || competitorReport.pagesToImport.length === 0) return;
+      onImportPages(competitorReport.pagesToImport);
+      if (queueOpenIntoToday && competitorReport.todayBacklogCandidates.length > 0) {
+        onQueueTodayBacklogItems?.(competitorReport.todayBacklogCandidates);
+      }
+      setCompetitorReport(null);
+      onClose();
+      return;
+    }
+
     if (activeTab === 'notion') {
       if (!notionPlan || notionPlan.plannedPages.length === 0 || !onApplyMigrationPlan) return;
       setApplyingImport(true);
@@ -575,16 +710,26 @@ export function NotionObsidianImportModal({
   const canConfirm =
     activeTab === 'notion'
       ? Boolean(notionPlan && notionPlan.plannedPages.length > 0 && onApplyMigrationPlan)
-      : stagedDocs.length > 0 || Boolean(stagedMigrationReport);
+      : activeTab === 'switchers'
+        ? Boolean(competitorReport && competitorReport.pagesToImport.length > 0)
+        : activeTab === 'export'
+          ? true
+          : stagedDocs.length > 0 || Boolean(stagedMigrationReport);
 
   const primaryLabel =
     activeTab === 'notion'
       ? notionPlan && notionPlan.plannedPages.length > 0
         ? `Import Faithfully into Folio (${notionPlan.plannedPages.length})`
         : 'Import into Folio'
-      : stagedMigrationReport
-        ? `Import Project Pack (${stagedMigrationReport.plannedPages.length})`
-        : `Import ${stagedDocs.length > 0 ? `(${stagedDocs.length})` : ''} into Vault`;
+      : activeTab === 'switchers'
+        ? competitorReport
+          ? `Import ${competitorReport.totalTasks} Items into Folio`
+          : 'Stage Export to Import'
+        : activeTab === 'export'
+          ? 'Download Full Portable Bundle (.json)'
+          : stagedMigrationReport
+            ? `Import Project Pack (${stagedMigrationReport.plannedPages.length})`
+            : `Import ${stagedDocs.length > 0 ? `(${stagedDocs.length})` : ''} into Vault`;
 
   const activeSelectedConnectionCount =
     selectedConnectionIds === null ? connectionsList.length : selectedConnectionIds.length;
@@ -596,7 +741,7 @@ export function NotionObsidianImportModal({
     >
       <div
         role="dialog"
-        aria-label="Connect to Notion and Import Workspaces"
+        aria-label="Workspace Importer, Switchers and Zero-Lock-In Portable Export"
         data-testid="notion-obsidian-import-modal"
         onClick={(e) => e.stopPropagation()}
         className="folio-aero-popover flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-black/[0.1] bg-white shadow-2xl dark:border-white/[0.12] dark:bg-[#20201F]"
@@ -610,10 +755,10 @@ export function NotionObsidianImportModal({
               </span>
               <div className="min-w-0">
                 <h2 className="truncate text-sm font-semibold text-[#2C2B28] dark:text-[#F1F1EF]">
-                  Notion Multi-Workspace Connector &amp; Importer
+                  Switchers, Workspace Importer &amp; 1-Click Portable Export
                 </h2>
                 <p className="text-[11.5px] text-[#757470] dark:text-[#9B9A97]">
-                  Connect multiple Notion workspaces or batch-import 50+ workspace exports with structural guardrails
+                  Migrate from Notion, Linear, Trello, Todoist, or Obsidian — or export 100% of your workspace anytime
                 </p>
               </div>
             </div>
@@ -630,8 +775,8 @@ export function NotionObsidianImportModal({
 
           <div
             role="tablist"
-            aria-label="Import source mode"
-            className="inline-flex items-center gap-1 rounded-xl bg-black/[0.05] p-1 dark:bg-white/[0.07]"
+            aria-label="Import and export mode"
+            className="flex flex-wrap items-center gap-1 rounded-xl bg-black/[0.05] p-1 dark:bg-white/[0.07]"
           >
             <button
               type="button"
@@ -650,6 +795,20 @@ export function NotionObsidianImportModal({
             <button
               type="button"
               role="tab"
+              aria-selected={activeTab === 'switchers'}
+              data-testid="import-tab-switchers"
+              onClick={() => setActiveTab('switchers')}
+              className={`rounded-lg px-3 py-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                activeTab === 'switchers'
+                  ? 'bg-white text-[#2C2B28] shadow-2xs dark:bg-[#2E2E2C] dark:text-white'
+                  : 'text-[#6B6963] hover:text-[#2C2B28] dark:text-[#A8A7A2] dark:hover:text-white'
+              }`}
+            >
+              Linear / Trello / Todoist
+            </button>
+            <button
+              type="button"
+              role="tab"
               aria-selected={activeTab === 'files'}
               data-testid="import-tab-files"
               onClick={() => setActiveTab('files')}
@@ -659,14 +818,309 @@ export function NotionObsidianImportModal({
                   : 'text-[#6B6963] hover:text-[#2C2B28] dark:text-[#A8A7A2] dark:hover:text-white'
               }`}
             >
-              Files &amp; Folders
+              Markdown &amp; Folders
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'export'}
+              data-testid="import-tab-export"
+              onClick={() => setActiveTab('export')}
+              className={`rounded-lg px-3 py-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                activeTab === 'export'
+                  ? 'bg-white text-[#2C2B28] shadow-2xs dark:bg-[#2E2E2C] dark:text-white'
+                  : 'text-[#6B6963] hover:text-[#2C2B28] dark:text-[#A8A7A2] dark:hover:text-white'
+              }`}
+            >
+              1-Click Portable Export
             </button>
           </div>
         </div>
 
         {/* Scrollable Body */}
         <div className="flex-1 space-y-4 overflow-y-auto p-5">
-          {activeTab === 'notion' ? (
+          {activeTab === 'switchers' ? (
+            <div className="space-y-4" data-testid="switchers-import-panel">
+              <div className="rounded-2xl border border-black/[0.08] bg-[#F8F8F6] p-4 dark:border-white/[0.09] dark:bg-[#191918]">
+                <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+                  <div>
+                    <div className="text-xs font-semibold text-[#2C2B28] dark:text-[#F1F1EF]">
+                      Switch from Linear, Trello, or Todoist in under 60 seconds
+                    </div>
+                    <p className="mt-0.5 text-[11.5px] text-[#757470] dark:text-[#9B9A97]">
+                      Upload your Linear issues CSV/JSON, Trello board JSON, or Todoist CSV. Folio groups projects into encrypted boards and queues open tasks onto Today.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="switchers-upload-btn"
+                    onClick={() => competitorFileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#2C2B28] px-3 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0 hover:bg-[#191918] dark:bg-[#EAE9E5] dark:text-[#191918]"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>Upload Export (.csv / .json)</span>
+                  </button>
+                  <input
+                    ref={competitorFileInputRef}
+                    type="file"
+                    accept=".csv,.json"
+                    className="hidden"
+                    onChange={(e) => {
+                      void handleCompetitorFileUpload(e.target.files);
+                      e.target.value = '';
+                    }}
+                  />
+                </div>
+
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="sample-linear-btn"
+                    onClick={() => handleLoadCompetitorSample('linear')}
+                    className="rounded-lg border border-black/[0.1] bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-[#2C2B28] hover:bg-black/[0.03] dark:border-white/[0.12] dark:bg-[#242423] dark:text-[#E6E5E1]"
+                  >
+                    Try Sample Linear Sprint CSV
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="sample-trello-btn"
+                    onClick={() => handleLoadCompetitorSample('trello')}
+                    className="rounded-lg border border-black/[0.1] bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-[#2C2B28] hover:bg-black/[0.03] dark:border-white/[0.12] dark:bg-[#242423] dark:text-[#E6E5E1]"
+                  >
+                    Try Sample Trello Board JSON
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="sample-todoist-btn"
+                    onClick={() => handleLoadCompetitorSample('todoist')}
+                    className="rounded-lg border border-black/[0.1] bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-[#2C2B28] hover:bg-black/[0.03] dark:border-white/[0.12] dark:bg-[#242423] dark:text-[#E6E5E1]"
+                  >
+                    Try Sample Todoist CSV
+                  </button>
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-black/[0.08] p-3.5 dark:border-white/[0.09]">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-[#37352F] dark:text-[#E6E5E1]">
+                    Or paste Linear CSV / Trello JSON / Todoist CSV directly
+                  </span>
+                  <input
+                    type="text"
+                    value={competitorFileName}
+                    onChange={(e) => setCompetitorFileName(e.target.value)}
+                    aria-label="Export filename"
+                    className="h-7 w-56 rounded-lg border border-black/[0.1] bg-transparent px-2 font-mono text-[11px] text-[#5C5A54] outline-none dark:border-white/[0.12] dark:text-[#A3A29E]"
+                  />
+                </div>
+                <textarea
+                  data-testid="switchers-paste-textarea"
+                  value={competitorRawText}
+                  onChange={(e) => setCompetitorRawText(e.target.value)}
+                  rows={3}
+                  placeholder="ID,Title,Status,Priority,Project..."
+                  className="w-full rounded-xl border border-black/[0.09] bg-[#FAFAFA] p-2.5 font-mono text-xs text-[#37352F] outline-none focus:border-[#2383E2] dark:border-white/[0.1] dark:bg-[#1B1B1B] dark:text-[#E6E5E1]"
+                />
+                <div className="mt-2 flex justify-end">
+                  <button
+                    type="button"
+                    data-testid="switchers-parse-paste-btn"
+                    disabled={!competitorRawText.trim()}
+                    onClick={handleParseCompetitorPaste}
+                    className="rounded-xl border border-black/[0.1] px-2.5 py-1 text-xs font-medium text-[#37352F] hover:bg-black/[0.04] disabled:opacity-40 dark:border-white/[0.12] dark:text-[#E6E5E1]"
+                  >
+                    Run Dry-Run Preview
+                  </button>
+                </div>
+              </div>
+
+              {competitorError && (
+                <div
+                  role="alert"
+                  data-testid="switchers-error-banner"
+                  className="flex items-start gap-2 rounded-xl border border-red-500/30 bg-red-500/[0.07] px-3 py-2.5 text-xs text-red-700 dark:text-red-300"
+                >
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>{competitorError}</span>
+                </div>
+              )}
+
+              {competitorReport && (
+                <div
+                  data-testid="switchers-dry-run-report"
+                  className="space-y-3 rounded-2xl border border-[#0F7B6C]/30 bg-[#0F7B6C]/[0.05] p-4"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-xs font-semibold text-[#0F7B6C] dark:text-[#4DAB9A]">
+                      <CheckCircle2 className="h-4 w-4" />
+                      Dry-Run Verified · {competitorReport.platform.toUpperCase()} ({competitorReport.sourceFileName})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setCompetitorReport(null)}
+                      className="text-[11px] text-[#787774] hover:text-[#37352F] dark:hover:text-white"
+                    >
+                      Clear
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[11px] tabular-nums text-[#4E4C47] dark:text-[#C2C1BC]">
+                    <span>Projects: {competitorReport.projectNames.length}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>Total items: {competitorReport.totalTasks}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>In progress: {competitorReport.inProgressTasks}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>Completed: {competitorReport.completedTasks}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>High priority: {competitorReport.highPriorityTasks}</span>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    {competitorReport.pagesToImport.map((pg, idx) => (
+                      <div
+                        key={`${pg.title}-${idx}`}
+                        className="flex items-center justify-between gap-3 rounded-xl border border-black/[0.07] bg-white px-3 py-2 text-xs dark:border-white/[0.08] dark:bg-[#252524]"
+                      >
+                        <span className="truncate font-medium text-[#2C2B28] dark:text-white">
+                          {pg.icon} {pg.title}
+                        </span>
+                        <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[#757470]">
+                          {pg.database ? `${Object.keys(pg.database.rows).length} board items` : `${pg.blocks.length} blocks`}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+
+                  {competitorReport.todayBacklogCandidates.length > 0 && (
+                    <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-black/[0.07] bg-white px-3 py-2 text-xs dark:border-white/[0.08] dark:bg-[#232322]">
+                      <input
+                        type="checkbox"
+                        data-testid="switchers-queue-today-checkbox"
+                        checked={queueOpenIntoToday}
+                        onChange={(e) => setQueueOpenIntoToday(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-[#2383E2]"
+                      />
+                      <span className="text-[#2C2B28] dark:text-[#E6E5E1]">
+                        Schedule top {Math.min(3, competitorReport.todayBacklogCandidates.length)} open items directly onto Today&apos;s timeline
+                      </span>
+                    </label>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : activeTab === 'export' ? (
+            <div className="space-y-4" data-testid="portable-export-panel">
+              <div className="rounded-2xl border border-[#0F7B6C]/30 bg-[#0F7B6C]/[0.05] p-4">
+                <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+                  <div>
+                    <div className="flex items-center gap-2 text-xs font-semibold text-[#0F7B6C] dark:text-[#4DAB9A]">
+                      <ShieldCheck className="h-4 w-4" />
+                      <span>Zero-Lock-In Portable Workspace Guarantee</span>
+                    </div>
+                    <p className="mt-1 text-[11.5px] leading-relaxed text-[#4E4C47] dark:text-[#C2C1BC]">
+                      {portableBundle.zeroLockInGuarantee}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="download-portable-json-btn"
+                    onClick={handleDownloadFullPortableJson}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#0F7B6C] px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0 hover:bg-[#0B6256]"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Download All (.json)</span>
+                  </button>
+                </div>
+
+                <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums text-[#4E4C47] dark:text-[#C2C1BC]">
+                  <span>Markdown files: {portableBundle.summary.pageCount}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>CSV databases: {portableBundle.summary.databaseCount}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>Scheduled days: {portableBundle.summary.scheduledDayCount}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{(portableBundle.summary.totalMarkdownBytes / 1024).toFixed(1)} KB total</span>
+                </div>
+
+                <div
+                  data-testid="portable-export-sha256-manifest"
+                  className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#0F7B6C]/20 bg-white/70 px-2.5 py-1.5 font-mono text-[10.5px] tabular-nums text-[#2C2B28] dark:bg-black/25 dark:text-[#D9D8D3]"
+                >
+                  <span className="truncate">
+                    SHA-256 Manifest ({portableBundle.integrityManifest.fileCount} files):{' '}
+                    <span className="text-[#0F7B6C] dark:text-[#4DAB9A]">
+                      {portableBundle.integrityManifest.bundleSha256}
+                    </span>
+                  </span>
+                </div>
+              </div>
+
+              {exportNotice && (
+                <div
+                  role="status"
+                  data-testid="portable-export-notice"
+                  className="rounded-xl border border-[#0F7B6C]/30 bg-[#0F7B6C]/[0.08] px-3 py-2 text-xs text-[#0F7B6C] dark:text-[#4DAB9A]"
+                >
+                  {exportNotice}
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-[#2C2B28] dark:text-[#F1F1EF]">
+                  Individual Clean Markdown &amp; CSV Files ({portableBundle.markdownFiles.length + portableBundle.csvDatabases.length})
+                </div>
+                <div className="max-h-60 space-y-1.5 overflow-y-auto pr-1">
+                  {portableBundle.csvDatabases.map((csv) => (
+                    <div
+                      key={csv.path}
+                      className="flex items-center justify-between gap-3 rounded-xl border border-black/[0.07] bg-[#FBFBFA] px-3 py-2 text-xs dark:border-white/[0.08] dark:bg-[#1C1C1B]"
+                    >
+                      <span className="truncate font-mono text-[11.5px] text-[#2C2B28] dark:text-[#E6E5E1]">
+                        {csv.path} ({csv.rowCount} rows) · sha256:{csv.checksumHex.slice(0, 12)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          triggerBrowserFileDownload(
+                            csv.path.split('/').pop() || 'database.csv',
+                            'text/csv;charset=utf-8',
+                            csv.csvContent
+                          )
+                        }
+                        className="shrink-0 text-[11px] font-medium text-[#2383E2] hover:underline dark:text-[#68B5F8]"
+                      >
+                        Download .csv
+                      </button>
+                    </div>
+                  ))}
+                  {portableBundle.markdownFiles.slice(0, 40).map((md) => (
+                    <div
+                      key={md.path}
+                      className="flex items-center justify-between gap-3 rounded-xl border border-black/[0.07] bg-white px-3 py-2 text-xs dark:border-white/[0.08] dark:bg-[#242423]"
+                    >
+                      <span className="truncate font-mono text-[11.5px] text-[#2C2B28] dark:text-[#E6E5E1]">
+                        {md.path} · sha256:{md.checksumHex.slice(0, 12)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          triggerBrowserFileDownload(
+                            md.path.split('/').pop() || 'page.md',
+                            'text/markdown;charset=utf-8',
+                            md.content
+                          )
+                        }
+                        className="shrink-0 text-[11px] font-medium text-[#2383E2] hover:underline dark:text-[#68B5F8]"
+                      >
+                        Download .md
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          ) : activeTab === 'notion' ? (
             <>
               {/* 1. Live Multi-Workspace Notion Connection Card */}
               <div className="rounded-2xl border border-black/[0.08] bg-[#F8F8F6] p-4 dark:border-white/[0.09] dark:bg-[#191918]">

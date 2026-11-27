@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  ArrowUpCircle,
   BookMarked,
   BookOpen,
   Bot,
@@ -49,6 +50,7 @@ import {
   Terminal,
   Trash2,
   Upload,
+  Users,
 } from 'lucide-react';
 import type { AppViewId, AuthUserProfile, NotionPage, SyncStatus } from '../types/notion';
 import type { HonestSyncSummary } from '../lib/activeProjectReadiness';
@@ -98,6 +100,7 @@ interface SidebarProps {
   onToggleCollapse: () => void;
   onSelectHome: () => void;
   onSelectProjects: () => void;
+  onSelectClients?: () => void;
   onSelectLibrary: () => void;
   onSelectSkills?: () => void;
   onSelectMeetings: () => void;
@@ -137,9 +140,17 @@ interface SidebarProps {
   personaPrefs?: WorkspacePersonaPreferences;
   onChangePersona?: (personaId: WorkspacePersonaId) => void;
   onToggleDeveloperTools?: (enabled: boolean) => void;
+  workspacesList?: Array<{ id: string; name: string; planTier: string; role: string }>;
+  activeWorkspaceId?: string;
+  onSwitchWorkspace?: (workspaceId: string) => void;
+  onOpenWorkspaceAdmin?: (tab?: 'workspaces' | 'members' | 'billing' | 'alerts') => void;
+  onOpenTrustCenter?: () => void;
+  onOpenSelfHostedUpdater?: () => void;
+  availableUpdateVersion?: string | null;
 }
 
 interface SidebarSectionVisibility {
+  clientsTab: boolean;
   upcomingEvents: boolean;
   recents: boolean;
   favorites: boolean;
@@ -155,6 +166,7 @@ function loadSectionVisibility(): SidebarSectionVisibility {
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<SidebarSectionVisibility>;
       return {
+        clientsTab: parsed.clientsTab !== false,
         upcomingEvents: parsed.upcomingEvents !== false,
         recents: parsed.recents !== false,
         favorites: parsed.favorites !== false,
@@ -166,6 +178,7 @@ function loadSectionVisibility(): SidebarSectionVisibility {
     // ignore storage errors
   }
   return {
+    clientsTab: true,
     upcomingEvents: true,
     recents: true,
     favorites: true,
@@ -193,6 +206,7 @@ export function Sidebar({
   onToggleCollapse,
   onSelectHome,
   onSelectProjects,
+  onSelectClients,
   onSelectLibrary,
   onSelectSkills,
   onSelectMeetings,
@@ -232,6 +246,13 @@ export function Sidebar({
   personaPrefs = DEFAULT_PERSONA_PREFERENCES,
   onChangePersona,
   onToggleDeveloperTools,
+  workspacesList = [],
+  activeWorkspaceId = 'default',
+  onSwitchWorkspace,
+  onOpenWorkspaceAdmin,
+  onOpenTrustCenter,
+  onOpenSelfHostedUpdater,
+  availableUpdateVersion = null,
 }: SidebarProps) {
   const sidebarPresence = usePresenceTransition(isOpen, 175);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({
@@ -833,6 +854,25 @@ export function Sidebar({
             <FolderKanban className="h-4 w-4 shrink-0 opacity-85" />
             <span>Projects</span>
           </button>
+
+          {sectionVis.clientsTab && onSelectClients && (
+            <button
+              type="button"
+              data-testid="sidebar-clients-btn"
+              onClick={() => {
+                onSelectClients();
+                onCloseMobile();
+              }}
+              className={`flex h-[31px] w-full items-center gap-2.5 rounded-lg px-2.5 transition-colors ${
+                activeView === 'clients'
+                  ? 'bg-black/[0.07] font-semibold text-[#2F2E2B] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
+                  : 'text-[#5A5852] hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#B4B3AE] dark:hover:bg-white/[0.055] dark:hover:text-[#F1F1EF]'
+              }`}
+            >
+              <Users className="h-4 w-4 shrink-0 opacity-85" />
+              <span>Clients</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -1671,6 +1711,7 @@ export function Sidebar({
             </div>
             {(
               [
+                { key: 'clientsTab', label: 'Clients tab' },
                 { key: 'upcomingEvents', label: 'Calendar' },
                 { key: 'favorites', label: 'Favorites' },
                 { key: 'recents', label: 'Recents' },
@@ -1745,6 +1786,97 @@ export function Sidebar({
 
             <div className="my-1 border-t border-black/[0.06] dark:border-white/[0.08]" />
 
+            {workspacesList.length > 0 && onSwitchWorkspace && (
+              <>
+                <div className="px-2.5 pt-1 pb-1 text-[10.5px] font-medium tracking-wide text-[#787774] uppercase dark:text-[#9B9A97]">
+                  Workspaces
+                </div>
+                <div className="max-h-32 space-y-0.5 overflow-y-auto px-1">
+                  {workspacesList.map((ws) => {
+                    const isCurrent = ws.id === activeWorkspaceId;
+                    return (
+                      <button
+                        key={ws.id}
+                        type="button"
+                        data-testid={`sidebar-switch-ws-${ws.id}`}
+                        onClick={() => {
+                          onSwitchWorkspace(ws.id);
+                          setSpaceMenuOpen(false);
+                          onCloseMobile();
+                        }}
+                        className={`flex h-8 w-full items-center justify-between gap-2 rounded-xl px-2 text-left text-xs transition-colors ${
+                          isCurrent
+                            ? 'bg-[#2383E2]/10 font-semibold text-[#2383E2] dark:bg-[#2383E2]/20 dark:text-[#68B5F8]'
+                            : 'text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]'
+                        }`}
+                      >
+                        <span className="truncate">{ws.name}</span>
+                        <span className="shrink-0 font-mono text-[10px] text-[#787774] dark:text-[#9B9A97]">
+                          {ws.role}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="my-1 border-t border-black/[0.06] dark:border-white/[0.08]" />
+              </>
+            )}
+
+            {onOpenWorkspaceAdmin && (
+              <button
+                type="button"
+                data-testid="sidebar-workspace-admin-btn"
+                onClick={() => {
+                  onOpenWorkspaceAdmin('workspaces');
+                  setSpaceMenuOpen(false);
+                  onCloseMobile();
+                }}
+                className="flex h-8.5 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              >
+                <Users className="h-3.5 w-3.5 text-[#787774]" />
+                <span>Workspaces, Team &amp; Billing</span>
+              </button>
+            )}
+
+            {onOpenSelfHostedUpdater && (
+              <button
+                type="button"
+                data-testid="sidebar-selfhost-updater-btn"
+                onClick={() => {
+                  onOpenSelfHostedUpdater();
+                  setSpaceMenuOpen(false);
+                  onCloseMobile();
+                }}
+                className="flex h-8.5 w-full items-center justify-between gap-2 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              >
+                <span className="flex items-center gap-2.5 truncate">
+                  <ArrowUpCircle className="h-3.5 w-3.5 shrink-0 text-[#0F7B6C] dark:text-[#4DAB9A]" />
+                  <span className="truncate">Updates, License &amp; Docker</span>
+                </span>
+                {availableUpdateVersion && (
+                  <span className="shrink-0 font-mono text-[10.5px] font-semibold tabular-nums text-[#0F7B6C] dark:text-[#4DAB9A]">
+                    v{availableUpdateVersion}
+                  </span>
+                )}
+              </button>
+            )}
+
+            {onOpenTrustCenter && (
+              <button
+                type="button"
+                data-testid="sidebar-trust-center-btn"
+                onClick={() => {
+                  onOpenTrustCenter();
+                  setSpaceMenuOpen(false);
+                  onCloseMobile();
+                }}
+                className="flex h-8.5 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 text-[#0F7B6C] dark:text-[#4DAB9A]" />
+                <span>Trust Center &amp; Security</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => {
@@ -1768,7 +1900,7 @@ export function Sidebar({
               className="flex h-8.5 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
             >
               <Upload className="h-3.5 w-3.5 text-[#787774]" />
-              <span>Connect &amp; Import Notion</span>
+              <span>Import, Switchers &amp; Export</span>
             </button>
 
             <button

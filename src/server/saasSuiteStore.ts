@@ -554,6 +554,53 @@ export function drainConfirmedBookings(ownerKey: string):
   return { ok: true, bookings: drained };
 }
 
+export function listOwnedFormsAndBookingProfiles(ownerKey: string): {
+  forms: Array<
+    Omit<PublishedPublicFormRecord, 'ownerKeyHash'> & {
+      totalSubmissions: number;
+      pendingSubmissions: number;
+    }
+  >;
+  bookingProfiles: Array<
+    Omit<PublishedBookingProfileRecord, 'ownerKeyHash'> & {
+      totalConfirmedBookings: number;
+      pendingBookings: number;
+    }
+  >;
+} {
+  if (!ownerKey || ownerKey.trim().length < 16) {
+    return { forms: [], bookingProfiles: [] };
+  }
+  const trimmedKey = ownerKey.trim();
+  const store = readStore();
+
+  const forms = Object.values(store.forms)
+    .filter((f) => verifyOwnerKey(trimmedKey, f.ownerKeyHash))
+    .map(({ ownerKeyHash: _unused, ...rest }) => {
+      const subs = store.formSubmissions.filter((s) => s.token === rest.token);
+      return {
+        ...rest,
+        totalSubmissions: subs.length,
+        pendingSubmissions: subs.filter((s) => !s.drainedAt).length,
+      };
+    })
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+  const bookingProfiles = Object.values(store.bookingProfiles)
+    .filter((p) => verifyOwnerKey(trimmedKey, p.ownerKeyHash))
+    .map(({ ownerKeyHash: _unused, ...rest }) => {
+      const bks = store.confirmedBookings.filter((b) => b.token === rest.token);
+      return {
+        ...rest,
+        totalConfirmedBookings: bks.length,
+        pendingBookings: bks.filter((b) => !b.drainedAt).length,
+      };
+    })
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+  return { forms, bookingProfiles };
+}
+
 // ============================================================================
 // Walkthrough Clip Upload & Confined Media Resolution
 // ============================================================================

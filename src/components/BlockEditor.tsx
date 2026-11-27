@@ -17,6 +17,8 @@ import {
   Copy,
   Database,
   FileCode2,
+  FileSpreadsheet,
+  GitFork,
   Globe,
   GripVertical,
   Heading1,
@@ -138,6 +140,12 @@ import {
   normalizeSimpleTableData,
   partitionNestedBlocks,
 } from '../lib/notionParity';
+import {
+  createDefaultFlowchartConfig,
+  createDefaultProposalEstimateConfig,
+} from '../lib/clientsAndFlowchartEngine';
+import { ProposalEstimateBlockView } from './ProposalEstimateBlockView';
+import { FlowchartBlockView } from './FlowchartBlockView';
 
 interface BlockEditorProps {
   page: NotionPage;
@@ -225,6 +233,8 @@ interface BlockEditorProps {
   ) => Promise<ProposalReviewOutcome>;
   onCreateDecisionForProject?: (projectId: string) => void;
   onHandBriefToAgentBoard?: (projectTitle: string, briefMarkdown: string) => void;
+  authToken?: string | null;
+  onOpenClientPortalForProject?: (projectPage: NotionPage) => void;
   children?: React.ReactNode;
 }
 
@@ -259,6 +269,8 @@ const SLASH_OPTIONS: SlashOption[] = [
   { type: 'columns', label: 'Columns (2–4)', description: 'Side-by-side multi-column layout', shortcut: 'cols', icon: <Columns2 className="h-4 w-4" /> },
   { type: 'synced_block', label: 'Synced Block', description: 'Live CRDT transclusion synced across pages', shortcut: 'sync', icon: <RefreshCw className="h-4 w-4" /> },
   { type: 'button', label: 'Action Button', description: 'Programmable workflow button (zero-eval)', shortcut: 'btn', icon: <Zap className="h-4 w-4" /> },
+  { type: 'proposal_estimate', label: 'Proposal & Estimate', description: 'Interactive itemized estimate with optional add-ons & client sign-off', shortcut: 'estimate', icon: <FileSpreadsheet className="h-4 w-4" /> },
+  { type: 'flowchart', label: 'Flowchart & Diagram', description: 'Instant process flowchart with shorthand & Gemini mapping', shortcut: 'flowchart', icon: <GitFork className="h-4 w-4" /> },
   { type: 'sketch', label: 'Freehand Sketch', description: 'Inline SVG whiteboard & diagram sketch', shortcut: 'draw', icon: <PenTool className="h-4 w-4" /> },
   { type: 'code', label: 'Code block', description: 'Monospace syntax snippet with copy', shortcut: '```', icon: <Code2 className="h-4 w-4" /> },
   { type: 'image', label: 'Image', description: 'Embed an image with caption (E2EE synced)', shortcut: 'img', icon: <ImageIcon className="h-4 w-4" /> },
@@ -308,6 +320,8 @@ export function BlockEditor({
   onReviewProposal,
   onCreateDecisionForProject,
   onHandBriefToAgentBoard,
+  authToken = null,
+  onOpenClientPortalForProject,
   children,
 }: BlockEditorProps) {
   const isReadOnly = Boolean(page.isReadOnly);
@@ -764,6 +778,10 @@ export function BlockEditor({
               filterValue: '',
             }
           : undefined,
+      proposalConfig:
+        type === 'proposal_estimate' ? createDefaultProposalEstimateConfig() : undefined,
+      flowchartConfig:
+        type === 'flowchart' ? createDefaultFlowchartConfig() : undefined,
     });
     setSlashState(null);
     if (
@@ -773,6 +791,8 @@ export function BlockEditor({
       type !== 'columns' &&
       type !== 'button' &&
       type !== 'linked_database' &&
+      type !== 'proposal_estimate' &&
+      type !== 'flowchart' &&
       type !== 'simple_table' &&
       type !== 'equation' &&
       type !== 'bookmark' &&
@@ -2086,6 +2106,11 @@ export function BlockEditor({
                   }
                   onReviewProposal={onReviewProposal}
                   onHandBriefToAgentBoard={onHandBriefToAgentBoard}
+                  onOpenClientPortal={
+                    page.objectType === 'project' && onOpenClientPortalForProject
+                      ? () => onOpenClientPortalForProject(page)
+                      : undefined
+                  }
                 />
               )}
           </div>
@@ -2444,6 +2469,8 @@ export function BlockEditor({
                       block.type !== 'bookmark' &&
                       block.type !== 'embed' &&
                       block.type !== 'linked_database' &&
+                      block.type !== 'proposal_estimate' &&
+                      block.type !== 'flowchart' &&
                       block.type !== 'sketch' &&
                       block.type !== 'button' &&
                       !slashState && (
@@ -3178,6 +3205,31 @@ export function BlockEditor({
                         }
                         onUpdateSourceDbProperty={(srcPageId, propId, patch) =>
                           onUpdateSourceDbProperty?.(srcPageId, propId, patch)
+                        }
+                      />
+                    ) : block.type === 'proposal_estimate' ? (
+                      <ProposalEstimateBlockView
+                        blockId={block.id}
+                        pageId={page.id}
+                        senderName={currentUserName || 'Workspace Owner'}
+                        config={block.proposalConfig}
+                        projects={Object.values(allPages).filter(
+                          (p) => !p.isTrashed && p.objectType === 'project'
+                        )}
+                        readOnly={isReadOnly}
+                        authToken={authToken}
+                        onChange={(nextConfig) =>
+                          onUpdateBlock(block.id, { proposalConfig: nextConfig })
+                        }
+                      />
+                    ) : block.type === 'flowchart' ? (
+                      <FlowchartBlockView
+                        blockId={block.id}
+                        config={block.flowchartConfig}
+                        readOnly={isReadOnly}
+                        authToken={authToken}
+                        onChange={(nextConfig) =>
+                          onUpdateBlock(block.id, { flowchartConfig: nextConfig })
                         }
                       />
                     ) : (

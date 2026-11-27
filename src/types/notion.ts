@@ -24,7 +24,9 @@ export type BlockType =
   | 'synced_block'
   | 'columns'
   | 'sketch'
-  | 'linked_database';
+  | 'linked_database'
+  | 'proposal_estimate'
+  | 'flowchart';
 
 export type BlockColor = 'default' | 'gray' | 'amber' | 'blue' | 'green' | 'rose';
 
@@ -209,10 +211,71 @@ export interface NotionBlock {
   sketchHeight?: number;
   databaseId?: string;
   linkedDbConfig?: LinkedDatabaseViewConfig;
+  proposalConfig?: ProposalEstimateBlockConfig;
+  flowchartConfig?: FlowchartBlockConfig;
   canvas?: SpatialBox;
   order: string;
   hlc: string;
   deleted?: boolean;
+}
+
+export type ProposalCurrencyCode = 'USD' | 'EUR' | 'GBP' | 'CAD' | 'AUD';
+
+export interface ProposalLineItemSpec {
+  id: string;
+  description: string;
+  quantity: number;
+  unitPrice: number;
+  optional: boolean;
+  selectedByDefault: boolean;
+}
+
+export interface ProposalSignatureReceipt {
+  signerName: string;
+  signerEmail: string;
+  signedAtIso: string;
+  acceptedTotal: number;
+  selectedAddOnIds: string[];
+  clientNote?: string;
+}
+
+export interface ProposalEstimateBlockConfig {
+  title: string;
+  clientName: string;
+  clientOrganization?: string;
+  currency: ProposalCurrencyCode;
+  validUntilDate: string;
+  scopeSummary: string;
+  lineItems: ProposalLineItemSpec[];
+  discountPercent: number;
+  taxPercent: number;
+  linkedProjectId?: string | null;
+  publishedToken?: string | null;
+  status: 'draft' | 'sent' | 'signed' | 'declined';
+  signatureReceipt?: ProposalSignatureReceipt | null;
+}
+
+export type FlowchartNodeKind = 'start' | 'step' | 'decision' | 'outcome';
+
+export interface FlowchartNodeSpec {
+  id: string;
+  label: string;
+  kind: FlowchartNodeKind;
+}
+
+export interface FlowchartEdgeSpec {
+  id: string;
+  fromId: string;
+  toId: string;
+  label?: string;
+}
+
+export interface FlowchartBlockConfig {
+  title: string;
+  direction: 'LR' | 'TB';
+  shorthand: string;
+  nodes: FlowchartNodeSpec[];
+  edges: FlowchartEdgeSpec[];
 }
 
 export type DatabasePropertyType =
@@ -540,6 +603,7 @@ export type AppViewId =
   | 'library'
   | 'meetings'
   | 'projects'
+  | 'clients'
   | 'page'
   | 'jarvis-agent'
   | 'active-project-readiness'
@@ -567,7 +631,7 @@ export interface WorkspaceState {
 export interface EncryptedEnvelope {
   id: string;
   opId?: string;
-  entityType: 'page';
+  entityType: 'page' | 'today_planner';
   entityId: string;
   hlc: string;
   deviceId: string;
