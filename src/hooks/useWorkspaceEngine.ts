@@ -600,7 +600,7 @@ export function useWorkspaceEngine(options?: UseWorkspaceEngineOptions) {
           }
         }
 
-        // 3. Pull any MCP agent handoff writebacks queued for E2EE pages and merge cleanly
+        // 3. Pull any MCP agent handoff or Context Compactor writebacks queued for E2EE pages and merge cleanly
         const mcpWritesRes = await fetch('/api/mcp/pending-writes');
         if (mcpWritesRes.ok) {
           const mcpData = (await mcpWritesRes.json()) as { writes?: McpPendingPageWriteRecord[] };
@@ -608,6 +608,8 @@ export function useWorkspaceEngine(options?: UseWorkspaceEngineOptions) {
           if (pendingWrites.length > 0) {
             const ackIds: string[] = [];
             const mutatedForSync: NotionPage[] = [];
+            let nextPagesSnapshot: Record<string, NotionPage> | null = null;
+
             setWorkspace((prev) => {
               const nextPages = { ...prev.pages };
               let changed = false;
@@ -620,6 +622,55 @@ export function useWorkspaceEngine(options?: UseWorkspaceEngineOptions) {
                   continue;
                 }
                 const hlc = nextHlc();
+
+                if (w.operation === 'replace_with_digest' || w.operation === 'restore_verbatim') {
+                  const replacementBlocks: Record<string, NotionBlock> = {};
+                  let prevOrder: string | null = null;
+                  parsedBlocks.forEach((pb, idx) => {
+                    const orderKey = generateOrderKey(prevOrder, null);
+                    prevOrder = orderKey;
+                    const bId = `blk_cmp_${w.id.slice(-6)}_${idx}`;
+                    replacementBlocks[bId] = {
+                      ...pb,
+                      id: bId,
+                      order: orderKey,
+                      hlc,
+                    };
+                  });
+
+                  const rawMeta = w.meta ?? {};
+                  const compactedMeta =
+                    w.operation === 'replace_with_digest'
+                      ? {
+                          archiveId: String(w.archiveId || rawMeta.archiveId || ''),
+                          originalChars: Number(rawMeta.originalChars || 0),
+                          digestChars: Number(rawMeta.digestChars || w.markdownPayload.length),
+                          triggerReason: String(rawMeta.triggerReason || 'auto'),
+                          isShelvedFromSearch: Boolean(rawMeta.isShelvedFromSearch),
+                          compactedAt: String(rawMeta.compactedAt || w.createdAt),
+                          ...(typeof rawMeta.sweptTodoCount === 'number'
+                            ? { sweptTodoCount: rawMeta.sweptTodoCount }
+                            : {}),
+                          ...(typeof rawMeta.linkedSuccessorId === 'string' && rawMeta.linkedSuccessorId
+                            ? { linkedSuccessorId: rawMeta.linkedSuccessorId }
+                            : {}),
+                        }
+                      : null;
+
+                  const updatedPage: NotionPage = {
+                    ...target,
+                    blocks: replacementBlocks,
+                    compactedMeta,
+                    updatedAt: Date.now(),
+                    hlc,
+                  };
+                  nextPages[w.pageId] = updatedPage;
+                  mutatedForSync.push(updatedPage);
+                  ackIds.push(w.id);
+                  changed = true;
+                  continue;
+                }
+
                 const ordered = getOrderedBlocks(target);
                 let tailOrder = ordered.length > 0 ? ordered[ordered.length - 1].order : null;
                 const nextBlocks = { ...target.blocks };
@@ -646,6 +697,8 @@ export function useWorkspaceEngine(options?: UseWorkspaceEngineOptions) {
                 changed = true;
               }
               if (!changed) return prev;
+              nextPagesSnapshot = nextPages;
+              workspacePagesRef.current = nextPages;
               const nextWs: WorkspaceState = {
                 ...prev,
                 pages: nextPages,
@@ -654,7 +707,6 @@ export function useWorkspaceEngine(options?: UseWorkspaceEngineOptions) {
               for (const mp of mutatedForSync) {
                 void enqueueEncryptedPage(mp, nextPages);
               }
-              void syncAgentIndex(nextPages);
               return nextWs;
             });
 
@@ -662,6 +714,9 @@ export function useWorkspaceEngine(options?: UseWorkspaceEngineOptions) {
               await fetch(`/api/mcp/pending-writes/${encodeURIComponent(id)}/ack`, {
                 method: 'POST',
               }).catch(() => {});
+            }
+            if (nextPagesSnapshot) {
+              void syncAgentIndex(nextPagesSnapshot);
             }
           }
         }
@@ -930,6 +985,9 @@ export function useWorkspaceEngine(options?: UseWorkspaceEngineOptions) {
           }
           if (msg.type === 'agent_board:event') {
             setAgentBoardEventTick((t) => t + 1);
+            if (msg.action === 'compactor:page_write_queued') {
+              void flushOutboxAndPull();
+            }
             return;
           }
           if (msg.type === 'crdt:envelope' && msg.envelope && typeof msg.envelope === 'object') {
@@ -1664,6 +1722,8 @@ export function useWorkspaceEngine(options?: UseWorkspaceEngineOptions) {
           | 'isPinnedProject'
           | 'isReadOnly'
           | 'mcpExposed'
+          | 'compactionImmune'
+          | 'compactedMeta'
           | 'tags'
           | 'style'
           | 'parentId'

@@ -54,18 +54,24 @@ model CrdtOperation {
 }
 
 model AgentDocumentIndex {
-  id          String   @id
-  workspaceId String   @default("default")
-  title       String
-  icon        String   @default("📄")
-  pageType    String   @default("page")
-  parentId    String?
-  markdown    String
-  dbJson      String?
-  tags        String   @default("[]")
-  updatedAt   DateTime @updatedAt
+  id                         String    @id
+  workspaceId                String    @default("default")
+  title                      String
+  icon                       String    @default("📄")
+  pageType                   String    @default("page")
+  parentId                   String?
+  markdown                   String
+  dbJson                     String?
+  tags                       String    @default("[]")
+  isColdArchived             Boolean   @default(false)
+  compactionImmune           Boolean   @default(false)
+  latestArchiveId            String?
+  originalCharsBeforeCompact Int?
+  lastCompactedAt            DateTime?
+  updatedAt                  DateTime  @updatedAt
 
   @@index([workspaceId, updatedAt])
+  @@index([workspaceId, isColdArchived, updatedAt])
 }
 
 model AgentIndexConsent {
@@ -1062,10 +1068,12 @@ model McpPageWriteQueue {
   pageId            String
   clientId          String?
   actorName         String    @default("MCP Agent")
-  operation         String    @default("append_handoff") // append_markdown | append_handoff
+  operation         String    @default("append_handoff") // append_markdown | append_handoff | replace_with_digest | restore_verbatim
   heading           String    @default("")
   markdownPayload   String
   linkedThreadId    String?
+  archiveId         String?
+  metaJson          String    @default("{}")
   appliedByClientAt DateTime?
   createdAt         DateTime  @default(now())
 
@@ -1329,3 +1337,55 @@ model OutboundDeliveryLog {
 
   @@index([workspaceId, createdAt])
 }
+
+// ---------------------------------------------------------------------------
+// Automatic Context Compaction, Cold Archive Vault & Codex MCP Sweeper
+// (Strictly additive tables — preserves zero-downtime SQLite compatibility)
+// ---------------------------------------------------------------------------
+
+model CompactionPolicyConfig {
+  id                   String    @id @default("default")
+  workspaceId          String    @default("default")
+  autoEnabled          Boolean   @default(true)
+  maxPageChars         Int       @default(15000)
+  targetDigestChars    Int       @default(1000)
+  staleDays            Int       @default(14)
+  editCooldownMinutes  Int       @default(30)
+  autoArchiveFinished  Boolean   @default(true)
+  sweepCompletedTodos  Boolean   @default(true)
+  sweepIntervalMinutes Int       @default(60)
+  protectedPageIdsJson String    @default("[]")
+  finishedKeywordsJson String    @default("[\"finished\",\"done\",\"shipped\",\"completed\"]")
+  lastSweepAt          DateTime?
+  lastSweepSummary     String    @default("")
+  updatedAt            DateTime  @updatedAt
+
+  @@index([workspaceId])
+}
+
+model ColdArchiveSnapshot {
+  id                  String    @id
+  workspaceId         String    @default("default")
+  sourceKind          String    @default("page") // page | completed_section | handoff_thread
+  sourceId            String
+  sourceTitle         String
+  sourceIcon          String    @default("📄")
+  triggerReason       String    // finished_status | char_limit | completed_tasks | stale_age | codex_mcp | manual
+  actorName           String    @default("Folio Auto-Compactor")
+  summaryEngine       String    @default("deterministic") // gemini-4-hydrogen | deterministic | codex-mcp
+  originalChars       Int
+  digestChars         Int
+  sha256Hash          String
+  verbatimMarkdown    String
+  digestMarkdown      String
+  isShelvedFromSearch Boolean   @default(false)
+  linkedPredecessorId String?
+  linkedSuccessorId   String?
+  restoredAt          DateTime?
+  createdAt           DateTime  @default(now())
+
+  @@index([workspaceId, createdAt])
+  @@index([sourceKind, sourceId, createdAt])
+  @@index([linkedSuccessorId])
+}
+

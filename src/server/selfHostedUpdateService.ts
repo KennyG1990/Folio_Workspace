@@ -189,6 +189,7 @@ function walkAllowlistedFiles(rootDir: string, subDir: string, out: string[]): v
   for (const entry of entries) {
     if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
     const rel = `${subDir}/${entry.name}`;
+    if (rel === 'public/assets/aistudio') continue;
     if (entry.isDirectory()) {
       walkAllowlistedFiles(rootDir, rel, out);
     } else if (entry.isFile() && isAllowedReleaseArchivePath(rel)) {

@@ -557,6 +557,17 @@ export interface PageStyle {
   fullWidth: boolean;
 }
 
+export interface PageCompactedProvenanceMeta {
+  archiveId: string;
+  originalChars: number;
+  digestChars: number;
+  triggerReason: string;
+  isShelvedFromSearch?: boolean;
+  compactedAt: string;
+  sweptTodoCount?: number;
+  linkedSuccessorId?: string | null;
+}
+
 export interface NotionPage {
   id: string;
   importedSourceId?: string;
@@ -582,6 +593,8 @@ export interface NotionPage {
   trashedAt?: number | null;
   mcpExposed: boolean;
   mcpConsentHlc?: string;
+  compactionImmune?: boolean;
+  compactedMeta?: PageCompactedProvenanceMeta | null;
   skillEnabled?: boolean;
   skillUses?: number;
   skillDescription?: string;
@@ -606,6 +619,7 @@ export type AppViewId =
   | 'clients'
   | 'page'
   | 'jarvis-agent'
+  | 'context-compactor'
   | 'active-project-readiness'
   | 'daily-notes'
   | 'typed-objects'
@@ -1941,10 +1955,12 @@ export interface McpPendingPageWriteRecord {
   id: string;
   pageId: string;
   actorName: string;
-  operation: 'append_markdown' | 'append_handoff';
+  operation: 'append_markdown' | 'append_handoff' | 'replace_with_digest' | 'restore_verbatim';
   heading: string;
   markdownPayload: string;
   linkedThreadId: string | null;
+  archiveId?: string | null;
+  meta?: Record<string, unknown>;
   createdAt: string;
 }
 

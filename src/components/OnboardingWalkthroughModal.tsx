@@ -55,7 +55,7 @@ const STEPS: WalkthroughStep[] = [
     id: 'workspace-core',
     number: 1,
     title: 'Welcome to Folio — Local-First Docs, Databases & Agent Board',
-    subtitle: 'Notion speed and block editing with zero cloud lock-in and built-in multi-agent coordination.',
+    subtitle: 'Instant local-first block editing, connected databases, and built-in multi-agent coordination.',
     icon: <Layers className="h-4 w-4 text-[#2383E2]" />,
     summary:
       'Every note, toggle, callout, and multi-view database (Table, Board, List, Gallery) saves locally in IndexedDB in under 1ms, merges offline edits via CRDTs, and syncs as AES-256-GCM ciphertext to SQLite.',

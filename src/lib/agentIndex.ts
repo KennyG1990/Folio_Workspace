@@ -19,6 +19,7 @@ export interface AgentIndexExposedRecord {
   tags: string[];
   mcpExposed: true;
   isTrashed: false;
+  compactionImmune?: boolean;
   consentHlc?: string;
   contentHlc?: string;
 }
@@ -123,6 +124,7 @@ export function buildAgentIndexSyncPayload(
       tags: Array.isArray(page.tags) ? [...page.tags] : [],
       mcpExposed: true,
       isTrashed: false,
+      ...(page.compactionImmune ? { compactionImmune: true } : {}),
       ...(consentHlc ? { consentHlc } : {}),
       ...(contentHlc ? { contentHlc } : {}),
     };

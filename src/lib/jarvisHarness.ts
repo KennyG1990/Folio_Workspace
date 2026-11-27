@@ -33,6 +33,7 @@ export const JARVIS_ALLOWED_VIEWS = [
   'guide',
   'discord-bots',
   'api-registry',
+  'context-compactor',
 ] as const;
 
 export type JarvisAllowedView = (typeof JARVIS_ALLOWED_VIEWS)[number];

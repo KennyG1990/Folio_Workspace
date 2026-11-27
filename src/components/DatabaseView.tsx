@@ -244,7 +244,7 @@ export function DatabaseView({
   database,
   allPages,
   readOnly = false,
-  authorName = 'Riley Park',
+  authorName = 'Workspace Owner',
   onAddRow,
   onUpdateRow,
   onDeleteRow,

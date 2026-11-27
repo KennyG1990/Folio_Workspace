@@ -166,7 +166,7 @@ const FEATURE_GUIDES: FeatureGuideCard[] = [
     howToSetup: [
       'Open External Databases in the sidebar and explore the pre-seeded AI game memory graph or click "+ New Database".',
       'Open the SSH Security & SDK tab to generate an Ed25519 keypair, enforce SSH-Tunnel-Only loopback mode or CIDR allowlists, and copy the TypeScript/Python signing SDK.',
-      'Switch instantly between Interactive Knowledge Graph, Kanban Board, and Structured Table—or click "Convert to Folio Page" to materialize a live Notion-style database page.',
+      'Switch instantly between Interactive Knowledge Graph, Kanban Board, and Structured Table—or click "Convert to Folio Page" to materialize a live connected database page.',
     ],
     realExample:
       'Your AI RPG posts NPC faction memories and dialogue outcomes over an SSH local port-forward tunnel with Ed25519 request signatures; you inspect emerging NPC relationships in the D3 force graph and curate active quest threads on the Kanban board.',
@@ -329,12 +329,12 @@ export const GuideHubView: React.FC<GuideHubViewProps> = ({ onNavigate, onStartO
               <span>Always available in the sidebar</span>
             </div>
             <h1 className="mt-2 text-2xl font-semibold tracking-tight text-[#37352F] dark:text-[#E6E5E1]">
-              Welcome to Folio — Your Sovereign Workspace & Agent Command Center
+              Welcome to Folio — Your Connected Workspace &amp; Command Center
             </h1>
             <p className="mt-2 max-w-3xl text-sm leading-relaxed text-[#5C5A54] dark:text-[#A3A29E]">
-              Folio gives you the complete block-based writing and database experience of Notion with zero cloud latency,
-              end-to-end encryption, a native multi-agent SWE handoff board, visual no-code automations, self-hosted
-              Discord bots, and a unified API/MCP registry—all running on hardware and storage you control.
+              Folio combines fast block-based writing, connected multi-view databases, and daily planning with zero cloud latency,
+              private local-first storage, a native multi-agent handoff board, visual no-code automations, self-hosted
+              Discord bots, and a unified API/MCP registry—all running on hardware you own forever.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
