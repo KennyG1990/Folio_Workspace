@@ -107,7 +107,7 @@ export function useJarvisRuntime({
   const [persona, setPersona] = useState<JarvisPersonaState>({
     agentName: 'Jarvis',
     isNamedByUser: false,
-    userName: 'Ken',
+    userName: 'Owner',
     voiceName: 'Charon',
     personaPrompt: 'Calm, sharp executive engineering partner inside Folio.',
     googleEmail: null,
@@ -362,7 +362,7 @@ export function useJarvisRuntime({
     const event = detectReactiveAppearanceChange(
       prev,
       { darkMode, aeroGlassMode },
-      persona.userName || 'Ken'
+      persona.userName || 'Owner'
     );
     prevAppearanceRef.current = { darkMode, aeroGlassMode };
     if (!event) return;

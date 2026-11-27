@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  Archive,
   ArrowUpCircle,
   BookMarked,
   BookOpen,
@@ -120,6 +121,7 @@ interface SidebarProps {
   onSelectGuide: () => void;
   onSelectDiscordBots: () => void;
   onSelectApiRegistry: () => void;
+  onSelectContextCompactor?: () => void;
   onCreatePage: (parentId?: string | null, pageType?: 'page' | 'database') => void;
   onDuplicatePage: (id: string) => void;
   onToggleFavorite: (id: string, isFavorite: boolean) => void;
@@ -226,6 +228,7 @@ export function Sidebar({
   onSelectGuide,
   onSelectDiscordBots,
   onSelectApiRegistry,
+  onSelectContextCompactor,
   onCreatePage,
   onDuplicatePage,
   onToggleFavorite,
@@ -701,9 +704,9 @@ export function Sidebar({
       ? `${authUser.displayName}'s Space`
       : workspaceName && workspaceName !== 'Folio Workspace'
         ? workspaceName
-        : "Ken Smith's Space";
+        : 'My Workspace';
 
-  const spaceInitial = spaceDisplayLabel.slice(0, 1).toUpperCase() || 'K';
+  const spaceInitial = spaceDisplayLabel.slice(0, 1).toUpperCase() || 'F';
 
   if (!sidebarPresence.shouldRender) {
     return null;
@@ -1340,6 +1343,21 @@ export function Sidebar({
               <LayoutTemplate className="h-4 w-4 text-[#787774] dark:text-[#B4B3AE]" />
               <span>Templates</span>
             </button>
+            {onSelectContextCompactor && (
+              <button
+                type="button"
+                data-testid="sidebar-more-compactor-btn"
+                onClick={() => {
+                  onSelectContextCompactor();
+                  setMoreOpen(false);
+                  onCloseMobile();
+                }}
+                className="flex h-8.5 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] transition-colors hover:bg-black/[0.05] dark:text-[#EAE9E5] dark:hover:bg-white/[0.08]"
+              >
+                <Archive className="h-4 w-4 text-[#787774] dark:text-[#B4B3AE]" />
+                <span>Context Compactor</span>
+              </button>
+            )}
             <div className="my-1 border-t border-black/[0.06] dark:border-white/[0.08]" />
             <button
               type="button"
@@ -1421,6 +1439,21 @@ export function Sidebar({
               >
                 <MessageCircle className="h-3.5 w-3.5 opacity-75" />
                 <span>Chat &amp; Handoffs</span>
+              </button>
+            )}
+            {onSelectContextCompactor && (
+              <button
+                type="button"
+                data-testid="sidebar-context-compactor-btn"
+                onClick={() => {
+                  onSelectContextCompactor();
+                  setHubsOpen(false);
+                  onCloseMobile();
+                }}
+                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              >
+                <Archive className="h-3.5 w-3.5 opacity-75" />
+                <span>Context Compactor &amp; Archive</span>
               </button>
             )}
             <button
@@ -1758,7 +1791,7 @@ export function Sidebar({
           document.body
         )}
 
-      {/* Portaled Workspace Space Menu (`Ken Smith's Space ⌄` anchored below top-left header) */}
+      {/* Portaled Workspace Space Menu (anchored below top-left header) */}
       {spaceMenuOpen &&
         typeof document !== 'undefined' &&
         createPortal(

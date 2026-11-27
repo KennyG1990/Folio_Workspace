@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Archive,
   ArrowUpCircle,
   BookMarked,
   BookOpen,
@@ -105,6 +106,8 @@ interface TopBarProps {
   onImportMarkdown: (md: string) => void;
   availableUpdateVersion?: string | null;
   onOpenSelfHostedUpdater?: () => void;
+  onToggleCompactionImmune?: () => void;
+  onOpenContextCompactor?: () => void;
 }
 
 export function TopBar({
@@ -156,6 +159,8 @@ export function TopBar({
   onImportMarkdown,
   availableUpdateVersion = null,
   onOpenSelfHostedUpdater,
+  onToggleCompactionImmune,
+  onOpenContextCompactor,
 }: TopBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [collabOpen, setCollabOpen] = useState(false);
@@ -311,6 +316,11 @@ export function TopBar({
           <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
             <ShieldCheck className="h-3.5 w-3.5 opacity-75" />
             <span>Active-Project Readiness</span>
+          </div>
+        ) : activeView === 'context-compactor' ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <Archive className="h-3.5 w-3.5 opacity-75" />
+            <span>Context Compactor</span>
           </div>
         ) : page ? (
           <div
@@ -816,6 +826,52 @@ export function TopBar({
                       className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[#2383E2]"
                     />
                   </label>
+
+                  {page.mcpExposed && onToggleCompactionImmune && (
+                    <label className="flex cursor-pointer items-start justify-between gap-2 rounded px-2 py-1.5 text-xs text-[#37352F] hover:bg-black/[0.04] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]">
+                      <span className="flex items-start gap-2">
+                        <Lock
+                          className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${
+                            page.compactionImmune
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-[#787774]'
+                          }`}
+                        />
+                        <span className="flex flex-col">
+                          <span>Keep Full (skip auto-compact)</span>
+                          <span className="text-[10.5px] leading-snug text-[#787774] dark:text-[#9B9A97]">
+                            {page.compactionImmune
+                              ? 'Protected from automated boiling'
+                              : 'Eligible for ~1k-char auto-digest'}
+                          </span>
+                        </span>
+                      </span>
+                      <input
+                        type="checkbox"
+                        data-testid="menu-keep-full-toggle"
+                        checked={Boolean(page.compactionImmune)}
+                        onChange={() => {
+                          onToggleCompactionImmune();
+                        }}
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[#D97706]"
+                      />
+                    </label>
+                  )}
+
+                  {onOpenContextCompactor && (
+                    <button
+                      type="button"
+                      data-testid="menu-open-context-compactor-btn"
+                      onClick={() => {
+                        onOpenContextCompactor();
+                        setMenuOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.04] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+                    >
+                      <Archive className="h-3.5 w-3.5 text-[#787774]" />
+                      <span>Context Compactor &amp; Archive</span>
+                    </button>
+                  )}
                 </div>
 
                 <div className="space-y-0.5 border-t border-black/[0.07] py-1.5 dark:border-white/[0.08]">

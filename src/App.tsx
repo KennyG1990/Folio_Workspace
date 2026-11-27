@@ -209,6 +209,10 @@ const LinearQuickIssueModal = React.lazy(() =>
 const WebClipperModal = React.lazy(() =>
   import('./components/WebClipperModal').then((m) => ({ default: m.WebClipperModal }))
 );
+const ContextCompactorView = React.lazy(() =>
+  import('./components/ContextCompactorView').then((m) => ({ default: m.ContextCompactorView }))
+);
+import { ColdArchiveInspectorDrawer } from './components/ColdArchiveInspectorDrawer';
 
 function ViewLoadingFallback() {
   return (
@@ -411,6 +415,7 @@ export default function App() {
   const [quickIssueOpen, setQuickIssueOpen] = useState(false);
   const [webClipperOpen, setWebClipperOpen] = useState(false);
   const [commuteVoiceOpen, setCommuteVoiceOpen] = useState(false);
+  const [globalArchiveInspectorId, setGlobalArchiveInspectorId] = useState<string | null>(null);
   const [personaPrefs, setPersonaPrefs] = useState<WorkspacePersonaPreferences>(() => {
     if (typeof window === 'undefined') return DEFAULT_PERSONA_PREFERENCES;
     try {
@@ -1638,7 +1643,7 @@ export default function App() {
     setOpenAgentBlockers(0);
     setSplitPageId(null);
 
-    const ownerName = authUser?.displayName || engine.displayName || 'Ken';
+    const ownerName = authUser?.displayName || engine.displayName || 'Owner';
     const createdProjectByTitle = new Map<string, { id: string; icon: string }>();
     let firstProjId: string | null = null;
 
@@ -1836,7 +1841,7 @@ export default function App() {
     if (createStarterProject) {
       const cfg = WORKSPACE_PERSONAS[nextPersonaId] ?? WORKSPACE_PERSONAS.business;
       const starter = cfg.starterProject;
-      const ownerName = authUser?.displayName || engine.displayName || 'Ken';
+      const ownerName = authUser?.displayName || engine.displayName || 'Owner';
       const createdProjId = engine.createPage({
         title: starter.title,
         icon: starter.icon,
@@ -2395,6 +2400,127 @@ export default function App() {
       url.searchParams.set('page', pageId);
       window.history.pushState({ view: 'page', pageId }, '', url.toString());
     }
+  };
+
+  const handleTogglePageCompactionImmune = async (targetPage: NotionPage) => {
+    const nextImmune = !targetPage.compactionImmune;
+    engine.updatePageMeta(targetPage.id, { compactionImmune: nextImmune });
+    try {
+      await fetch(`/api/compactor/pages/${encodeURIComponent(targetPage.id)}/immunity`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ compactionImmune: nextImmune }),
+      });
+    } catch {
+      // Local state already persisted in encrypted CRDT workspace
+    }
+    showCommandToast(
+      nextImmune
+        ? `Keep Full enabled on "${targetPage.title}" — skipped by auto-compactor`
+        : `Auto-compaction re-enabled for "${targetPage.title}"`
+    );
+  };
+
+  const handleRestoreColdArchiveById = async (archiveId: string) => {
+    try {
+      const resp = await fetch(
+        `/api/compactor/archives/${encodeURIComponent(archiveId)}/restore`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ actorName: effectiveViewerName || 'Owner' }),
+        }
+      );
+      const body = await resp.json().catch(() => ({}));
+      const result = body?.result ?? body;
+      if (!resp.ok || !result?.ok) {
+        showCommandToast(body?.error || 'Could not restore archived snapshot');
+        return;
+      }
+      await engine.forceSyncNow();
+      setGlobalArchiveInspectorId(null);
+      if (
+        result.sourceKind === 'page' &&
+        result.restoredMarkdown &&
+        engine.workspace.pages[result.sourceId]
+      ) {
+        engine.replacePageBlocksFromMarkdown(result.sourceId, String(result.restoredMarkdown));
+        engine.updatePageMeta(result.sourceId, { compactedMeta: null });
+      }
+      showCommandToast(
+        `Restored full verbatim page (${Number(result.restoredChars || 0).toLocaleString()} chars)`
+      );
+    } catch {
+      showCommandToast('Failed to reach Cold Archive restore endpoint');
+    }
+  };
+
+  const handleSweepCompletedTodosOnPage = async (targetPage: NotionPage) => {
+    const ordered = getOrderedBlocks(targetPage);
+    const completedBlocks = ordered.filter((b) => b.type === 'todo' && Boolean(b.checked));
+    if (completedBlocks.length === 0) {
+      showCommandToast('No checked [x] tasks to sweep on this page');
+      return;
+    }
+
+    if (targetPage.mcpExposed) {
+      try {
+        await engine.forceSyncNow();
+        const resp = await fetch(
+          `/api/compactor/pages/${encodeURIComponent(targetPage.id)}/compact`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              triggerReason: 'completed_tasks',
+              actorName: effectiveViewerName || 'Owner',
+            }),
+          }
+        );
+        const data = await resp.json().catch(() => ({}));
+        const result = data?.result ?? data;
+        if (resp.ok && result?.ok && result?.digestMarkdown) {
+          await engine.forceSyncNow();
+          engine.replacePageBlocksFromMarkdown(targetPage.id, String(result.digestMarkdown));
+          engine.updatePageMeta(targetPage.id, {
+            compactedMeta: {
+              archiveId: String(result.archiveId),
+              originalChars: Number(result.originalChars || 0),
+              digestChars: Number(result.digestChars || String(result.digestMarkdown).length),
+              triggerReason: String(result.triggerReason || 'completed_tasks'),
+              isShelvedFromSearch: Boolean(result.isColdArchived),
+              compactedAt: new Date().toISOString(),
+              sweptTodoCount: completedBlocks.length,
+            },
+          });
+          showCommandToast(
+            `Swept ${completedBlocks.length} completed task${
+              completedBlocks.length === 1 ? '' : 's'
+            } into Cold Archive (${result.archiveId})`
+          );
+          return;
+        }
+      } catch {
+        // Fall through to local non-destructive toggle rollup
+      }
+    }
+
+    // Local private-page fallback: roll completed [x] tasks into a collapsed archive toggle block
+    const stamp = new Date().toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    const rollupLines = completedBlocks.map((b) => `• [x] ${b.content}`).join('\n');
+    const keptAnchor = ordered.find((b) => !(b.type === 'todo' && b.checked));
+    engine.batchDeleteBlocks(
+      targetPage.id,
+      completedBlocks.map((b) => b.id)
+    );
+    engine.addBlock(targetPage.id, keptAnchor?.id ?? null, {
+      type: 'toggle',
+      collapsed: true,
+      content: `Completed Tasks Archive (${completedBlocks.length} swept ${stamp})\n${rollupLines}`,
+    });
+    showCommandToast(
+      `Rolled up ${completedBlocks.length} completed task${completedBlocks.length === 1 ? '' : 's'} into collapsed archive toggle`
+    );
   };
 
   const resolveConsentedPageTarget = (
@@ -2962,7 +3088,7 @@ export default function App() {
     const timeLabel =
       formatCompactSidebarEvents([event])[0]?.compactTimeLabel || dateKey;
     const attendeeStr =
-      (authUser?.displayName || effectiveViewerName || 'Ken');
+      (authUser?.displayName || effectiveViewerName || 'Owner');
     const createdId = engine.createPage({
       title: `${event.title} — Meeting Notes`,
       icon: '📅',
@@ -3005,7 +3131,7 @@ export default function App() {
       payload.roughNotes,
       payload.transcript
     );
-    const attendeeStr = authUser?.displayName || effectiveViewerName || 'Ken';
+    const attendeeStr = authUser?.displayName || effectiveViewerName || 'Owner';
 
     const createdMeetingId = engine.createPage({
       title: payload.synthesis.title,
@@ -3073,7 +3199,7 @@ export default function App() {
     : authUser?.displayName ||
       (engine.displayName && !engine.displayName.startsWith('Author ')
         ? engine.displayName
-        : 'Ken');
+        : 'Owner');
 
   const handleCreateProject = () => {
     const reviewer = effectiveViewerName;
@@ -3403,7 +3529,7 @@ export default function App() {
 
   const handleCreateDecisionForProject = (projectId: string) => {
     const proj = engine.workspace.pages[projectId];
-    const reviewer = authUser?.displayName || engine.displayName || 'Ken';
+    const reviewer = authUser?.displayName || engine.displayName || 'Owner';
     const createdId = engine.createPage({
       title: `${proj ? proj.title : 'Project'} · Decision`,
       icon: '⚖️',
@@ -3441,7 +3567,7 @@ export default function App() {
           title: `[Resume Brief] ${projectTitle}`.slice(0, 160),
           kind: 'handoff',
           priority: 'medium',
-          fromAgent: authUser?.displayName || engine.displayName || 'Ken',
+          fromAgent: authUser?.displayName || engine.displayName || 'Owner',
           toAgent: 'codex-swe',
           senderProvider: 'human',
           filePaths: [],
@@ -3460,7 +3586,7 @@ export default function App() {
     decision: 'approve' | 'request_revision' | 'dismiss',
     reviewerNote?: string
   ): Promise<ProposalReviewOutcome> => {
-    const actorName = authUser?.displayName || engine.displayName || 'Ken';
+    const actorName = authUser?.displayName || engine.displayName || 'Owner';
     const targetPage = engine.workspace.pages[proposal.targetPageId];
     const accessRevoked = Boolean(
       !targetPage || targetPage.isTrashed || targetPage.isReadOnly
@@ -3790,6 +3916,7 @@ export default function App() {
         onSelectGuide={() => navigateToView('guide')}
         onSelectDiscordBots={() => navigateToView('discord-bots')}
         onSelectApiRegistry={() => navigateToView('api-registry')}
+        onSelectContextCompactor={() => navigateToView('context-compactor')}
         onCreatePage={(parentId, pageType) => {
           const id = engine.createPage({ parentId: parentId ?? null, pageType: pageType ?? 'page' });
           navigateToPage(id);
@@ -3874,7 +4001,7 @@ export default function App() {
                 · Changes stay in your browser only — explore projects, Today time-blocking &amp; portals freely.
               </span>
             </div>
-            <div className="flex shrink-0 items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
               <button
                 type="button"
                 data-testid="sandbox-open-switchers-btn"
@@ -4001,6 +4128,10 @@ export default function App() {
               engine.updatePageMeta(activePage.id, { mcpExposed: !activePage.mcpExposed });
             }
           }}
+          onToggleCompactionImmune={
+            activePage ? () => void handleTogglePageCompactionImmune(activePage) : undefined
+          }
+          onOpenContextCompactor={() => navigateToView('context-compactor')}
           onToggleReadOnly={() => {
             if (activePage) {
               const nextReadOnly = !activePage.isReadOnly;
@@ -4092,7 +4223,7 @@ export default function App() {
           ) : activeView === 'library' ? (
             <LibraryView
               pages={engine.workspace.pages}
-              authorName={effectiveViewerName === 'Ken' ? 'Ken Smith' : effectiveViewerName}
+              authorName={effectiveViewerName === 'Owner' ? 'Workspace Owner' : effectiveViewerName}
               activeSidePeekPageId={splitPage?.id ?? null}
               initialTab={libraryInitialTab}
               onOpenPageFull={(pageId) => {
@@ -4356,12 +4487,55 @@ export default function App() {
               onApplyMigrationPlan={async (report) => {
                 const res = await engine.applyProjectMigrationPlan(report);
                 showCommandToast(
-                  `Verified KotOR Project Pack (${res.pageIds.length} pages, ${res.attachmentsSaved} SHA-256 attachments)`
+                  `Verified Sample Project Pack (${res.pageIds.length} pages, ${res.attachmentsSaved} SHA-256 attachments)`
                 );
                 return res;
               }}
               onForceSyncNow={engine.forceSyncNow}
               onOpenImportModal={() => setImportOpen(true)}
+            />
+          ) : activeView === 'context-compactor' ? (
+            <ContextCompactorView
+              wsEventTick={engine.agentBoardEventTick}
+              onOpenPage={(pageId) => {
+                if (engine.workspace.pages[pageId]) {
+                  navigateToPage(pageId);
+                } else {
+                  showCommandToast(
+                    'Exit Sandbox mode to open this workspace page directly in the editor'
+                  );
+                }
+              }}
+              onToggleLocalPageImmunity={(pageId, immune) => {
+                if (engine.workspace.pages[pageId]) {
+                  engine.updatePageMeta(pageId, { compactionImmune: immune });
+                }
+              }}
+              onApplyLocalCompact={(res) => {
+                const existing = engine.workspace.pages[res.pageId];
+                if (existing && existing.compactedMeta?.archiveId !== res.archiveId) {
+                  engine.replacePageBlocksFromMarkdown(res.pageId, res.digestMarkdown);
+                  engine.updatePageMeta(res.pageId, {
+                    compactedMeta: {
+                      archiveId: res.archiveId,
+                      originalChars: res.originalChars,
+                      digestChars: res.digestChars,
+                      triggerReason: res.triggerReason,
+                      isShelvedFromSearch: res.isColdArchived,
+                      compactedAt: new Date().toISOString(),
+                    },
+                  });
+                }
+              }}
+              onApplyLocalRestore={(res) => {
+                const existing = engine.workspace.pages[res.sourceId];
+                if (res.sourceKind === 'page' && existing && existing.compactedMeta !== null) {
+                  engine.replacePageBlocksFromMarkdown(res.sourceId, res.restoredMarkdown);
+                  engine.updatePageMeta(res.sourceId, { compactedMeta: null });
+                }
+              }}
+              onForceSyncNow={engine.forceSyncNow}
+              onShowToast={showCommandToast}
             />
           ) : activePage ? (
             <div className="h-full">
@@ -4498,6 +4672,14 @@ export default function App() {
                   onOpenClientPortalForProject={(proj) =>
                     setPortalModalState({ open: true, project: proj })
                   }
+                  onInspectColdArchive={(archiveId) => setGlobalArchiveInspectorId(archiveId)}
+                  onRestoreColdArchive={(archiveId) => handleRestoreColdArchiveById(archiveId)}
+                  onToggleCompactionImmune={() =>
+                    void handleTogglePageCompactionImmune(activePage)
+                  }
+                  onSweepCompletedTodosOnPage={() =>
+                    handleSweepCompletedTodosOnPage(activePage)
+                  }
                 >
                   {activePage.database && (
                     <DatabaseView
@@ -4508,7 +4690,7 @@ export default function App() {
                       onSyncPublicForms={handleSyncPublicFormSubmissions}
                       allPages={engine.workspace.pages}
                       readOnly={Boolean(activePage.isReadOnly)}
-                      authorName={effectiveViewerName === 'Ken' ? 'Ken Smith' : effectiveViewerName}
+                      authorName={effectiveViewerName === 'Owner' ? 'Workspace Owner' : effectiveViewerName}
                       onAddRow={(initialProps, options) =>
                         engine.addDatabaseRow(activePage.id, initialProps, options)
                       }
@@ -4621,7 +4803,7 @@ export default function App() {
                       : 'folio-peek-right-entering'
                 }`}
               >
-                {/* Notion Side-Peek Top Controls (`»` close, `⤢` expand to full page, switcher, Share, Star) */}
+                {/* Side-Peek Top Controls (`»` close, `⤢` expand to full page, switcher, Share, Star) */}
                 <div className="flex h-10 shrink-0 items-center justify-between gap-2 px-3 text-[12px]">
                   <div className="flex min-w-0 items-center gap-1">
                     <button
@@ -4795,6 +4977,14 @@ export default function App() {
                     onReviewProposal={handleReviewProposal}
                     onCreateDecisionForProject={handleCreateDecisionForProject}
                     onHandBriefToAgentBoard={handleHandBriefToAgentBoard}
+                    onInspectColdArchive={(archiveId) => setGlobalArchiveInspectorId(archiveId)}
+                    onRestoreColdArchive={(archiveId) => handleRestoreColdArchiveById(archiveId)}
+                    onToggleCompactionImmune={() =>
+                      void handleTogglePageCompactionImmune(renderedSplitPage)
+                    }
+                    onSweepCompletedTodosOnPage={() =>
+                      handleSweepCompletedTodosOnPage(renderedSplitPage)
+                    }
                   >
                     {renderedSplitPage.database && (
                       <DatabaseView
@@ -4805,7 +4995,7 @@ export default function App() {
                         onSyncPublicForms={handleSyncPublicFormSubmissions}
                         allPages={engine.workspace.pages}
                         readOnly={Boolean(renderedSplitPage.isReadOnly)}
-                        authorName={effectiveViewerName === 'Ken' ? 'Ken Smith' : effectiveViewerName}
+                        authorName={effectiveViewerName === 'Owner' ? 'Workspace Owner' : effectiveViewerName}
                         onAddRow={(initialProps, options) =>
                           engine.addDatabaseRow(renderedSplitPage.id, initialProps, options)
                         }
@@ -4878,7 +5068,7 @@ export default function App() {
             <PageUpdatesAnalyticsDrawer
               page={activePage}
               pages={engine.workspace.pages}
-              authorName={effectiveViewerName === 'Ken' ? 'Ken Smith' : effectiveViewerName}
+              authorName={effectiveViewerName === 'Owner' ? 'Workspace Owner' : effectiveViewerName}
               proposals={proposals}
               initialTab={activePage.objectType === 'skill' ? 'analytics' : 'updates'}
               onClose={() => setUpdatesDrawerOpen(false)}
@@ -5359,6 +5549,28 @@ export default function App() {
         onClose={() => setSelfHostModal((prev) => ({ ...prev, open: false }))}
         onStatusUpdated={setUpdateStatus}
         onDownloadPortableExport={handleQuickDownloadPortableBundle}
+      />
+
+      <ColdArchiveInspectorDrawer
+        archiveId={globalArchiveInspectorId}
+        onClose={() => setGlobalArchiveInspectorId(null)}
+        onOpenPage={(pageId) => {
+          setGlobalArchiveInspectorId(null);
+          if (engine.workspace.pages[pageId]) {
+            navigateToPage(pageId);
+          }
+        }}
+        onRestored={(res) => {
+          void engine.forceSyncNow();
+          if (res.sourceKind === 'page' && engine.workspace.pages[res.sourceId]) {
+            engine.replacePageBlocksFromMarkdown(res.sourceId, res.restoredMarkdown);
+            engine.updatePageMeta(res.sourceId, { compactedMeta: null });
+          }
+          setGlobalArchiveInspectorId(null);
+          showCommandToast(
+            `Restored full verbatim page (${res.restoredChars.toLocaleString()} chars)`
+          );
+        }}
       />
 
       <DayNightTransitionVeil state={dayNightTransition} />

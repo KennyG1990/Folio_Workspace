@@ -3,6 +3,7 @@ import {
   AlignCenter,
   AlignLeft,
   AlignRight,
+  Archive,
   ArrowDown,
   ArrowDownLeft,
   ArrowUp,
@@ -38,6 +39,7 @@ import {
   PenTool,
   Plus,
   RefreshCw,
+  RotateCcw,
   Sigma,
   SlidersHorizontal,
   Smile,
@@ -201,6 +203,8 @@ interface BlockEditorProps {
         | 'skillDescription'
         | 'skillDatabaseId'
         | 'viewCount'
+        | 'compactionImmune'
+        | 'compactedMeta'
       >
     >
   ) => void;
@@ -235,6 +239,10 @@ interface BlockEditorProps {
   onHandBriefToAgentBoard?: (projectTitle: string, briefMarkdown: string) => void;
   authToken?: string | null;
   onOpenClientPortalForProject?: (projectPage: NotionPage) => void;
+  onInspectColdArchive?: (archiveId: string) => void;
+  onRestoreColdArchive?: (archiveId: string) => Promise<void> | void;
+  onToggleCompactionImmune?: () => void;
+  onSweepCompletedTodosOnPage?: () => Promise<void> | void;
   children?: React.ReactNode;
 }
 
@@ -315,13 +323,17 @@ export function BlockEditor({
   onCreateSyncedMirror,
   onExecuteBlockButton,
   proposals = [],
-  currentUserName = 'Ken',
+  currentUserName = 'Owner',
   honestSyncHeadline,
   onReviewProposal,
   onCreateDecisionForProject,
   onHandBriefToAgentBoard,
   authToken = null,
   onOpenClientPortalForProject,
+  onInspectColdArchive,
+  onRestoreColdArchive,
+  onToggleCompactionImmune,
+  onSweepCompletedTodosOnPage,
   children,
 }: BlockEditorProps) {
   const isReadOnly = Boolean(page.isReadOnly);
@@ -966,7 +978,7 @@ export function BlockEditor({
       setSlashState(null);
     }
 
-    // Live Notion Markdown shortcuts on paragraph blocks
+    // Live Markdown block shortcuts on paragraph blocks
     if (block.type === 'paragraph') {
       const shortcut = detectMarkdownShortcut(value);
       if (shortcut) {
@@ -1297,7 +1309,7 @@ export function BlockEditor({
       data-readonly={isReadOnly ? 'true' : 'false'}
       data-embedded-row-sheet={embeddedInRowSheet ? 'true' : undefined}
     >
-      {/* Notion-Style Fixed/Sticky Collapsible Table of Contents Rail */}
+      {/* Fixed/Sticky Collapsible Table of Contents Rail */}
       {!embeddedInRowSheet && tocHeadings.length > 0 && (
         <TOCOutline headings={tocHeadings} compact={compactSidePeek} />
       )}
@@ -1393,7 +1405,7 @@ export function BlockEditor({
               </div>
             )}
 
-            {/* Quiet Notion Action Strip (`↙ N backlinks · Add cover · Add comment`) */}
+            {/* Quiet Page Action Strip (`↙ N backlinks · Add cover · Add comment`) */}
             {!compactSidePeek && (
               <div className="mt-2 flex flex-wrap items-center gap-1 text-[12px] text-[#787774] dark:text-[#8E8D89]">
                 {backlinks.length > 0 && (
@@ -1501,7 +1513,7 @@ export function BlockEditor({
               </div>
             )}
 
-            {/* Notion Skill Header Bar (`[Skill]` badge on left + `Enabled [toggle] · Sliders · [Run]` on right) */}
+            {/* Skill Header Bar (`[Skill]` badge on left + `Enabled [toggle] · Sliders · [Run]` on right) */}
             {page.objectType === 'skill' && (
               <div
                 data-testid="skill-page-toolbar"
@@ -1837,7 +1849,155 @@ export function BlockEditor({
                   </button>
                 </>
               )}
+              {page.mcpExposed && !isReadOnly && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    data-testid="page-keep-full-btn"
+                    aria-pressed={Boolean(page.compactionImmune)}
+                    onClick={() => {
+                      if (onToggleCompactionImmune) {
+                        onToggleCompactionImmune();
+                      } else {
+                        onUpdatePageMeta({ compactionImmune: !page.compactionImmune });
+                      }
+                    }}
+                    title={
+                      page.compactionImmune
+                        ? 'Keep Full enabled — automated context sweeps will never compact this page.'
+                        : 'Click to lock this page so automated sweeps never boil it down.'
+                    }
+                    className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11.5px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+                      page.compactionImmune
+                        ? 'text-amber-700 hover:bg-amber-500/10 dark:text-amber-400'
+                        : 'text-[#787774] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]'
+                    }`}
+                  >
+                    {page.compactionImmune ? (
+                      <Lock className="h-3 w-3 shrink-0" />
+                    ) : (
+                      <Unlock className="h-3 w-3 shrink-0 opacity-75" />
+                    )}
+                    <span>{page.compactionImmune ? 'Keep Full (Locked)' : 'Keep Full'}</span>
+                  </button>
+                </>
+              )}
+              {!isReadOnly &&
+                onSweepCompletedTodosOnPage &&
+                orderedBlocks.some((b) => b.type === 'todo' && Boolean(b.checked)) && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      data-testid="page-sweep-completed-todos-btn"
+                      onClick={() => {
+                        void onSweepCompletedTodosOnPage();
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11.5px] font-medium text-[#787774] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]"
+                    >
+                      <Archive className="h-3 w-3 shrink-0 opacity-75" />
+                      <span>
+                        Sweep {orderedBlocks.filter((b) => b.type === 'todo' && b.checked).length} completed task
+                        {orderedBlocks.filter((b) => b.type === 'todo' && b.checked).length === 1 ? '' : 's'}
+                      </span>
+                    </button>
+                  </>
+                )}
             </div>
+
+            {/* Compacted Context Provenance Banner (single-elevation, zero pills, zero thick left borders) */}
+            {(() => {
+              const firstBlocksText = orderedBlocks
+                .slice(0, 4)
+                .map((b) => b.content || '')
+                .join('\n');
+              const archiveMatch = firstBlocksText.match(/Verbatim Archive:\s*`?(arch_[a-z0-9_]+)`?/i);
+              const countsMatch = firstBlocksText.match(
+                /Compacted Digest\s*\(([\d,]+)\s*→\s*([\d,]+)\s*chars/i
+              );
+              const detectedArchiveId = page.compactedMeta?.archiveId || archiveMatch?.[1] || null;
+              if (!detectedArchiveId) return null;
+
+              const origChars =
+                page.compactedMeta?.originalChars ??
+                (countsMatch?.[1] ? Number(countsMatch[1].replace(/,/g, '')) : null);
+              const digChars =
+                page.compactedMeta?.digestChars ??
+                (countsMatch?.[2] ? Number(countsMatch[2].replace(/,/g, '')) : null);
+              const savedPct =
+                origChars && digChars && origChars > digChars
+                  ? Math.round(((origChars - digChars) / origChars) * 100)
+                  : null;
+              const successorId = page.compactedMeta?.linkedSuccessorId || null;
+
+              return (
+                <div
+                  data-testid="page-compacted-provenance-banner"
+                  className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-black/[0.08] bg-[#F7F6F3] px-3.5 py-2.5 text-xs text-[#37352F] dark:border-white/[0.1] dark:bg-[#20201F] dark:text-[#E6E5E1]"
+                >
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5 leading-relaxed">
+                    <Archive className="h-3.5 w-3.5 shrink-0 text-[#0F7B6C] dark:text-[#4DAB9A]" />
+                    <span className="font-medium">Compacted digest</span>
+                    {origChars !== null && digChars !== null && (
+                      <>
+                        <span aria-hidden="true" className="text-[#9B9A97]">·</span>
+                        <span className="font-mono tabular-nums text-[#5A5852] dark:text-[#B4B3AE]">
+                          {origChars.toLocaleString()} → {digChars.toLocaleString()} chars
+                          {savedPct !== null ? ` (-${savedPct}%)` : ''}
+                        </span>
+                      </>
+                    )}
+                    <span aria-hidden="true" className="text-[#9B9A97]">·</span>
+                    <span className="text-[#6B6963] dark:text-[#A8A7A2]">
+                      100% verbatim original saved
+                    </span>
+                    <span aria-hidden="true" className="text-[#9B9A97]">·</span>
+                    <span className="font-mono text-[11px] tabular-nums text-[#0F7B6C] dark:text-[#4DAB9A]">
+                      {detectedArchiveId}
+                    </span>
+                    {successorId && allPages[successorId] && (
+                      <>
+                        <span aria-hidden="true" className="text-[#9B9A97]">·</span>
+                        <button
+                          type="button"
+                          onClick={() => onNavigatePage(successorId)}
+                          className="font-medium text-[#2383E2] underline underline-offset-2 hover:text-[#1A73CC] dark:text-[#69B1F5]"
+                        >
+                          Continued in {allPages[successorId].title || 'Active Session'}
+                        </button>
+                      </>
+                    )}
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-2">
+                    {onInspectColdArchive && (
+                      <button
+                        type="button"
+                        data-testid="page-inspect-verbatim-btn"
+                        onClick={() => onInspectColdArchive(detectedArchiveId)}
+                        className="rounded-lg border border-black/[0.1] bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#37352F] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.03] dark:border-white/[0.14] dark:bg-[#292928] dark:text-[#E6E5E1] dark:hover:bg-white/[0.08]"
+                      >
+                        Inspect Verbatim Original
+                      </button>
+                    )}
+                    {onRestoreColdArchive && !isReadOnly && (
+                      <button
+                        type="button"
+                        data-testid="page-restore-full-btn"
+                        onClick={() => {
+                          void onRestoreColdArchive(detectedArchiveId);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#2383E2] px-2.5 py-1 text-[11.5px] font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#1A73CC]"
+                      >
+                        <RotateCcw className="h-3 w-3 shrink-0" />
+                        <span>Restore Full Page</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* Page Metadata Tagging Bar (shown when tags exist or schema details expanded; soft rounded controls) */}
             {page.objectType !== 'skill' &&
@@ -2319,7 +2479,7 @@ export function BlockEditor({
                   }`}
                   style={{ ...dndStyle, paddingLeft: `${(block.indent ?? 0) * 24 + 6}px` }}
                 >
-                  {/* Left Notion Gutter (+ and dnd-kit drag/select handle overhanging left margin on desktop) */}
+                  {/* Left Block Gutter (+ and dnd-kit drag/select handle overhanging left margin on desktop) */}
                   {!isReadOnly && (
                     <div
                       className={`mt-0.5 flex shrink-0 items-center transition-opacity sm:absolute sm:-left-11 sm:top-0.5 sm:mt-0 ${

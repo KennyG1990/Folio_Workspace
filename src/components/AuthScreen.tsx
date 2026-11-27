@@ -801,7 +801,7 @@ export function AuthScreen({
                     required
                     value={displayName}
                     onChange={(e) => setDisplayName(e.target.value)}
-                    placeholder="Ken Smith"
+                    placeholder="Alex Morgan"
                     className="h-10 w-full rounded-md border border-black/[0.14] bg-transparent px-3 text-sm text-[#37352F] outline-none transition-colors focus:border-[#2383E2] dark:border-white/[0.16] dark:text-white"
                   />
                 </div>

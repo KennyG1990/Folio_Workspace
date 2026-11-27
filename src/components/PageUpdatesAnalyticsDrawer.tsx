@@ -142,7 +142,7 @@ export function PageUpdatesAnalyticsDrawer({
       data-testid="page-updates-analytics-drawer"
       className="folio-aero-peek flex h-full w-[380px] shrink-0 flex-col overflow-hidden border-l border-black/[0.08] bg-white text-[#37352F] dark:border-white/[0.08] dark:bg-[#191919] dark:text-[#E6E5E1]"
     >
-      {/* Tabs Bar with Collapse Button (matches Notion 021616_f8ea6352.png) */}
+      {/* Tabs Bar with Collapse Button */}
       <div
         role="tablist"
         aria-label="Updates and Analytics tabs"
@@ -532,10 +532,10 @@ export function PageUpdatesAnalyticsDrawer({
                 <div className="flex items-center justify-between py-1 text-[12.5px]">
                   <div className="flex items-center gap-2">
                     <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[#337EA9] text-[10px] font-semibold text-white">
-                      {(authorName || 'K').slice(0, 1).toUpperCase()}
+                      {(authorName || 'W').slice(0, 1).toUpperCase()}
                     </span>
                     <span className="font-medium text-[#37352F] dark:text-[#EAE9E5]">
-                      {authorName || 'Ken Smith'}
+                      {authorName || 'Workspace Owner'}
                     </span>
                   </div>
                   <span className="text-[12px] tabular-nums text-[#787774] dark:text-[#9B9A97]">
@@ -556,10 +556,10 @@ export function PageUpdatesAnalyticsDrawer({
                 <div className="flex items-center justify-between text-[12.5px]">
                   <div className="flex items-center gap-2">
                     <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[#337EA9] text-[10px] font-semibold text-white">
-                      {(authorName || 'K').slice(0, 1).toUpperCase()}
+                      {(authorName || 'W').slice(0, 1).toUpperCase()}
                     </span>
                     <span className="font-medium text-[#37352F] dark:text-[#EAE9E5]">
-                      {authorName || 'Ken Smith'}
+                      {authorName || 'Workspace Owner'}
                     </span>
                   </div>
                   <span className="text-[12px] tabular-nums text-[#787774] dark:text-[#9B9A97]">
@@ -575,10 +575,10 @@ export function PageUpdatesAnalyticsDrawer({
                 <div className="flex items-center justify-between text-[12.5px]">
                   <div className="flex items-center gap-2">
                     <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[#337EA9] text-[10px] font-semibold text-white">
-                      {(authorName || 'K').slice(0, 1).toUpperCase()}
+                      {(authorName || 'W').slice(0, 1).toUpperCase()}
                     </span>
                     <span className="font-medium text-[#37352F] dark:text-[#EAE9E5]">
-                      {authorName || 'Ken Smith'}
+                      {authorName || 'Workspace Owner'}
                     </span>
                   </div>
                   <span className="text-[12px] tabular-nums text-[#787774] dark:text-[#9B9A97]">

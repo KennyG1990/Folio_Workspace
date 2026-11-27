@@ -96,7 +96,7 @@ export function ProjectContinuityPanel({
   const briefAccessFilter = useMemo(() => {
     if (briefScope === 'owner') {
       return {
-        recipientLabel: `Workspace Owner (${currentUserName || 'Ken'})`,
+        recipientLabel: `Workspace Owner (${currentUserName || 'Owner'})`,
         allowedProjectIds: null,
         allowedPageIds: null,
       };
@@ -489,7 +489,7 @@ export function ProjectContinuityPanel({
               aria-label="Assign project owner"
               value={ownerInput}
               onChange={(e) => setOwnerInput(e.target.value)}
-              placeholder="Assign owner (e.g., Ken)..."
+              placeholder="Assign owner (e.g., Alex)..."
               className="h-8.5 w-60 rounded-xl border border-black/[0.1] bg-white px-3 text-xs text-[#2C2B28] outline-none focus:border-[#2383E2] dark:border-white/[0.14] dark:bg-[#191919] dark:text-[#E6E5E1]"
             />
             <button

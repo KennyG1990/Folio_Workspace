@@ -390,9 +390,9 @@ export function LibraryView({
                     <td className="py-1.5 px-3 whitespace-nowrap">
                       <span className="inline-flex items-center gap-1.5 text-[#5A5852] dark:text-[#C2C1BD]">
                         <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[#337EA9] text-[9.5px] font-semibold text-white">
-                          {(authorName || 'K').slice(0, 1).toUpperCase()}
+                          {(authorName || 'W').slice(0, 1).toUpperCase()}
                         </span>
-                        <span className="max-w-[110px] truncate">{authorName || 'Ken Smith'}</span>
+                        <span className="max-w-[110px] truncate">{authorName || 'Workspace Owner'}</span>
                       </span>
                     </td>
 
@@ -570,9 +570,9 @@ export function LibraryView({
                         <td className="py-1 px-3 whitespace-nowrap">
                           <span className="inline-flex items-center gap-1.5 text-[#5A5852] dark:text-[#C2C1BD]">
                             <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[#337EA9] text-[9.5px] font-semibold text-white">
-                              {(authorName || 'K').slice(0, 1).toUpperCase()}
+                              {(authorName || 'W').slice(0, 1).toUpperCase()}
                             </span>
-                            <span className="max-w-[110px] truncate">{authorName || 'Ken Smith'}</span>
+                            <span className="max-w-[110px] truncate">{authorName || 'Workspace Owner'}</span>
                           </span>
                         </td>
 
@@ -620,7 +620,7 @@ export function LibraryView({
                                 </button>
                               </td>
                               <td className="py-1 px-3 text-[#787774] dark:text-[#9B9A97]">
-                                {authorName || 'Ken Smith'}
+                                {authorName || 'Workspace Owner'}
                               </td>
                               <td className="py-1 px-3 text-[#787774] dark:text-[#9B9A97]">
                                 <span className="truncate">{page.title}</span>

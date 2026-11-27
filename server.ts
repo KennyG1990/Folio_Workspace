@@ -133,6 +133,16 @@ import {
 } from './src/server/selfHostedUpdateService';
 import { maskSecretHint, parseWorkflowYaml } from './src/lib/folioActions';
 import {
+  archiveFinishedThreadAtomic,
+  compactPageAtomic,
+  getCompactorOverview,
+  getOrCreateCompactionPolicy,
+  previewCompactionCandidates,
+  restoreColdArchiveSnapshotAtomic,
+  runCompactionSweep,
+  updateCompactionPolicy,
+} from './src/server/contextCompactorService';
+import {
   computeLocalSmartContext,
   parseAiSmartContextJson,
 } from './src/lib/smartContext';
@@ -1304,6 +1314,7 @@ async function bootstrapServer() {
       tags: z.array(z.string()).default([]),
       mcpExposed: z.literal(true),
       isTrashed: z.literal(false).optional().default(false),
+      compactionImmune: z.boolean().optional(),
       consentHlc: z.string().max(128).optional(),
       contentHlc: z.string().max(128).optional(),
     })
@@ -1369,6 +1380,20 @@ async function bootstrapServer() {
 
             if (p.mcpExposed) {
               indexedCount += 1;
+              const pendingCompactorWrite = await tx.mcpPageWriteQueue.findFirst({
+                where: {
+                  pageId: p.id,
+                  appliedByClientAt: null,
+                  operation: { in: ['replace_with_digest', 'restore_verbatim'] },
+                },
+              });
+              const existingDoc = await tx.agentDocumentIndex.findUnique({ where: { id: p.id } });
+              const preserveServerCompactedBody = Boolean(pendingCompactorWrite && existingDoc);
+              const reopenedFromCold =
+                Boolean(existingDoc?.isColdArchived) &&
+                !preserveServerCompactedBody &&
+                existingDoc?.markdown !== p.markdown;
+
               await tx.agentDocumentIndex.upsert({
                 where: { id: p.id },
                 update: {
@@ -1376,9 +1401,13 @@ async function bootstrapServer() {
                   icon: p.icon,
                   pageType: p.pageType,
                   parentId: p.parentId ?? null,
-                  markdown: p.markdown,
+                  ...(preserveServerCompactedBody ? {} : { markdown: p.markdown }),
                   dbJson: p.dbJson ?? null,
                   tags: JSON.stringify(p.tags),
+                  ...(typeof p.compactionImmune === 'boolean'
+                    ? { compactionImmune: p.compactionImmune }
+                    : {}),
+                  ...(reopenedFromCold ? { isColdArchived: false } : {}),
                 },
                 create: {
                   id: p.id,
@@ -1390,6 +1419,7 @@ async function bootstrapServer() {
                   markdown: p.markdown,
                   dbJson: p.dbJson ?? null,
                   tags: JSON.stringify(p.tags),
+                  compactionImmune: Boolean(p.compactionImmune),
                 },
               });
               await tx.agentIndexConsent.upsert({
@@ -3427,8 +3457,17 @@ async function bootstrapServer() {
   const MCP_TOOLS = [
     {
       name: 'search_pages',
-      description: 'Search authorized Folio Notion pages and databases by title or Markdown text.',
-      inputSchema: { type: 'object', properties: { query: { type: 'string' } } },
+      description: 'Search authorized hot Folio pages and databases by title or Markdown text (excludes Finished/stale cold-archived docs unless includeArchived is true).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          includeArchived: {
+            type: 'boolean',
+            description: 'Set true to include Finished, Done, or stale Cold Archive pages (default false).',
+          },
+        },
+      },
     },
     {
       name: 'get_page_markdown',
@@ -3455,7 +3494,7 @@ async function bootstrapServer() {
     },
     {
       name: 'query_database',
-      description: 'Query rows and structured properties of a Notion database page.',
+      description: 'Query rows and structured properties of a Folio database page.',
       inputSchema: {
         type: 'object',
         properties: { pageId: { type: 'string' }, status: { type: 'string' } },
@@ -3908,6 +3947,80 @@ async function bootstrapServer() {
           projectId: { type: 'string', description: 'Project page ID (e.g. page_proj_folio_rollout)' },
         },
         required: ['projectId'],
+      },
+    },
+    {
+      name: 'list_compaction_candidates',
+      description: 'Discover oversized (>15,000 chars), Finished/Done/Shipped, stale, or checked-todo Folio pages and handoff threads ready to be boiled down and cold-archived.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          ignoreCooldown: {
+            type: 'boolean',
+            description: 'Include recently edited pages inside the 30-minute edit cooldown window.',
+          },
+        },
+      },
+    },
+    {
+      name: 'compact_page_to_digest',
+      description: 'Atomically freeze the 100% verbatim page in the Cold Archive Vault (SHA-256 verified), boil the live page down to ~1,000 characters with a permanent archive link, and optionally link to a continuation page.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          pageId: { type: 'string', description: 'Authorized Folio page ID to compact' },
+          digestMarkdown: {
+            type: 'string',
+            description: 'Optional ~1,000-character boiled-down summary authored by Codex/Claude. Omit to use Folio built-in distiller.',
+          },
+          targetDigestChars: { type: 'number', description: 'Target character ceiling (default 1000)' },
+          linkedSuccessorId: {
+            type: 'string',
+            description: 'Optional new page or thread ID to link the archived context into',
+          },
+          shelveFromSearch: {
+            type: 'boolean',
+            description: 'Set true to hide this page from default hot search_pages results',
+          },
+        },
+        required: ['pageId'],
+      },
+    },
+    {
+      name: 'archive_finished_item',
+      description: 'Archive a Finished/Done/Shipped page or resolved Agent Board handoff thread into the Cold Archive Vault and link the original conversation into a new page or thread.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          sourceKind: { type: 'string', enum: ['page', 'handoff_thread'] },
+          sourceId: { type: 'string', description: 'Page ID or AgentThread ID to archive' },
+          digestMarkdown: { type: 'string', description: 'Optional ~1,000-character executive summary' },
+          linkedSuccessorId: { type: 'string', description: 'Optional new thread ID or page ID continuing this work' },
+          linkedSuccessorPageId: { type: 'string', description: 'Optional Folio page ID to stamp with the archived conversation link' },
+        },
+        required: ['sourceKind', 'sourceId'],
+      },
+    },
+    {
+      name: 'get_cold_archive_entry',
+      description: 'Fetch the 100% verbatim uncompacted original text (e.g., full 50,000-character page or conversation) from the Cold Archive Vault by archiveId.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          archiveId: { type: 'string', description: 'Cold Archive ID (e.g. arch_...)' },
+        },
+        required: ['archiveId'],
+      },
+    },
+    {
+      name: 'restore_compacted_page',
+      description: 'Restore a compacted page or archived thread back to its full SHA-256-verified verbatim original while preserving any post-compaction additions.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          archiveId: { type: 'string', description: 'Cold Archive ID (e.g. arch_...)' },
+        },
+        required: ['archiveId'],
       },
     },
   ];
@@ -4792,9 +4905,11 @@ async function bootstrapServer() {
 
         if (toolName === 'search_pages') {
           const q = String(args.query || '').toLowerCase();
+          const includeArchived = Boolean(args.includeArchived);
           const docs = await prisma.agentDocumentIndex.findMany({ orderBy: { updatedAt: 'desc' } });
           const matched = docs
             .filter((d) => isPageAllowed(auth.allowedPageIds, d.id))
+            .filter((d) => includeArchived || !d.isColdArchived)
             .filter(
               (d) => !q || d.title.toLowerCase().includes(q) || d.markdown.toLowerCase().includes(q)
             )
@@ -4803,16 +4918,19 @@ async function bootstrapServer() {
               title: d.title,
               icon: d.icon,
               pageType: d.pageType,
-              excerpt: d.markdown.slice(0, 180),
+              charCount: d.markdown.length,
+              isColdArchived: d.isColdArchived,
+              latestArchiveId: d.latestArchiveId,
+              excerpt: d.markdown.slice(0, 220),
               updatedAt: d.updatedAt,
             }));
 
-          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP search_pages ("${q}") -> ${matched.length}`);
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP search_pages ("${q}", includeArchived=${includeArchived}) -> ${matched.length}`);
           res.json({
             jsonrpc: '2.0',
             id: rpcId,
             result: {
-              content: [{ type: 'text', text: JSON.stringify({ count: matched.length, pages: matched }, null, 2) }],
+              content: [{ type: 'text', text: JSON.stringify({ count: matched.length, includeArchived, pages: matched }, null, 2) }],
             },
           });
           return;
@@ -5557,6 +5675,364 @@ async function bootstrapServer() {
           return;
         }
 
+        if (toolName === 'list_compaction_candidates') {
+          const preview = await previewCompactionCandidates(prisma, {
+            ignoreCooldown: Boolean(args.ignoreCooldown),
+            allowedPageIds: auth.allowedPageIds,
+          });
+          await recordAudit(
+            auth.providerType,
+            'POST',
+            '/api/mcp',
+            200,
+            startMs,
+            `MCP list_compaction_candidates -> ${preview.candidates.length} pages, ${preview.threadCandidates.length} threads`
+          );
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify(
+                    {
+                      policy: preview.policy,
+                      pageCandidates: preview.candidates,
+                      threadCandidates: preview.threadCandidates,
+                    },
+                    null,
+                    2
+                  ),
+                },
+              ],
+            },
+          });
+          return;
+        }
+
+        if (toolName === 'compact_page_to_digest') {
+          if (!auth.scopes.includes('pages:write')) {
+            await recordAudit(auth.providerType, 'POST', '/api/mcp', 403, startMs, 'MCP compact_page_to_digest missing pages:write');
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: 'Forbidden: pages:write scope required to compact pages.' },
+            });
+            return;
+          }
+          const pageId = String(args.pageId || '').trim();
+          if (!pageId) {
+            res.status(400).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32602, message: 'pageId is required.' },
+            });
+            return;
+          }
+          if (!isPageAllowed(auth.allowedPageIds, pageId)) {
+            await recordAudit(auth.providerType, 'POST', '/api/mcp', 403, startMs, `MCP compact_page_to_digest denied allowlist (${pageId})`);
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: 'Forbidden: page outside client OAuth allowlist.' },
+            });
+            return;
+          }
+          if (args.linkedSuccessorId && !isPageAllowed(auth.allowedPageIds, String(args.linkedSuccessorId))) {
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: 'Forbidden: linkedSuccessorId outside client OAuth allowlist.' },
+            });
+            return;
+          }
+          const oauthClientRow = await prisma.oAuthClient.findUnique({ where: { clientId: auth.clientId } });
+          if (oauthClientRow) {
+            const oneHourAgo = new Date(Date.now() - 3_600_000);
+            const recentWrites = await prisma.mcpPageWriteQueue.count({
+              where: { clientId: auth.clientId, createdAt: { gte: oneHourAgo } },
+            });
+            if (recentWrites >= oauthClientRow.maxWritesPerHour) {
+              res.status(429).json({
+                jsonrpc: '2.0',
+                id: rpcId,
+                error: { code: -32005, message: 'Hourly MCP write quota exceeded for this client.' },
+              });
+              return;
+            }
+          }
+
+          const compacted = await compactPageAtomic(
+            prisma,
+            {
+              pageId,
+              actorName: auth.clientName || 'Codex MCP',
+              clientId: auth.clientId,
+              triggerReason: 'codex_mcp',
+              customDigestMarkdown: typeof args.digestMarkdown === 'string' ? args.digestMarkdown : null,
+              targetDigestChars:
+                typeof args.targetDigestChars === 'number' ? args.targetDigestChars : undefined,
+              linkedSuccessorId:
+                typeof args.linkedSuccessorId === 'string' ? args.linkedSuccessorId.trim() : null,
+              shelveFromSearch:
+                typeof args.shelveFromSearch === 'boolean' ? args.shelveFromSearch : undefined,
+              forceManual: true,
+              ignoreCooldown: true,
+            },
+            broadcastAgentBoardEvent
+          );
+
+          if (!compacted.ok) {
+            await recordAudit(auth.providerType, 'POST', '/api/mcp', compacted.status, startMs, `MCP compact_page_to_digest failed (${pageId}): ${compacted.error}`);
+            res.status(compacted.status).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: compacted.error },
+            });
+            return;
+          }
+
+          await recordAudit(
+            auth.providerType,
+            'POST',
+            '/api/mcp',
+            200,
+            startMs,
+            `MCP compact_page_to_digest (${pageId} -> ${compacted.archiveId}, ${compacted.originalChars} -> ${compacted.digestChars} chars)`
+          );
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(compacted, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'archive_finished_item') {
+          if (!auth.scopes.includes('pages:write')) {
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: 'Forbidden: pages:write scope required to archive finished items.' },
+            });
+            return;
+          }
+          const sourceKind = String(args.sourceKind || 'page');
+          const sourceId = String(args.sourceId || '').trim();
+          if (!sourceId || !['page', 'handoff_thread'].includes(sourceKind)) {
+            res.status(400).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32602, message: 'Valid sourceKind (page | handoff_thread) and sourceId are required.' },
+            });
+            return;
+          }
+
+          if (sourceKind === 'page') {
+            if (!isPageAllowed(auth.allowedPageIds, sourceId)) {
+              res.status(403).json({
+                jsonrpc: '2.0',
+                id: rpcId,
+                error: { code: -32003, message: 'Forbidden: page outside client OAuth allowlist.' },
+              });
+              return;
+            }
+            const archivedPage = await compactPageAtomic(
+              prisma,
+              {
+                pageId: sourceId,
+                actorName: auth.clientName || 'Codex MCP',
+                clientId: auth.clientId,
+                triggerReason: 'finished_status',
+                customDigestMarkdown: typeof args.digestMarkdown === 'string' ? args.digestMarkdown : null,
+                linkedSuccessorId:
+                  typeof args.linkedSuccessorId === 'string'
+                    ? args.linkedSuccessorId
+                    : typeof args.linkedSuccessorPageId === 'string'
+                      ? args.linkedSuccessorPageId
+                      : null,
+                shelveFromSearch: true,
+                forceManual: true,
+                ignoreCooldown: true,
+              },
+              broadcastAgentBoardEvent
+            );
+            if (!archivedPage.ok) {
+              res.status(archivedPage.status).json({
+                jsonrpc: '2.0',
+                id: rpcId,
+                error: { code: -32003, message: archivedPage.error },
+              });
+              return;
+            }
+            await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP archive_finished_item page (${sourceId} -> ${archivedPage.archiveId})`);
+            res.json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              result: { content: [{ type: 'text', text: JSON.stringify(archivedPage, null, 2) }] },
+            });
+            return;
+          }
+
+          if (
+            args.linkedSuccessorPageId &&
+            !isPageAllowed(auth.allowedPageIds, String(args.linkedSuccessorPageId))
+          ) {
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: 'Forbidden: linkedSuccessorPageId outside client OAuth allowlist.' },
+            });
+            return;
+          }
+
+          const archivedThread = await archiveFinishedThreadAtomic(
+            prisma,
+            {
+              threadId: sourceId,
+              actorName: auth.clientName || 'Codex MCP',
+              customDigestMarkdown: typeof args.digestMarkdown === 'string' ? args.digestMarkdown : null,
+              linkedSuccessorThreadId:
+                typeof args.linkedSuccessorId === 'string' ? args.linkedSuccessorId : null,
+              linkedSuccessorPageId:
+                typeof args.linkedSuccessorPageId === 'string' ? args.linkedSuccessorPageId : null,
+            },
+            broadcastAgentBoardEvent
+          );
+          if (!archivedThread.ok) {
+            res.status(archivedThread.status).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: archivedThread.error },
+            });
+            return;
+          }
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP archive_finished_item thread (${sourceId} -> ${archivedThread.archiveId})`);
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(archivedThread, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'get_cold_archive_entry') {
+          const archiveId = String(args.archiveId || '').trim();
+          const snap = await prisma.coldArchiveSnapshot.findUnique({ where: { id: archiveId } });
+          if (!snap) {
+            res.status(404).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32004, message: `Cold Archive entry '${archiveId}' not found.` },
+            });
+            return;
+          }
+          if (snap.sourceKind !== 'handoff_thread') {
+            if (!isPageAllowed(auth.allowedPageIds, snap.sourceId)) {
+              res.status(403).json({
+                jsonrpc: '2.0',
+                id: rpcId,
+                error: { code: -32003, message: 'Forbidden: archived source page outside client OAuth allowlist.' },
+              });
+              return;
+            }
+            const consent = await prisma.agentIndexConsent.findUnique({ where: { pageId: snap.sourceId } });
+            if (consent && !consent.mcpExposed) {
+              res.status(403).json({
+                jsonrpc: '2.0',
+                id: rpcId,
+                error: { code: -32003, message: 'Forbidden: Agent Access was revoked for this page.' },
+              });
+              return;
+            }
+          }
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP get_cold_archive_entry (${archiveId})`);
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify(
+                    {
+                      archiveId: snap.id,
+                      sourceKind: snap.sourceKind,
+                      sourceId: snap.sourceId,
+                      sourceTitle: snap.sourceTitle,
+                      triggerReason: snap.triggerReason,
+                      originalChars: snap.originalChars,
+                      digestChars: snap.digestChars,
+                      sha256Hash: snap.sha256Hash,
+                      sha256Verified: sha256Hex(snap.verbatimMarkdown) === snap.sha256Hash,
+                      linkedSuccessorId: snap.linkedSuccessorId,
+                      createdAt: snap.createdAt.toISOString(),
+                      verbatimMarkdown: snap.verbatimMarkdown,
+                    },
+                    null,
+                    2
+                  ),
+                },
+              ],
+            },
+          });
+          return;
+        }
+
+        if (toolName === 'restore_compacted_page') {
+          if (!auth.scopes.includes('pages:write')) {
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: 'Forbidden: pages:write scope required to restore pages.' },
+            });
+            return;
+          }
+          const archiveId = String(args.archiveId || '').trim();
+          const snap = await prisma.coldArchiveSnapshot.findUnique({ where: { id: archiveId } });
+          if (!snap) {
+            res.status(404).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32004, message: `Cold Archive entry '${archiveId}' not found.` },
+            });
+            return;
+          }
+          if (snap.sourceKind !== 'handoff_thread' && !isPageAllowed(auth.allowedPageIds, snap.sourceId)) {
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: 'Forbidden: page outside client OAuth allowlist.' },
+            });
+            return;
+          }
+          const restored = await restoreColdArchiveSnapshotAtomic(
+            prisma,
+            {
+              archiveId,
+              actorName: auth.clientName || 'Codex MCP',
+              clientId: auth.clientId,
+            },
+            broadcastAgentBoardEvent
+          );
+          if (!restored.ok) {
+            res.status(restored.status).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: restored.error },
+            });
+            return;
+          }
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP restore_compacted_page (${archiveId})`);
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(restored, null, 2) }] },
+          });
+          return;
+        }
+
         res.json({ jsonrpc: '2.0', id: rpcId, error: { code: -32601, message: `Unknown MCP tool '${toolName}'` } });
         return;
       }
@@ -5579,7 +6055,7 @@ async function bootstrapServer() {
     res.json({
       openapi: '3.1.0',
       info: {
-        title: 'Folio Self-Hosted Notion & SWE Agent Handoff API',
+        title: 'Folio Workspace & Agent Handoff API',
         version: '2.0.0',
         description: 'OAuth 2.0 protected REST, Markdown, and SWE Agent Handoff API for Codex, ChatGPT Actions, and Claude.',
       },
@@ -5593,9 +6069,9 @@ async function bootstrapServer() {
                 authorizationUrl: `${baseUrl}/api/oauth/authorize`,
                 tokenUrl: `${baseUrl}/api/oauth/token`,
                 scopes: {
-                  'pages:read': 'Read authorized Notion pages in Markdown',
-                  'pages:write': 'Create and append Notion pages',
-                  'databases:read': 'Query Notion databases',
+                  'pages:read': 'Read authorized Folio pages in Markdown',
+                  'pages:write': 'Create and append Folio pages',
+                  'databases:read': 'Query Folio databases',
                   'mcp:execute': 'Execute MCP JSON-RPC 2.0 tools & Agent Handoff Board',
                 },
               },
@@ -5640,10 +6116,21 @@ async function bootstrapServer() {
       res.status(401).json({ error: 'Unauthorized' });
       return;
     }
+    const includeArchived = req.query.includeArchived === 'true';
     const docs = await prisma.agentDocumentIndex.findMany({ orderBy: { updatedAt: 'desc' } });
     const filtered = docs
       .filter((d) => isPageAllowed(auth.allowedPageIds, d.id))
-      .map((d) => ({ id: d.id, title: d.title, icon: d.icon, pageType: d.pageType, updatedAt: d.updatedAt }));
+      .filter((d) => includeArchived || !d.isColdArchived)
+      .map((d) => ({
+        id: d.id,
+        title: d.title,
+        icon: d.icon,
+        pageType: d.pageType,
+        charCount: d.markdown.length,
+        isColdArchived: d.isColdArchived,
+        latestArchiveId: d.latestArchiveId,
+        updatedAt: d.updatedAt,
+      }));
     await recordAudit(auth.providerType, 'GET', '/api/v1/pages', 200, startMs, `Listed ${filtered.length} pages`);
     res.json({ pages: filtered });
   });
@@ -5667,6 +6154,8 @@ async function bootstrapServer() {
       icon: doc.icon,
       pageType: doc.pageType,
       markdown: doc.markdown,
+      isColdArchived: doc.isColdArchived,
+      latestArchiveId: doc.latestArchiveId,
       updatedAt: doc.updatedAt,
     });
   });
@@ -5679,13 +6168,22 @@ async function bootstrapServer() {
       return;
     }
     const q = String(req.query.q || '').toLowerCase();
+    const includeArchived = req.query.includeArchived === 'true';
     const docs = await prisma.agentDocumentIndex.findMany();
     const results = docs
       .filter((d) => isPageAllowed(auth.allowedPageIds, d.id))
+      .filter((d) => includeArchived || !d.isColdArchived)
       .filter((d) => !q || d.title.toLowerCase().includes(q) || d.markdown.toLowerCase().includes(q))
-      .map((d) => ({ id: d.id, title: d.title, excerpt: d.markdown.slice(0, 200) }));
+      .map((d) => ({
+        id: d.id,
+        title: d.title,
+        charCount: d.markdown.length,
+        isColdArchived: d.isColdArchived,
+        latestArchiveId: d.latestArchiveId,
+        excerpt: d.markdown.slice(0, 200),
+      }));
     await recordAudit(auth.providerType, 'GET', '/api/v1/search', 200, startMs, `Search "${q}" -> ${results.length}`);
-    res.json({ query: q, results });
+    res.json({ query: q, includeArchived, results });
   });
 
   // ---------------------------------------------------------------------------
@@ -6671,6 +7169,202 @@ async function bootstrapServer() {
     });
     res.json({ result });
   });
+
+  // ---------------------------------------------------------------------------
+  // 9D-2. AUTOMATIC CONTEXT COMPACTOR & COLD ARCHIVE VAULT
+  // ---------------------------------------------------------------------------
+  app.get('/api/compactor/overview', async (_req, res) => {
+    const overview = await getCompactorOverview(prisma, 'default');
+    res.json(overview);
+  });
+
+  const CompactionPolicyPatchSchema = z.object({
+    autoEnabled: z.boolean().optional(),
+    maxPageChars: z.number().int().min(1500).max(250000).optional(),
+    targetDigestChars: z.number().int().min(400).max(4000).optional(),
+    staleDays: z.number().int().min(1).max(365).optional(),
+    editCooldownMinutes: z.number().int().min(0).max(1440).optional(),
+    autoArchiveFinished: z.boolean().optional(),
+    sweepCompletedTodos: z.boolean().optional(),
+    sweepIntervalMinutes: z.number().int().min(5).max(1440).optional(),
+    protectedPageIds: z.array(z.string().min(1).max(128)).max(500).optional(),
+    finishedKeywords: z.array(z.string().min(2).max(40)).max(30).optional(),
+  });
+
+  app.patch('/api/compactor/policy', adminLockGuard, async (req, res) => {
+    const parsed = CompactionPolicyPatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid compaction policy values.' });
+      return;
+    }
+    const policy = await updateCompactionPolicy(prisma, parsed.data, 'default');
+    res.json({ policy });
+  });
+
+  app.post('/api/compactor/preview', async (req, res) => {
+    const ignoreCooldown = Boolean(req.body?.ignoreCooldown);
+    const preview = await previewCompactionCandidates(prisma, {
+      workspaceId: 'default',
+      ignoreCooldown,
+    });
+    res.json(preview);
+  });
+
+  app.post('/api/compactor/run', adminLockGuard, async (req, res) => {
+    const startMs = Date.now();
+    const ignoreCooldown = req.body?.ignoreCooldown !== false;
+    const actorName = typeof req.body?.actorName === 'string' ? req.body.actorName.slice(0, 80) : 'Folio Auto-Compactor';
+    const result = await runCompactionSweep(
+      prisma,
+      {
+        workspaceId: 'default',
+        actorName,
+        ignoreCooldown,
+      },
+      broadcastAgentBoardEvent
+    );
+    await recordAudit('compactor', 'POST', '/api/compactor/run', 200, startMs, result.summary);
+    res.json(result);
+  });
+
+  const SinglePageCompactSchema = z.object({
+    triggerReason: z
+      .enum(['finished_status', 'char_limit', 'completed_tasks', 'stale_age', 'codex_mcp', 'manual'])
+      .optional(),
+    customDigestMarkdown: z.string().max(12000).optional(),
+    targetDigestChars: z.number().int().min(400).max(4000).optional(),
+    shelveFromSearch: z.boolean().optional(),
+    linkedSuccessorId: z.string().max(128).nullable().optional(),
+    actorName: z.string().max(80).optional(),
+  });
+
+  app.post('/api/compactor/pages/:pageId/compact', adminLockGuard, async (req, res) => {
+    const pageId = String(req.params.pageId || '').trim();
+    const parsed = SinglePageCompactSchema.safeParse(req.body || {});
+    if (!pageId || !parsed.success) {
+      res.status(400).json({ error: 'Invalid compaction request.' });
+      return;
+    }
+    const compacted = await compactPageAtomic(
+      prisma,
+      {
+        pageId,
+        actorName: parsed.data.actorName || 'Workspace Owner',
+        triggerReason: parsed.data.triggerReason,
+        customDigestMarkdown: parsed.data.customDigestMarkdown ?? null,
+        targetDigestChars: parsed.data.targetDigestChars,
+        shelveFromSearch: parsed.data.shelveFromSearch,
+        linkedSuccessorId: parsed.data.linkedSuccessorId ?? null,
+        forceManual: true,
+        ignoreCooldown: true,
+      },
+      broadcastAgentBoardEvent
+    );
+    if (!compacted.ok) {
+      res.status(compacted.status).json({ error: compacted.error });
+      return;
+    }
+    res.json(compacted);
+  });
+
+  app.patch('/api/compactor/pages/:pageId/immunity', adminLockGuard, async (req, res) => {
+    const pageId = String(req.params.pageId || '').trim();
+    const compactionImmune = Boolean(req.body?.compactionImmune);
+    if (!pageId) {
+      res.status(400).json({ error: 'pageId required.' });
+      return;
+    }
+    const existing = await prisma.agentDocumentIndex.findUnique({ where: { id: pageId } });
+    if (existing) {
+      await prisma.agentDocumentIndex.update({
+        where: { id: pageId },
+        data: { compactionImmune },
+      });
+    }
+    const policy = await getOrCreateCompactionPolicy(prisma, 'default');
+    const nextProtected = compactionImmune
+      ? Array.from(new Set([...policy.protectedPageIds, pageId]))
+      : policy.protectedPageIds.filter((id) => id !== pageId);
+    await updateCompactionPolicy(prisma, { protectedPageIds: nextProtected }, 'default');
+    res.json({ ok: true, pageId, compactionImmune });
+  });
+
+  app.get('/api/compactor/archives/:archiveId', async (req, res) => {
+    const archiveId = String(req.params.archiveId || '').trim();
+    const snap = await prisma.coldArchiveSnapshot.findUnique({ where: { id: archiveId } });
+    if (!snap) {
+      res.status(404).json({ error: 'Cold Archive snapshot not found.' });
+      return;
+    }
+    const computedSha = sha256Hex(snap.verbatimMarkdown);
+    res.json({
+      archive: {
+        id: snap.id,
+        sourceKind: snap.sourceKind,
+        sourceId: snap.sourceId,
+        sourceTitle: snap.sourceTitle,
+        sourceIcon: snap.sourceIcon,
+        triggerReason: snap.triggerReason,
+        actorName: snap.actorName,
+        summaryEngine: snap.summaryEngine,
+        originalChars: snap.originalChars,
+        digestChars: snap.digestChars,
+        savedChars: Math.max(0, snap.originalChars - snap.digestChars),
+        sha256Hash: snap.sha256Hash,
+        sha256Verified: computedSha === snap.sha256Hash,
+        verbatimMarkdown: snap.verbatimMarkdown,
+        digestMarkdown: snap.digestMarkdown,
+        isShelvedFromSearch: snap.isShelvedFromSearch,
+        linkedPredecessorId: snap.linkedPredecessorId,
+        linkedSuccessorId: snap.linkedSuccessorId,
+        restoredAt: snap.restoredAt ? snap.restoredAt.toISOString() : null,
+        createdAt: snap.createdAt.toISOString(),
+      },
+    });
+  });
+
+  app.post('/api/compactor/archives/:archiveId/restore', adminLockGuard, async (req, res) => {
+    const archiveId = String(req.params.archiveId || '').trim();
+    const actorName = typeof req.body?.actorName === 'string' ? req.body.actorName.slice(0, 80) : 'Workspace Owner';
+    const restored = await restoreColdArchiveSnapshotAtomic(
+      prisma,
+      { archiveId, actorName },
+      broadcastAgentBoardEvent
+    );
+    if (!restored.ok) {
+      res.status(restored.status).json({ error: restored.error });
+      return;
+    }
+    res.json(restored);
+  });
+
+  // Periodic background auto-compaction check (respects 30m active-edit cooldown and Keep Full immunity)
+  let autoCompactorRunning = false;
+  setInterval(() => {
+    if (autoCompactorRunning) return;
+    autoCompactorRunning = true;
+    void (async () => {
+      try {
+        const policy = await getOrCreateCompactionPolicy(prisma, 'default');
+        if (!policy.autoEnabled) return;
+        const lastMs = policy.lastSweepAt ? new Date(policy.lastSweepAt).getTime() : 0;
+        if (Date.now() - lastMs < policy.sweepIntervalMinutes * 60_000) return;
+        await runCompactionSweep(
+          prisma,
+          {
+            workspaceId: 'default',
+            actorName: 'Folio Scheduled Compactor',
+            ignoreCooldown: false,
+          },
+          broadcastAgentBoardEvent
+        );
+      } catch {
+        // Non-fatal background sweep
+      } finally {
+        autoCompactorRunning = false;
+      }
+    })();
+  }, 60_000).unref();
 
   // ---------------------------------------------------------------------------
   // 9E. SCRIPTABLE EVENTS & TRIGGERS ENGINE
@@ -8852,10 +9546,17 @@ async function bootstrapServer() {
         id: r.id,
         pageId: r.pageId,
         actorName: r.actorName,
-        operation: r.operation === 'append_markdown' ? 'append_markdown' : 'append_handoff',
+        operation:
+          r.operation === 'append_markdown' ||
+          r.operation === 'replace_with_digest' ||
+          r.operation === 'restore_verbatim'
+            ? r.operation
+            : 'append_handoff',
         heading: r.heading,
         markdownPayload: r.markdownPayload,
         linkedThreadId: r.linkedThreadId,
+        archiveId: r.archiveId ?? null,
+        meta: safeJsonParse<Record<string, unknown>>(r.metaJson, {}),
         appliedByClientAt: r.appliedByClientAt ? r.appliedByClientAt.toISOString() : null,
         createdAt: r.createdAt.toISOString(),
       })),
@@ -9788,7 +10489,7 @@ async function bootstrapServer() {
 
   const ReviewProposalSchema = z.object({
     decision: z.enum(['approve', 'request_revision', 'dismiss']),
-    actorName: z.string().min(1).max(80).default('Ken'),
+    actorName: z.string().min(1).max(80).default('Owner'),
     reviewerNote: z.string().max(1000).optional(),
     currentTargetRevision: z.string().optional(),
     currentTargetSummary: z.string().optional(),
@@ -10097,7 +10798,7 @@ async function bootstrapServer() {
   });
 
   app.get('/api/continuity/signals', async (_req, res) => {
-    // Ensure realistic open decision comment thread + @Ken mention exist for Continuity pages
+    // Ensure realistic open decision comment thread + @Owner mention exist for Continuity pages
     const existingSeedThread = await prisma.pageCommentThread.findUnique({
       where: { id: 'thread_seed_rollout_gate' },
     });
@@ -10124,8 +10825,8 @@ async function bootstrapServer() {
                     authorName: 'Devon (Infra)',
                     authorEmail: 'devon@folio.local',
                     bodyMarkdown:
-                      '@Ken Pre-cutover WAL backup script is ready on staging. Confirm if we hold 98bd68a promotion until Deckwright finishes its nightly batch.',
-                    mentionsJson: JSON.stringify(['Ken']),
+                      '@Owner Pre-cutover WAL backup script is ready on staging. Confirm if we hold 98bd68a promotion until nightly batch finishes.',
+                    mentionsJson: JSON.stringify(['Owner']),
                   },
                 ],
               },
@@ -10141,9 +10842,9 @@ async function bootstrapServer() {
             data: {
               id: 'notif_seed_ken_mention_1',
               workspaceId: 'default',
-              recipient: 'Ken',
+              recipient: 'Owner',
               kind: 'mention',
-              title: '@Ken mentioned in Build 98bd68a Runtime Check Spec',
+              title: '@Owner mentioned in Build 98bd68a Runtime Check Spec',
               body: 'Priya K.: Added retained hashed bundle check to step 3 — ready for your sign-off.',
               pageId: 'page_runtime_check_spec',
               threadId: null,
@@ -10154,7 +10855,7 @@ async function bootstrapServer() {
           await prisma.workspaceNotification.update({
             where: { id: 'notif_seed_ken_mention_1' },
             data: {
-              title: '@Ken mentioned in Build 98bd68a Runtime Check Spec',
+              title: '@Owner mentioned in Build 98bd68a Runtime Check Spec',
               body: 'Priya K.: Added retained hashed bundle check to step 3 — ready for your sign-off.',
               pageId: 'page_runtime_check_spec',
               threadId: null,
@@ -10279,7 +10980,7 @@ async function bootstrapServer() {
     return {
       ok: true,
       email: 'local@folio.workspace',
-      name: 'Ken',
+      name: 'Owner',
       googleVerified: false,
     };
   }
@@ -10306,7 +11007,10 @@ async function bootstrapServer() {
       where: { id: 'default' },
       data: {
         googleEmail: verified.identity.email,
-        userName: persona.userName === 'Ken' || !persona.userName ? firstName : persona.userName,
+        userName:
+          persona.userName === 'Owner' || persona.userName === 'Ken' || !persona.userName
+            ? firstName
+            : persona.userName,
       },
     });
 

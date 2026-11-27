@@ -332,7 +332,7 @@ export function PublicSaasLandingPage({
                 </div>
               </div>
 
-              <div className="mt-8 flex flex-col items-start gap-2.5 border-t border-neutral-200 pt-5 text-xs text-neutral-600 sm:flex-row sm:flex-wrap sm:items-center sm:gap-x-4 sm:gap-y-2 dark:border-neutral-800 dark:text-neutral-400">
+              <div className="mt-8 flex flex-col items-start gap-2 border-t border-neutral-200 pt-5 text-xs text-neutral-600 dark:border-neutral-800 dark:text-neutral-400">
                 <button
                   type="button"
                   onClick={onLaunchImporterInSandbox}
@@ -341,16 +341,13 @@ export function PublicSaasLandingPage({
                   <Upload className="h-3.5 w-3.5 text-[#1E40AF] dark:text-[#60A5FA]" />
                   <span>Import from Notion, Linear, Trello, or Todoist</span>
                 </button>
-                <span aria-hidden="true" className="hidden sm:inline">
-                  ·
-                </span>
                 <button
                   type="button"
                   onClick={onOpenTrustCenter}
                   className="inline-flex items-center gap-1.5 font-medium text-neutral-800 hover:underline whitespace-nowrap shrink-0 dark:text-neutral-200"
                 >
                   <ShieldCheck className="h-3.5 w-3.5 text-[#0F7B6C] dark:text-[#4DAB9A]" />
-                  <span>Inspect Live AES-256-GCM Ciphertext Proof</span>
+                  <span>100% Private &amp; Offline-Ready — See How It Works</span>
                 </button>
               </div>
             </div>
@@ -413,10 +410,10 @@ export function PublicSaasLandingPage({
             </div>
             <div>
               <div className="font-mono text-2xl font-bold tabular-nums text-neutral-950 dark:text-white">
-                AES-256-GCM
+                100% Yours
               </div>
               <div className="mt-1 text-xs text-neutral-600 dark:text-neutral-400">
-                Client-side WebCrypto vault + automatic pre-update SQLite backups
+                Runs offline on your laptop or server with automatic backups &amp; Markdown export
               </div>
             </div>
             <div>
@@ -995,45 +992,54 @@ export function PublicSaasLandingPage({
 
       {/* Quiet Footer */}
       <footer className="border-t border-neutral-200 bg-white py-10 text-xs text-neutral-500 dark:border-neutral-800 dark:bg-[#0E0E0D] dark:text-neutral-400">
-        <div className="mx-auto flex max-w-7xl flex-col items-start justify-between gap-6 px-4 sm:flex-row sm:items-center sm:px-6 lg:px-8">
-          <div className="flex flex-wrap items-center gap-3">
-            <span className="text-sm font-bold text-neutral-900 dark:text-white">Folio</span>
-            <span aria-hidden="true">·</span>
-            <span>Self-Hosted Encrypted Workspace · v{CURRENT_FOLIO_VERSION}</span>
+        <div className="mx-auto max-w-7xl space-y-5 px-4 sm:px-6 lg:px-8">
+          <div className="flex flex-col items-start justify-between gap-6 sm:flex-row sm:items-center">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="text-sm font-bold text-neutral-900 dark:text-white">Folio</span>
+              <span aria-hidden="true">·</span>
+              <span>Notes, Tasks &amp; Your Day, Owned Forever · v{CURRENT_FOLIO_VERSION}</span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-5">
+              <button
+                type="button"
+                onClick={onLaunchSandbox}
+                className="hover:text-neutral-900 hover:underline whitespace-nowrap shrink-0 dark:hover:text-white"
+              >
+                Live Sandbox
+              </button>
+              <button
+                type="button"
+                onClick={onLaunchImporterInSandbox}
+                className="inline-flex items-center gap-1 hover:text-neutral-900 hover:underline whitespace-nowrap shrink-0 dark:hover:text-white"
+              >
+                <Download className="h-3 w-3" />
+                <span>Portable Export &amp; Importers</span>
+              </button>
+              <button
+                type="button"
+                onClick={onOpenTrustCenter}
+                className="inline-flex items-center gap-1 hover:text-neutral-900 hover:underline whitespace-nowrap shrink-0 dark:hover:text-white"
+              >
+                <Lock className="h-3 w-3" />
+                <span>Privacy &amp; Data Ownership</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenAuth('login')}
+                className="font-medium text-neutral-900 hover:underline whitespace-nowrap shrink-0 dark:text-white"
+              >
+                Owner Sign In
+              </button>
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-5">
-            <button
-              type="button"
-              onClick={onLaunchSandbox}
-              className="hover:text-neutral-900 hover:underline whitespace-nowrap shrink-0 dark:hover:text-white"
-            >
-              Live Sandbox
-            </button>
-            <button
-              type="button"
-              onClick={onLaunchImporterInSandbox}
-              className="inline-flex items-center gap-1 hover:text-neutral-900 hover:underline whitespace-nowrap shrink-0 dark:hover:text-white"
-            >
-              <Download className="h-3 w-3" />
-              <span>Portable Export &amp; Importers</span>
-            </button>
-            <button
-              type="button"
-              onClick={onOpenTrustCenter}
-              className="inline-flex items-center gap-1 hover:text-neutral-900 hover:underline whitespace-nowrap shrink-0 dark:hover:text-white"
-            >
-              <Lock className="h-3 w-3" />
-              <span>Security &amp; Trust Center</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onOpenAuth('login')}
-              className="font-medium text-neutral-900 hover:underline whitespace-nowrap shrink-0 dark:text-white"
-            >
-              Owner Sign In
-            </button>
-          </div>
+          <p
+            data-testid="landing-trademark-disclaimer"
+            className="border-t border-neutral-200/80 pt-4 text-[11px] leading-relaxed text-neutral-400 dark:border-neutral-800/80 dark:text-neutral-500"
+          >
+            Folio is an independent software product and is not affiliated with, endorsed by, or sponsored by Notion Labs, Inc., Sunsama, Linear, Atlassian (Trello), Doist (Todoist), Calendly, or HoneyBook. All third-party product and company names are trademarks of their respective owners and are referenced solely to describe file compatibility and factual price comparisons.
+          </p>
         </div>
       </footer>
 

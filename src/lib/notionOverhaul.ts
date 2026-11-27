@@ -434,7 +434,7 @@ export function buildSkillLibraryRows(
       description: desc,
       databaseLabel: dbPage && !dbPage.isTrashed ? dbPage.title : 'Workspace',
       databaseIcon: dbPage && !dbPage.isTrashed ? dbPage.icon || '🗂️' : '⚡',
-      createdBy: 'Ken Smith',
+      createdBy: 'Workspace Owner',
       uses: page.skillUses ?? 0,
       enabled: Boolean(page.skillEnabled ?? true),
     };

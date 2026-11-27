@@ -3032,7 +3032,7 @@ export function buildSampleNotionWorkspaceSnapshot(): NotionWorkspaceSnapshot {
                 title: [{ type: 'text', plain_text: 'Zero-Downtime Notion Cutover' }],
               },
               Status: { type: 'status', status: { name: 'Shipped', color: 'green' } },
-              Owner: { type: 'people', people: [{ name: 'Ken Smith' }] },
+              Owner: { type: 'people', people: [{ name: 'Alex Morgan' }] },
               Budget: { type: 'number', number: 18500 },
               Ticket: { type: 'unique_id', unique_id: { prefix: 'ACME', number: 101 } },
               Spec: { type: 'relation', relation: [{ id: subSpecId }] },

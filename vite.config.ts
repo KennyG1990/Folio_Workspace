@@ -15,10 +15,10 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png'],
         manifest: {
           id: '/',
-          name: 'Folio — Self-Hosted Workspace',
+          name: 'Folio — Notes, Tasks & Your Day',
           short_name: 'Folio',
           description:
-            'Offline-first workspace with CRDT sync, end-to-end AES-256-GCM encryption, relational databases, spatial canvas, and MCP/API integrations.',
+            'Organize notes, plan your day, and run client projects in one calm workspace you buy once and own forever.',
           theme_color: '#191919',
           background_color: '#191919',
           display: 'standalone',

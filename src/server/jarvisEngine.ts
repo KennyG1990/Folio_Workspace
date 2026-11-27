@@ -377,7 +377,7 @@ export async function ensureJarvisPersonaAndSeedMemory(
         workspaceId,
         agentName: 'Jarvis',
         isNamedByUser: false,
-        userName: 'Ken',
+        userName: 'Owner',
         voiceName: 'Charon',
         personaPrompt:
           'Calm, sharp, loyal executive engineering partner inside Folio. Speaks concisely, executes actions directly in the workspace, and maintains rigorous project continuity.',
@@ -392,7 +392,7 @@ export async function ensureJarvisPersonaAndSeedMemory(
         workspaceId,
         category: 'identity',
         memoryKey: 'user_name',
-        content: 'Ken',
+        content: 'Owner',
         importance: 5,
         pinned: true,
       },
@@ -706,7 +706,7 @@ export function buildJarvisFunctionDeclarations(forLiveApi = false): FunctionDec
     {
       name: 'set_agent_identity',
       description:
-        'Updates your persistent agent name (e.g. "Jarvis"), the user name (e.g. "Ken"), or your spoken voice persona in SQL memory.',
+        'Updates your persistent agent name (e.g. "Jarvis"), the user name (e.g. "Alex"), or your spoken voice persona in SQL memory.',
       ...nonBlocking,
       parameters: {
         type: Type.OBJECT,
@@ -717,7 +717,7 @@ export function buildJarvisFunctionDeclarations(forLiveApi = false): FunctionDec
           },
           userName: {
             type: Type.STRING,
-            description: 'The user name to address them by, e.g. "Ken".',
+            description: 'The user name to address them by, e.g. "Alex".',
           },
           voiceName: {
             type: Type.STRING,
@@ -2860,7 +2860,7 @@ export async function synthesizeMeetingNotesWithGemini(
             },
             owner: {
               type: Type.STRING,
-              description: 'Person responsible (e.g. Ken, Client, Team).',
+              description: 'Person responsible (e.g. Alex, Client, Team).',
             },
             dueHint: {
               type: Type.STRING,

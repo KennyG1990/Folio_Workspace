@@ -61,7 +61,7 @@ export function MeetingsCalendarView({
   pages,
   personaId = 'business',
   authToken = null,
-  hostName = 'Ken',
+  hostName = 'Owner',
   blocksByDate = {},
   activeTab: controlledActiveTab,
   onChangeTab,
@@ -376,7 +376,7 @@ export function MeetingsCalendarView({
                 required
                 value={newTitle}
                 onChange={(e) => setNewTitle(e.target.value)}
-                placeholder="e.g. Architecture Sync with Ken"
+                placeholder="e.g. Weekly Product Sync"
                 className="h-8 rounded border border-black/[0.12] bg-white px-2.5 text-[12.5px] text-[#37352F] outline-none focus:border-[#2383E2] dark:border-white/[0.14] dark:bg-[#191919] dark:text-[#E6E5E1]"
               />
             </label>

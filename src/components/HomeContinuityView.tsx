@@ -237,7 +237,7 @@ export function HomeContinuityView({
         summary: lastMsg
           ? `${lastMsg.authorName}: "${lastMsg.bodyMarkdown}"${thread.anchorQuote ? ` · Anchor: "${thread.anchorQuote}"` : ''}`
           : thread.anchorQuote || 'Open inline discussion awaiting resolution',
-        owner: currentUserName || 'Ken',
+        owner: currentUserName || 'Owner',
         targetPageId: targetPage.id,
         createdAtMs: Date.parse(thread.updatedAt) || targetPage.updatedAt,
       });
@@ -271,7 +271,7 @@ export function HomeContinuityView({
         projectIcon: proj.icon,
         title: mention.title,
         summary: mention.body,
-        owner: mention.recipient || currentUserName || 'Ken',
+        owner: mention.recipient || currentUserName || 'Owner',
         targetPageId: targetPage.id,
         createdAtMs: Date.parse(mention.createdAt) || targetPage.updatedAt,
       });
@@ -390,7 +390,8 @@ export function HomeContinuityView({
     [pages]
   );
 
-  const firstName = (currentUserName || 'Ken').split(' ')[0] || 'Ken';
+  const cleanUserName = currentUserName && currentUserName !== 'Owner' ? currentUserName : '';
+  const firstName = cleanUserName.split(' ')[0] || 'there';
 
   return (
     <div

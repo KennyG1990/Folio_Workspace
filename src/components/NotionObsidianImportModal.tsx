@@ -1743,7 +1743,7 @@ export function NotionObsidianImportModal({
                       className="inline-flex items-center gap-1.5 rounded-xl border border-[#0F7B6C]/35 bg-[#0F7B6C]/10 px-3 py-1.5 text-xs font-medium text-[#0F7B6C] whitespace-nowrap shrink-0 hover:bg-[#0F7B6C]/15 dark:text-[#4DAB9A]"
                     >
                       <FolderGit2 className="h-3.5 w-3.5" />
-                      Load KotOR Active Project Pack
+                      Load Sample Active Project Pack
                     </button>
                   )}
                 </div>

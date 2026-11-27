@@ -172,7 +172,7 @@ export const ActiveProjectReadinessView: React.FC<ActiveProjectReadinessViewProp
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name: 'KotOR Spec-to-Handoff Verifier',
+          name: 'Sample Project Spec-to-Handoff Verifier',
           providerType: 'codex',
           redirectUris: ['http://localhost:3000/oauth/callback'],
           scopes: ['pages:read', 'pages:write', 'mcp:execute'],
@@ -355,7 +355,7 @@ export const ActiveProjectReadinessView: React.FC<ActiveProjectReadinessViewProp
               Active-Project Readiness & Continuity Studio
             </h1>
             <p className="text-sm text-neutral-600 dark:text-neutral-400">
-              Live verification suite for migrating active Notion projects (such as KotOR),
+              Live verification suite for migrating multi-page projects and databases,
               running end-to-end MCP spec-to-handoff writebacks, verifying zero-knowledge ephemeral
               SQLite ciphertext restores, and auditing offline &amp; search accuracy.
             </p>
@@ -369,7 +369,7 @@ export const ActiveProjectReadinessView: React.FC<ActiveProjectReadinessViewProp
           </div>
         </div>
 
-        {/* 1. KotOR Migration Continuity & Linked Databases */}
+        {/* 1. Sample Project Migration Continuity & Linked Databases */}
         <section className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-5 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="space-y-1">
@@ -380,9 +380,9 @@ export const ActiveProjectReadinessView: React.FC<ActiveProjectReadinessViewProp
                 </h2>
               </div>
               <p className="text-xs text-neutral-600 dark:text-neutral-400">
-                Preserves parent/child hierarchy, strips 32-hex Notion UUIDs to remap internal page
+                Preserves parent/child hierarchy, strips exported 32-hex UUIDs to remap internal page
                 links, verifies attachment SHA-256 checksums, embeds a filtered Linked Database view
-                on KotOR Project Home, and guarantees zero duplicates on re-import.
+                on the Sample Project Home, and guarantees zero duplicates on re-import.
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -400,7 +400,7 @@ export const ActiveProjectReadinessView: React.FC<ActiveProjectReadinessViewProp
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900 hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0"
               >
                 <Play className="w-3.5 h-3.5" />
-                {migrating ? 'Importing...' : 'Import / Re-Verify KotOR Project Pack'}
+                {migrating ? 'Importing...' : 'Import / Re-Verify Sample Project Pack'}
               </button>
             </div>
           </div>
@@ -450,7 +450,7 @@ export const ActiveProjectReadinessView: React.FC<ActiveProjectReadinessViewProp
                   onClick={() => onSelectPage('page_mig_kotor_home')}
                   className="font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
                 >
-                  Open KotOR Project Home
+                  Open Sample Project Home
                 </button>
               )}
             </div>
@@ -483,7 +483,7 @@ export const ActiveProjectReadinessView: React.FC<ActiveProjectReadinessViewProp
                 className="px-2.5 py-1.5 rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-xs text-neutral-900 dark:text-neutral-100"
               >
                 {exposedSpecs.length === 0 ? (
-                  <option value="">Import KotOR Pack or expose a page first</option>
+                  <option value="">Import Sample Pack or expose a page first</option>
                 ) : (
                   exposedSpecs.map((sp) => (
                     <option key={sp.id} value={sp.id}>
