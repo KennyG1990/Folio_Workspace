@@ -80,7 +80,57 @@ import {
   saveWalkthroughClip,
   submitPublicFormEntry,
 } from './src/server/saasSuiteStore';
+import {
+  drainClientPortalResponses,
+  drainProposalSignEvents,
+  generateFlowchartWithGemini,
+  getClientsHubOverview,
+  getPublicClientPortalByToken,
+  getPublicProposalByToken,
+  publishClientPortal,
+  publishPublicProposal,
+  respondToPublicClientPortal,
+  signPublicProposal,
+} from './src/server/clientsHubStore';
 import { JARVIS_VOICE_OPTIONS, type JarvisVoiceName } from './src/lib/jarvisHarness';
+import {
+  createIsolatedWorkspace,
+  currentBillingPeriodKey,
+  dispatchWorkspaceClientEvent,
+  ensureDefaultSaasWorkspace,
+  initiateWorkspacePlanChangeOrStripeCheckout,
+  inviteWorkspaceMember,
+  issueSovereignLicenseKey,
+  listWorkspacesForCaller,
+  recordAndCheckWorkspaceAiUsage,
+  requestAccountRecoveryToken,
+  validateOutboundWebhookUrl,
+  verifyAndConsumeMagicLink,
+  verifyAndConsumePasswordReset,
+  verifySovereignLicenseKey,
+  verifyWorkspaceAccess,
+} from './src/server/saasPlatformService';
+import {
+  SAAS_PLAN_DEFINITIONS,
+  type SaasPlanTierId,
+  type WorkspaceMemberRole,
+} from './src/lib/saasSwitchingEngine';
+import {
+  generateSelfHostedDockerComposeYaml,
+  type LaunchLicenseEditionId,
+} from './src/lib/selfHostedReleaseEngine';
+import {
+  applyOnlineUpdateFromFeed,
+  buildBrokerLicensedReleaseArchive,
+  createPublicLaunchLicenseCheckout,
+  getBrokerLatestReleaseManifest,
+  getInstalledFolioVersion,
+  getSystemUpdateStatus,
+  isPublicDemoModeEnabled,
+  saveInstanceLicenseKey,
+  stageVerifiedReleaseBundleToDisk,
+  verifyStripeSessionAndIssueLicense,
+} from './src/server/selfHostedUpdateService';
 import { maskSecretHint, parseWorkflowYaml } from './src/lib/folioActions';
 import {
   computeLocalSmartContext,
@@ -746,6 +796,9 @@ async function bootstrapServer() {
   app.use('/api/auth/register', authRateLimiter);
   app.use('/api/auth/google-login', authRateLimiter);
   app.use('/api/auth/change-password', authRateLimiter);
+  app.use('/api/auth/request-recovery', authRateLimiter);
+  app.use('/api/auth/verify-magic-link', authRateLimiter);
+  app.use('/api/auth/reset-password', authRateLimiter);
   app.use('/api/github/webhook', authRateLimiter);
   app.use('/api', apiRateLimiter);
 
@@ -838,6 +891,8 @@ async function bootstrapServer() {
     ]);
     res.json({
       status: 'ok',
+      version: getInstalledFolioVersion(),
+      publicDemoMode: isPublicDemoModeEnabled(),
       engine: 'SQLite + Prisma + WebSocket CRDT',
       encryptedRecords: records,
       crdtOperations: ops,
@@ -869,12 +924,19 @@ async function bootstrapServer() {
   // ---------------------------------------------------------------------------
   // 2. E2EE VAULT METADATA & ENCRYPTED CRDT SYNC
   // ---------------------------------------------------------------------------
-  app.get('/api/vault/meta', async (_req, res) => {
-    const vault = await prisma.workspaceVault.findUnique({ where: { id: 'default' } });
+  app.get('/api/vault/meta', async (req, res) => {
+    const requestedWs = String(req.query.workspaceId || 'default');
+    const access = await verifyWorkspaceAccess(prisma, req, requestedWs, 'read');
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const wsId = access.workspaceId;
+    const vault = await prisma.workspaceVault.findUnique({ where: { id: wsId } });
     const [recordCount, opCount, agentDocs] = await Promise.all([
-      prisma.encryptedRecord.count({ where: { workspaceId: 'default' } }),
-      prisma.crdtOperation.count({ where: { workspaceId: 'default' } }),
-      prisma.agentDocumentIndex.count({ where: { workspaceId: 'default' } }),
+      prisma.encryptedRecord.count({ where: { workspaceId: wsId } }),
+      prisma.crdtOperation.count({ where: { workspaceId: wsId } }),
+      prisma.agentDocumentIndex.count({ where: { workspaceId: wsId } }),
     ]);
 
     res.json({
@@ -900,6 +962,7 @@ async function bootstrapServer() {
   });
 
   const vaultMetaSchema = z.object({
+    workspaceId: z.string().min(1).max(64).optional(),
     name: z.string().min(1).max(120).optional(),
     salt: z.string().min(8).max(128),
     keyFingerprint: z.string().min(8).max(64),
@@ -915,9 +978,31 @@ async function bootstrapServer() {
       return;
     }
 
+    if (isPublicDemoModeEnabled()) {
+      const demoSession = await authenticateUserRequest(prisma, req);
+      if (!demoSession) {
+        res.status(403).json({
+          error:
+            'Vault mutations are disabled on the public demo storefront. Use the browser-local Live Sandbox or run your own self-hosted Folio instance.',
+        });
+        return;
+      }
+    }
+
     const data = parsed.data;
+    const access = await verifyWorkspaceAccess(
+      prisma,
+      req,
+      data.workspaceId ?? 'default',
+      'edit_pages'
+    );
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const wsId = access.workspaceId;
     const vault = await prisma.workspaceVault.upsert({
-      where: { id: 'default' },
+      where: { id: wsId },
       update: {
         name: data.name ?? 'Folio Workspace',
         salt: data.salt,
@@ -927,7 +1012,7 @@ async function bootstrapServer() {
         verifierCipher: data.verifierCipher ?? null,
       },
       create: {
-        id: 'default',
+        id: wsId,
         name: data.name ?? 'Folio Workspace',
         salt: data.salt,
         keyFingerprint: data.keyFingerprint,
@@ -953,7 +1038,7 @@ async function bootstrapServer() {
   const envelopeSchema = z.object({
     id: z.string().min(1).max(128),
     opId: z.string().min(1).max(128).optional(),
-    entityType: z.enum(['page']),
+    entityType: z.enum(['page', 'today_planner']),
     entityId: z.string().min(1).max(128),
     hlc: z.string().min(5).max(80),
     deviceId: z.string().min(1).max(64),
@@ -1000,13 +1085,32 @@ async function bootstrapServer() {
       return;
     }
 
-    const { workspaceId, envelopes } = parsed.data;
+    if (isPublicDemoModeEnabled()) {
+      const demoSession = await authenticateUserRequest(prisma, req);
+      if (!demoSession) {
+        res.status(403).json({
+          error:
+            'Sync mutations are disabled on the public demo storefront. Edits in Live Sandbox stay private in your browser.',
+        });
+        return;
+      }
+    }
+
+    const access = await verifyWorkspaceAccess(prisma, req, parsed.data.workspaceId, 'edit_pages');
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const workspaceId = access.workspaceId;
+    const { envelopes } = parsed.data;
 
     const executePush = async () =>
       runWithSqliteBusyRetry(async () => {
         let accepted = 0;
 
         for (const env of envelopes) {
+          const scopedRecordId =
+            workspaceId === 'default' ? env.id : `${workspaceId}__${env.id}`.slice(0, 128);
           const existing = await prisma.encryptedRecord.findUnique({
             where: {
               workspaceId_entityType_entityId: {
@@ -1035,7 +1139,7 @@ async function bootstrapServer() {
                 deleted: env.deleted,
               },
               create: {
-                id: env.id,
+                id: scopedRecordId,
                 workspaceId,
                 entityType: env.entityType,
                 entityId: env.entityId,
@@ -1049,7 +1153,8 @@ async function bootstrapServer() {
             });
           }
 
-          const opId = env.opId || `${env.entityId}:${env.hlc}`;
+          const rawOpId = env.opId || `${env.entityId}:${env.hlc}`;
+          const opId = workspaceId === 'default' ? rawOpId : `${workspaceId}:${rawOpId}`.slice(0, 128);
           await prisma.crdtOperation.upsert({
             where: { opId },
             update: {},
@@ -1095,7 +1200,13 @@ async function bootstrapServer() {
   });
 
   app.get('/api/sync/pull', async (req, res) => {
-    const workspaceId = String(req.query.workspaceId || 'default');
+    const requestedWorkspaceId = String(req.query.workspaceId || 'default');
+    const access = await verifyWorkspaceAccess(prisma, req, requestedWorkspaceId, 'read');
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const workspaceId = access.workspaceId;
     const sinceSeq = Number.parseInt(String(req.query.sinceSeq || '0'), 10) || 0;
 
     const latestOp = await prisma.crdtOperation.findFirst({
@@ -1151,15 +1262,22 @@ async function bootstrapServer() {
     });
   });
 
-  app.get('/api/sync/inspect', async (_req, res) => {
+  app.get('/api/sync/inspect', async (req, res) => {
+    const requestedWorkspaceId = String(req.query.workspaceId || 'default');
+    const access = await verifyWorkspaceAccess(prisma, req, requestedWorkspaceId, 'read');
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
     const rows = await prisma.encryptedRecord.findMany({
-      where: { workspaceId: 'default' },
+      where: { workspaceId: access.workspaceId },
       orderBy: { updatedAt: 'desc' },
       take: 12,
     });
     res.json({
       records: rows.map((r) => ({
         entityId: r.entityId,
+        entityType: r.entityType,
         hlc: r.hlc,
         deviceId: r.deviceId,
         keyVersion: r.keyVersion,
@@ -1408,6 +1526,17 @@ async function bootstrapServer() {
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid AI request payload' });
       return;
+    }
+
+    if (isPublicDemoModeEnabled()) {
+      const demoSession = await authenticateUserRequest(prisma, req);
+      if (!demoSession) {
+        res.status(403).json({
+          error:
+            'Server AI actions are disabled on the public demo storefront. Run your own self-hosted Folio instance with your own API key or local Ollama model.',
+        });
+        return;
+      }
     }
 
     const result = await runAiAssist(prisma, {
@@ -8371,6 +8500,8 @@ async function bootstrapServer() {
       ]);
       res.json({
         ...bootstrap,
+        version: getInstalledFolioVersion(),
+        publicDemoMode: isPublicDemoModeEnabled(),
         authenticated: Boolean(session),
         user: session?.user ?? null,
       });
@@ -8393,12 +8524,35 @@ async function bootstrapServer() {
   });
 
   app.post('/api/auth/register', async (req, res) => {
+    if (isPublicDemoModeEnabled()) {
+      res.status(403).json({
+        error:
+          'Account signup is disabled on the public demo storefront. Try the instant Live Sandbox or grab a Launch License to host your own private Folio server.',
+      });
+      return;
+    }
     const parsed = AuthRegisterSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Please provide a valid name, email, and password (8+ chars with letters and numbers).' });
       return;
     }
     try {
+      const existingAccountCount = await prisma.userAccount.count();
+      const allowOpenSignup =
+        (process.env.FOLIO_ALLOW_OPEN_SIGNUP || '').trim().toLowerCase() === 'true';
+      if (existingAccountCount > 0 && !allowOpenSignup) {
+        const invitedMembership = await prisma.workspaceMembership.findFirst({
+          where: { email: parsed.data.email.trim().toLowerCase() },
+        });
+        if (!invitedMembership) {
+          res.status(403).json({
+            error:
+              'This self-hosted Folio instance already has an owner account. Ask the workspace owner for an invite or sign in instead.',
+          });
+          return;
+        }
+      }
+
       const result = await registerUserAccount(prisma, {
         ...parsed.data,
         userAgent: String(req.headers['user-agent'] || ''),
@@ -8407,6 +8561,7 @@ async function bootstrapServer() {
         res.status(result.status).json({ error: result.error });
         return;
       }
+      await ensureDefaultSaasWorkspace(prisma, result.user).catch(() => {});
       setSessionCookie(res, result.sessionToken);
       res.status(201).json({
         user: result.user,
@@ -8433,6 +8588,7 @@ async function bootstrapServer() {
         res.status(result.status).json({ error: result.error });
         return;
       }
+      await ensureDefaultSaasWorkspace(prisma, result.user).catch(() => {});
       setSessionCookie(res, result.sessionToken);
       res.json({
         user: result.user,
@@ -8469,6 +8625,7 @@ async function bootstrapServer() {
         res.status(result.status).json({ error: result.error });
         return;
       }
+      await ensureDefaultSaasWorkspace(prisma, result.user).catch(() => {});
       await ensureJarvisPersonaAndSeedMemory(prisma).catch(() => {});
       await prisma.jarvisPersona
         .updateMany({
@@ -8541,6 +8698,98 @@ async function bootstrapServer() {
       return;
     }
     res.json({ ok: true });
+  });
+
+  const AuthRecoveryRequestSchema = z.object({
+    email: z.string().trim().email().max(160),
+    kind: z.enum(['password_reset', 'magic_link']),
+  });
+
+  app.post('/api/auth/request-recovery', async (req, res) => {
+    const parsed = AuthRecoveryRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    const proto = req.get('x-forwarded-proto') || req.protocol || 'http';
+    const host = req.get('x-forwarded-host') || req.get('host') || 'localhost:3000';
+    const originUrl = (process.env.APP_URL || `${proto}://${host}`).replace(/\/+$/, '');
+    const forwardedFor = (req.get('x-forwarded-for') || '').trim();
+    const rawHost = (req.get('host') || '').toLowerCase();
+    const ip = String(req.ip || '');
+    const isLoopbackIp =
+      ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+    const isLoopbackHost =
+      rawHost === 'localhost' ||
+      rawHost.startsWith('localhost:') ||
+      rawHost === '127.0.0.1' ||
+      rawHost.startsWith('127.0.0.1:') ||
+      rawHost === '[::1]' ||
+      rawHost.startsWith('[::1]:');
+    const isStrictLocalhost = !forwardedFor && isLoopbackIp && isLoopbackHost;
+
+    const out = await requestAccountRecoveryToken(prisma, {
+      email: parsed.data.email,
+      kind: parsed.data.kind,
+      originUrl,
+      requestIp: ip,
+      isStrictLocalhost,
+    });
+    res.json(out);
+  });
+
+  const VerifyMagicLinkSchema = z.object({
+    token: z.string().trim().min(12).max(256),
+  });
+
+  app.post('/api/auth/verify-magic-link', async (req, res) => {
+    const parsed = VerifyMagicLinkSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Valid sign-in link token is required.' });
+      return;
+    }
+    const result = await verifyAndConsumeMagicLink(prisma, {
+      token: parsed.data.token,
+      userAgent: String(req.headers['user-agent'] || ''),
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    setSessionCookie(res, result.sessionToken);
+    res.json({
+      user: result.user,
+      sessionToken: result.sessionToken,
+      expiresAt: result.expiresAt,
+    });
+  });
+
+  const ResetPasswordWithTokenSchema = z.object({
+    token: z.string().trim().min(12).max(256),
+    newPassword: z.string().min(8).max(128),
+  });
+
+  app.post('/api/auth/reset-password', async (req, res) => {
+    const parsed = ResetPasswordWithTokenSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Valid reset token and new password (8+ characters) are required.' });
+      return;
+    }
+    const result = await verifyAndConsumePasswordReset(prisma, {
+      token: parsed.data.token,
+      newPassword: parsed.data.newPassword,
+      userAgent: String(req.headers['user-agent'] || ''),
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    setSessionCookie(res, result.sessionToken);
+    res.json({
+      user: result.user,
+      sessionToken: result.sessionToken,
+      expiresAt: result.expiresAt,
+    });
   });
 
   // ---------------------------------------------------------------------------
@@ -10018,6 +10267,15 @@ async function bootstrapServer() {
       };
     }
 
+    if (isPublicDemoModeEnabled()) {
+      return {
+        ok: false,
+        status: 403,
+        error:
+          'Server AI actions are disabled on the public demo storefront. Run your own self-hosted Folio instance with your own API key or local Ollama model.',
+      };
+    }
+
     return {
       ok: true,
       email: 'local@folio.workspace',
@@ -10402,6 +10660,16 @@ async function bootstrapServer() {
       res.status(400).json({ error: 'Invalid Jarvis turn request payload.' });
       return;
     }
+    const activeWsHeader = String(req.get('x-folio-workspace-id') || 'default');
+    const meter = await recordAndCheckWorkspaceAiUsage(
+      prisma,
+      activeWsHeader,
+      parsed.data.modality === 'voice' ? 'voice_turn' : 'ai_action'
+    );
+    if (!meter.allowed) {
+      res.status(402).json({ error: meter.error, aiUsage: meter });
+      return;
+    }
     const result = await runJarvisTurn(prisma, {
       workspaceId: 'default',
       sessionId: parsed.data.sessionId,
@@ -10749,6 +11017,14 @@ async function bootstrapServer() {
       res.status(result.status).json({ error: result.error });
       return;
     }
+    const formMeta = getPublicFormByToken(token);
+    void dispatchWorkspaceClientEvent(prisma, {
+      workspaceId: 'default',
+      eventType: 'form.submitted',
+      subject: `New intake form submission: ${formMeta?.title || 'Client Form'}`,
+      summaryText: `A client submitted your public intake form "${formMeta?.title || 'Client Form'}" (Submission ID: ${result.submissionId}).`,
+      payload: { token, submissionId: result.submissionId },
+    }).catch(() => {});
     res.json({ ok: true, submissionId: result.submissionId });
   });
 
@@ -10835,9 +11111,820 @@ async function bootstrapServer() {
       res.status(result.status).json({ error: result.error });
       return;
     }
+    void dispatchWorkspaceClientEvent(prisma, {
+      workspaceId: 'default',
+      eventType: 'booking.confirmed',
+      subject: `Meeting booked: ${result.booking.guestName} (${result.booking.dateKey})`,
+      summaryText: `${result.booking.guestName} (${result.booking.guestEmail}) booked "${result.booking.topic || 'Session'}" on ${result.booking.dateKey}.`,
+      payload: { booking: result.booking },
+    }).catch(() => {});
     res.json({ ok: true, booking: result.booking });
   });
 
+  // ---------------------------------------------------------------------------
+  // CLIENTS HUB: PROPOSALS & ESTIMATES, 1-CLICK CLIENT PORTALS & FLOWCHART AI
+  // ---------------------------------------------------------------------------
+  app.get('/api/clients-hub/overview', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const ownerKey = readOwnerKeyHeader(req);
+    const result = getClientsHubOverview(ownerKey);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/public-proposals/publish', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const ownerKey = readOwnerKeyHeader(req);
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const rawConfig =
+      body.config && typeof body.config === 'object'
+        ? (body.config as Record<string, unknown>)
+        : body;
+    const result = publishPublicProposal({
+      ownerKey,
+      senderName:
+        typeof body.senderName === 'string' && body.senderName.trim()
+          ? body.senderName
+          : caller.name || 'Workspace Owner',
+      existingToken: typeof body.existingToken === 'string' ? body.existingToken : undefined,
+      sourcePageId: typeof body.sourcePageId === 'string' ? body.sourcePageId : null,
+      sourceBlockId: typeof body.sourceBlockId === 'string' ? body.sourceBlockId : null,
+      rawConfig,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, proposal: result.proposal });
+  });
+
+  app.post('/api/public-proposals/drain', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const ownerKey = readOwnerKeyHeader(req);
+    const result = drainProposalSignEvents(ownerKey);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, events: result.events });
+  });
+
+  app.get('/api/public-proposals/:token', (req, res) => {
+    const token = typeof req.params.token === 'string' ? req.params.token : '';
+    const proposal = getPublicProposalByToken(token);
+    if (!proposal) {
+      res.status(404).json({ error: 'Proposal link not found.' });
+      return;
+    }
+    res.json({ ok: true, proposal });
+  });
+
+  app.post('/api/public-proposals/:token/sign', (req, res) => {
+    const token = typeof req.params.token === 'string' ? req.params.token : '';
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const result = signPublicProposal(token, body);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    const proposalMeta = getPublicProposalByToken(token);
+    const approvedFormatted = `${proposalMeta?.config.currency || 'USD'} ${result.receipt.acceptedTotal.toFixed(2)}`;
+    void dispatchWorkspaceClientEvent(prisma, {
+      workspaceId: 'default',
+      eventType: 'proposal.signed',
+      subject: `Proposal signed: ${proposalMeta?.config.title || 'Client Proposal'} (${approvedFormatted})`,
+      summaryText: `${result.receipt.signerName} (${result.receipt.signerEmail}) signed "${
+        proposalMeta?.config.title || 'Client Proposal'
+      }" for ${approvedFormatted}.`,
+      payload: { token, receipt: result.receipt },
+    }).catch(() => {});
+    res.json({ ok: true, receipt: result.receipt });
+  });
+
+  app.post('/api/client-portals/publish', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const ownerKey = readOwnerKeyHeader(req);
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const rawSnapshot =
+      body.snapshot && typeof body.snapshot === 'object'
+        ? (body.snapshot as Record<string, unknown>)
+        : body;
+    const result = publishClientPortal({
+      ownerKey,
+      hostName:
+        typeof body.hostName === 'string' && body.hostName.trim()
+          ? body.hostName
+          : caller.name || 'Project Lead',
+      existingToken: typeof body.existingToken === 'string' ? body.existingToken : undefined,
+      rawSnapshot,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, portal: result.portal });
+  });
+
+  app.post('/api/client-portals/drain', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const ownerKey = readOwnerKeyHeader(req);
+    const result = drainClientPortalResponses(ownerKey);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, events: result.events });
+  });
+
+  app.get('/api/client-portals/:token', (req, res) => {
+    const token = typeof req.params.token === 'string' ? req.params.token : '';
+    const portal = getPublicClientPortalByToken(token);
+    if (!portal) {
+      res.status(404).json({ error: 'Client portal not found.' });
+      return;
+    }
+    res.json({ ok: true, portal });
+  });
+
+  app.post('/api/client-portals/:token/respond', (req, res) => {
+    const token = typeof req.params.token === 'string' ? req.params.token : '';
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const result = respondToPublicClientPortal(token, body);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    void dispatchWorkspaceClientEvent(prisma, {
+      workspaceId: 'default',
+      eventType: 'portal.comment',
+      subject: `Client portal activity on ${result.snapshot.clientTitle}`,
+      summaryText: `${result.item.authorName}: "${result.item.message}"`,
+      payload: { token, item: result.item },
+    }).catch(() => {});
+    res.json({ ok: true, item: result.item, snapshot: result.snapshot });
+  });
+
+  app.post('/api/flowcharts/generate', async (req, res) => {
+    const caller = await resolveJarvisCaller(req);
+    if (!caller.ok) {
+      res.status(caller.status).json({ error: caller.error });
+      return;
+    }
+    const activeWsHeader = String(req.get('x-folio-workspace-id') || 'default');
+    const meter = await recordAndCheckWorkspaceAiUsage(prisma, activeWsHeader, 'ai_action');
+    if (!meter.allowed) {
+      res.status(402).json({ error: meter.error, aiUsage: meter });
+      return;
+    }
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const result = await generateFlowchartWithGemini({
+      actorKey: caller.email,
+      prompt: typeof body.prompt === 'string' ? body.prompt : '',
+      direction: body.direction === 'TB' ? 'TB' : 'LR',
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, flowchart: result.flowchart });
+  });
+
+  // ---------------------------------------------------------------------------
+  // SAAS COMMERCIAL READINESS: MULTI-TENANT WORKSPACES, RBAC, BILLING,
+  // OUTBOUND ALERTS & PUBLIC TRUST CENTER (/api/saas/*, /api/trust-center/*)
+  // ---------------------------------------------------------------------------
+  app.get('/api/trust-center/summary', async (_req, res) => {
+    const [vault, encryptedCount, auditCount, latestEncrypted] = await Promise.all([
+      prisma.workspaceVault.findUnique({ where: { id: 'default' } }),
+      prisma.encryptedRecord.count(),
+      prisma.agentAuditTrail.count(),
+      prisma.encryptedRecord.findFirst({
+        orderBy: { updatedAt: 'desc' },
+        select: {
+          entityType: true,
+          keyVersion: true,
+          iv: true,
+          ciphertext: true,
+          updatedAt: true,
+        },
+      }),
+    ]);
+
+    res.json({
+      ok: true,
+      encryptionStandard: 'AES-256-GCM Client-Side WebCrypto + PBKDF2-SHA256',
+      storageEngine: 'Portable SQLite + Prisma WAL + IndexedDB Offline Vault',
+      keyFingerprint: vault?.keyFingerprint ?? 'LOCAL-ZERO-KNOWLEDGE-READY',
+      encryptedRecordsCount: encryptedCount,
+      auditTrailEntriesCount: auditCount,
+      sampleCiphertext: latestEncrypted
+        ? {
+            entityType: latestEncrypted.entityType,
+            keyVersion: latestEncrypted.keyVersion,
+            ivPreview: `${latestEncrypted.iv.slice(0, 12)}...`,
+            ciphertextPreview: `${latestEncrypted.ciphertext.slice(0, 56)}...`,
+            ciphertextBytes: latestEncrypted.ciphertext.length,
+          }
+        : null,
+      capabilitiesConfigured: {
+        stripeBillingLive: Boolean((process.env.STRIPE_SECRET_KEY || '').trim()),
+        transactionalEmailLive: Boolean((process.env.RESEND_API_KEY || '').trim()),
+      },
+    });
+  });
+
+  app.get('/api/saas/workspaces', async (req, res) => {
+    const workspaces = await listWorkspacesForCaller(prisma, req);
+    res.json({
+      ok: true,
+      workspaces,
+      plans: SAAS_PLAN_DEFINITIONS,
+      stripeConfigured: Boolean((process.env.STRIPE_SECRET_KEY || '').trim()),
+      emailConfigured: Boolean((process.env.RESEND_API_KEY || '').trim()),
+    });
+  });
+
+  app.post('/api/saas/workspaces', async (req, res) => {
+    const auth = await authenticateUserRequest(prisma, req);
+    if (!auth) {
+      res.status(401).json({ error: 'Sign in required to create an isolated workspace.' });
+      return;
+    }
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const created = await createIsolatedWorkspace(prisma, auth.user, {
+      name: typeof body.name === 'string' ? body.name : '',
+      planTier: typeof body.planTier === 'string' ? (body.planTier as SaasPlanTierId) : undefined,
+    });
+    if (!created.ok) {
+      res.status(created.status).json({ error: created.error });
+      return;
+    }
+    const workspaces = await listWorkspacesForCaller(prisma, req);
+    res.status(201).json({ ok: true, workspace: created.workspace, workspaces });
+  });
+
+  app.get('/api/saas/workspaces/:workspaceId/overview', async (req, res) => {
+    const access = await verifyWorkspaceAccess(prisma, req, req.params.workspaceId, 'read');
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const periodKey = currentBillingPeriodKey();
+    const [ws, members, usage, alertConfig, deliveryLogs] = await Promise.all([
+      prisma.saasWorkspace.findUnique({ where: { id: access.workspaceId } }),
+      prisma.workspaceMembership.findMany({
+        where: { workspaceId: access.workspaceId, status: { not: 'revoked' } },
+        orderBy: { createdAt: 'asc' },
+      }),
+      prisma.workspaceUsageLedger.findUnique({
+        where: { workspaceId_periodKey: { workspaceId: access.workspaceId, periodKey } },
+      }),
+      prisma.workspaceAlertConfig.findUnique({ where: { workspaceId: access.workspaceId } }),
+      prisma.outboundDeliveryLog.findMany({
+        where: { workspaceId: access.workspaceId },
+        orderBy: { createdAt: 'desc' },
+        take: 15,
+      }),
+    ]);
+
+    let recipientEmails: string[] = [];
+    if (alertConfig?.recipientEmailsJson) {
+      try {
+        const parsed = JSON.parse(alertConfig.recipientEmailsJson) as unknown;
+        if (Array.isArray(parsed)) recipientEmails = parsed.map(String);
+      } catch {
+        recipientEmails = [];
+      }
+    }
+
+    res.json({
+      ok: true,
+      callerRole: access.role,
+      workspace: ws,
+      members,
+      usage: {
+        periodKey,
+        aiActionsUsed: usage?.aiActionsUsed ?? 0,
+        voiceTurnsUsed: usage?.voiceTurnsUsed ?? 0,
+        totalAiUsed: (usage?.aiActionsUsed ?? 0) + (usage?.voiceTurnsUsed ?? 0),
+        aiMonthlyQuota: ws?.aiMonthlyQuota ?? 200,
+        outboundAlertsSent: usage?.outboundAlertsSent ?? 0,
+      },
+      alertConfig: {
+        enabled: alertConfig?.enabled ?? true,
+        recipientEmails,
+        webhookUrl: alertConfig?.webhookUrl ?? '',
+        hasWebhookSecret: Boolean(alertConfig?.webhookSecret),
+        notifyOnProposalSign: alertConfig?.notifyOnProposalSign ?? true,
+        notifyOnBooking: alertConfig?.notifyOnBooking ?? true,
+        notifyOnFormSubmit: alertConfig?.notifyOnFormSubmit ?? true,
+        notifyOnPortalComment: alertConfig?.notifyOnPortalComment ?? true,
+      },
+      deliveryLogs,
+      stripeConfigured: Boolean((process.env.STRIPE_SECRET_KEY || '').trim()),
+      emailConfigured: Boolean((process.env.RESEND_API_KEY || '').trim()),
+    });
+  });
+
+  app.post('/api/saas/workspaces/:workspaceId/members', async (req, res) => {
+    const access = await verifyWorkspaceAccess(
+      prisma,
+      req,
+      req.params.workspaceId,
+      'manage_members'
+    );
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const rawRole = String(body.role || 'member');
+    const role: WorkspaceMemberRole =
+      rawRole === 'admin' || rawRole === 'member' || rawRole === 'guest' ? rawRole : 'member';
+
+    const proto = req.get('x-forwarded-proto') || req.protocol || 'http';
+    const host = req.get('x-forwarded-host') || req.get('host') || 'localhost:3000';
+    const originUrl = (process.env.APP_URL || `${proto}://${host}`).replace(/\/+$/, '');
+
+    const out = await inviteWorkspaceMember(prisma, {
+      workspaceId: access.workspaceId,
+      actorEmail: access.user?.email || 'owner@folio.local',
+      email: typeof body.email === 'string' ? body.email : '',
+      displayName: typeof body.displayName === 'string' ? body.displayName : undefined,
+      role,
+      originUrl,
+    });
+    if (!out.ok) {
+      res.status(out.status).json({ error: out.error });
+      return;
+    }
+    res.status(201).json({ ok: true, member: out.member });
+  });
+
+  app.patch('/api/saas/workspaces/:workspaceId/members/:memberId', async (req, res) => {
+    const access = await verifyWorkspaceAccess(
+      prisma,
+      req,
+      req.params.workspaceId,
+      'manage_members'
+    );
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const rawRole = String(body.role || '');
+    if (rawRole !== 'admin' && rawRole !== 'member' && rawRole !== 'guest') {
+      res.status(400).json({ error: 'Role must be admin, member, or guest.' });
+      return;
+    }
+    const existing = await prisma.workspaceMembership.findFirst({
+      where: { id: req.params.memberId, workspaceId: access.workspaceId },
+    });
+    if (!existing) {
+      res.status(404).json({ error: 'Member not found in this workspace.' });
+      return;
+    }
+    if (existing.role === 'owner') {
+      res.status(400).json({ error: 'Primary workspace owner role cannot be downgraded.' });
+      return;
+    }
+    const updated = await prisma.workspaceMembership.update({
+      where: { id: existing.id },
+      data: { role: rawRole },
+    });
+    res.json({ ok: true, member: updated });
+  });
+
+  app.delete('/api/saas/workspaces/:workspaceId/members/:memberId', async (req, res) => {
+    const access = await verifyWorkspaceAccess(
+      prisma,
+      req,
+      req.params.workspaceId,
+      'manage_members'
+    );
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const existing = await prisma.workspaceMembership.findFirst({
+      where: { id: req.params.memberId, workspaceId: access.workspaceId },
+    });
+    if (!existing) {
+      res.status(404).json({ error: 'Member not found.' });
+      return;
+    }
+    if (existing.role === 'owner') {
+      res.status(400).json({ error: 'Primary workspace owner cannot be removed.' });
+      return;
+    }
+    await prisma.workspaceMembership.update({
+      where: { id: existing.id },
+      data: { status: 'revoked' },
+    });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/saas/workspaces/:workspaceId/checkout', async (req, res) => {
+    const access = await verifyWorkspaceAccess(
+      prisma,
+      req,
+      req.params.workspaceId,
+      'manage_billing'
+    );
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const planTier = String(body.planTier || 'solo_cloud') as SaasPlanTierId;
+    const billingInterval = body.billingInterval === 'annual' ? 'annual' : 'monthly';
+    const proto = req.get('x-forwarded-proto') || req.protocol || 'http';
+    const host = req.get('x-forwarded-host') || req.get('host') || 'localhost:3000';
+    const originUrl = (process.env.APP_URL || `${proto}://${host}`).replace(/\/+$/, '');
+
+    const out = await initiateWorkspacePlanChangeOrStripeCheckout(prisma, {
+      workspaceId: access.workspaceId,
+      planTier,
+      billingInterval,
+      customerEmail: access.user?.email || 'billing@folio.local',
+      originUrl,
+    });
+    if (!out.ok) {
+      res.status(out.status).json({ error: out.error });
+      return;
+    }
+    res.json(out);
+  });
+
+  app.post('/api/saas/workspaces/:workspaceId/issue-dev-license', async (req, res) => {
+    const access = await verifyWorkspaceAccess(
+      prisma,
+      req,
+      req.params.workspaceId,
+      'manage_billing'
+    );
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    if (access.role !== 'owner') {
+      res.status(403).json({ error: 'Only the workspace owner can issue self-hosted license keys.' });
+      return;
+    }
+    const licenseKey = issueSovereignLicenseKey(
+      access.workspaceId,
+      access.user?.email || 'owner@folio.local'
+    );
+    res.json({ ok: true, licenseKey });
+  });
+
+  app.post('/api/saas/workspaces/:workspaceId/activate-license', async (req, res) => {
+    const access = await verifyWorkspaceAccess(
+      prisma,
+      req,
+      req.params.workspaceId,
+      'manage_billing'
+    );
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const rawKey = typeof body.licenseKey === 'string' ? body.licenseKey : '';
+    const check = verifySovereignLicenseKey(rawKey);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    const plan = SAAS_PLAN_DEFINITIONS.sovereign_self_hosted;
+    const updated = await prisma.saasWorkspace.update({
+      where: { id: access.workspaceId },
+      data: {
+        planTier: 'sovereign_self_hosted',
+        billingInterval: 'lifetime',
+        seatLimit: plan.seatLimit,
+        aiMonthlyQuota: plan.aiMonthlyQuota,
+        licenseKeyPreview: check.preview,
+      },
+    });
+    res.json({ ok: true, workspace: updated, licensePreview: check.preview });
+  });
+
+  app.put('/api/saas/workspaces/:workspaceId/alerts', async (req, res) => {
+    const access = await verifyWorkspaceAccess(
+      prisma,
+      req,
+      req.params.workspaceId,
+      'configure_alerts'
+    );
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const webhookRaw = typeof body.webhookUrl === 'string' ? body.webhookUrl.trim() : '';
+    let validatedWebhook: string | null = null;
+    if (webhookRaw) {
+      const check = validateOutboundWebhookUrl(webhookRaw);
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+      validatedWebhook = check.normalizedUrl;
+    }
+
+    const emails = Array.isArray(body.recipientEmails)
+      ? body.recipientEmails
+          .map((e) => String(e).trim().toLowerCase())
+          .filter((e) => e.includes('@') && e.length <= 160)
+          .slice(0, 10)
+      : [];
+
+    const existing = await prisma.workspaceAlertConfig.findUnique({
+      where: { workspaceId: access.workspaceId },
+    });
+    const nextSecret =
+      typeof body.webhookSecret === 'string' && body.webhookSecret.trim()
+        ? body.webhookSecret.trim().slice(0, 128)
+        : existing?.webhookSecret ?? null;
+
+    const saved = await prisma.workspaceAlertConfig.upsert({
+      where: { workspaceId: access.workspaceId },
+      update: {
+        enabled: body.enabled !== false,
+        recipientEmailsJson: JSON.stringify(emails),
+        webhookUrl: validatedWebhook,
+        webhookSecret: nextSecret,
+        notifyOnProposalSign: body.notifyOnProposalSign !== false,
+        notifyOnBooking: body.notifyOnBooking !== false,
+        notifyOnFormSubmit: body.notifyOnFormSubmit !== false,
+        notifyOnPortalComment: body.notifyOnPortalComment !== false,
+      },
+      create: {
+        workspaceId: access.workspaceId,
+        enabled: body.enabled !== false,
+        recipientEmailsJson: JSON.stringify(emails),
+        webhookUrl: validatedWebhook,
+        webhookSecret: nextSecret,
+        notifyOnProposalSign: body.notifyOnProposalSign !== false,
+        notifyOnBooking: body.notifyOnBooking !== false,
+        notifyOnFormSubmit: body.notifyOnFormSubmit !== false,
+        notifyOnPortalComment: body.notifyOnPortalComment !== false,
+      },
+    });
+    res.json({ ok: true, alertConfig: saved });
+  });
+
+  app.post('/api/saas/workspaces/:workspaceId/alerts/test', async (req, res) => {
+    const access = await verifyWorkspaceAccess(
+      prisma,
+      req,
+      req.params.workspaceId,
+      'configure_alerts'
+    );
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const out = await dispatchWorkspaceClientEvent(prisma, {
+      workspaceId: access.workspaceId,
+      eventType: 'alert.test',
+      subject: 'Folio Outbound Alert Verification',
+      summaryText:
+        'Your Folio workspace outbound email & HMAC-signed webhook alert pipeline is active and verified.',
+      payload: { verifiedBy: access.user?.email || 'workspace-owner' },
+    });
+    res.json({ ok: true, dispatched: out.dispatched });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 16L. SELF-HOSTED UPDATE BROKER, ENDPOINT UPDATER & LAUNCH LICENSE CHECKOUT
+  // ---------------------------------------------------------------------------
+  function isStrictLocalhostCaller(req: Request): boolean {
+    const forwardedFor = (req.get('x-forwarded-for') || '').trim();
+    const remoteIp = (req.socket.remoteAddress || '').trim();
+    const isLoopbackIp =
+      remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
+    const rawHost = (req.get('x-forwarded-host') || req.get('host') || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const hostnameOnly = rawHost.startsWith('[')
+      ? rawHost.slice(0, rawHost.indexOf(']') + 1)
+      : rawHost.split(':')[0];
+    const isLoopbackHost =
+      hostnameOnly === 'localhost' || hostnameOnly === '127.0.0.1' || hostnameOnly === '[::1]';
+    return !forwardedFor && isLoopbackIp && isLoopbackHost;
+  }
+
+  async function authorizeSelfHostedInstanceAdmin(
+    req: Request
+  ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+    const session = await authenticateUserRequest(prisma, req);
+    if (session) {
+      const ownerMembership = await prisma.workspaceMembership.findFirst({
+        where: {
+          workspaceId: 'default',
+          OR: [{ userId: session.user.id }, { email: session.user.email.toLowerCase() }],
+        },
+      });
+      if (!ownerMembership || ownerMembership.role === 'owner' || ownerMembership.role === 'admin') {
+        return { ok: true };
+      }
+      return {
+        ok: false,
+        status: 403,
+        error: 'Only the instance owner or admin can manage software updates and licenses.',
+      };
+    }
+
+    const totalAccounts = await prisma.userAccount.count();
+    if (totalAccounts === 0 && !isPublicDemoModeEnabled() && isStrictLocalhostCaller(req)) {
+      return { ok: true };
+    }
+
+    return {
+      ok: false,
+      status: 401,
+      error: 'Sign in as the instance owner to manage software updates or activate a license key.',
+    };
+  }
+
+  // Publisher Update Broker: public release manifest (never exposes GitHub credentials)
+  app.get('/api/releases/latest', async (_req, res) => {
+    const manifest = await getBrokerLatestReleaseManifest();
+    res.json(manifest);
+  });
+
+  // Publisher Update Broker: license-gated .tar.gz download (for online auto-update + manual download)
+  app.get('/api/releases/download', async (req, res) => {
+    const rawLicense =
+      String(req.get('x-folio-license') || req.query.license || '').trim();
+    const archive = await buildBrokerLicensedReleaseArchive(rawLicense);
+    if (!archive.ok) {
+      res.status(archive.status).json({ error: archive.error });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/gzip');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="folio-release-${archive.version}.tar.gz"`
+    );
+    res.setHeader('x-folio-sha256', archive.sha256);
+    res.setHeader('x-folio-version', archive.version);
+    res.send(archive.buffer);
+  });
+
+  app.get('/api/releases/docker-compose.yml', (req, res) => {
+    const proto = req.get('x-forwarded-proto') || req.protocol || 'http';
+    const host = req.get('x-forwarded-host') || req.get('host') || 'localhost:3000';
+    const feedUrl = (process.env.APP_URL || `${proto}://${host}`).replace(/\/+$/, '');
+    const licenseKey = typeof req.query.license === 'string' ? req.query.license.trim() : '';
+    const yaml = generateSelfHostedDockerComposeYaml({
+      licenseKey: licenseKey || undefined,
+      updateFeedUrl: feedUrl,
+    });
+    res.setHeader('Content-Type', 'text/yaml; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="docker-compose.yml"');
+    res.send(yaml);
+  });
+
+  app.post('/api/public/checkout-license', authRateLimiter, async (req, res) => {
+    const body =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const rawEdition = String(body.editionId || '');
+    if (rawEdition !== 'personal_launch' && rawEdition !== 'pro_studio_launch') {
+      res.status(400).json({ error: 'Select Personal ($19) or Pro Studio ($39) launch edition.' });
+      return;
+    }
+    const buyerEmail = typeof body.email === 'string' ? body.email.trim() : '';
+    const proto = req.get('x-forwarded-proto') || req.protocol || 'http';
+    const host = req.get('x-forwarded-host') || req.get('host') || 'localhost:3000';
+    const originUrl = (process.env.APP_URL || `${proto}://${host}`).replace(/\/+$/, '');
+
+    const out = await createPublicLaunchLicenseCheckout({
+      editionId: rawEdition as LaunchLicenseEditionId,
+      buyerEmail,
+      originUrl,
+      isStrictLocalhost: isStrictLocalhostCaller(req),
+    });
+    if (!out.ok) {
+      res.status(out.status).json({ error: out.error });
+      return;
+    }
+    res.json(out);
+  });
+
+  app.get('/api/public/verify-purchase', authRateLimiter, async (req, res) => {
+    const sessionId = typeof req.query.session_id === 'string' ? req.query.session_id : '';
+    const out = await verifyStripeSessionAndIssueLicense(sessionId);
+    if (!out.ok) {
+      res.status(out.status).json({ error: out.error });
+      return;
+    }
+    res.json(out);
+  });
+
+  // Endpoint Self-Hosted Updater Routes
+  app.get('/api/system/update/status', async (_req, res) => {
+    const status = await getSystemUpdateStatus(prisma, false);
+    res.json(status);
+  });
+
+  app.post('/api/system/update/check', async (_req, res) => {
+    const status = await getSystemUpdateStatus(prisma, true);
+    res.json(status);
+  });
+
+  app.post('/api/system/update/license', authRateLimiter, async (req, res) => {
+    const auth = await authorizeSelfHostedInstanceAdmin(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const body =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const rawKey = typeof body.licenseKey === 'string' ? body.licenseKey : '';
+    const saved = await saveInstanceLicenseKey(prisma, rawKey);
+    if (!saved.ok) {
+      res.status(400).json({ error: saved.error });
+      return;
+    }
+    res.json(saved);
+  });
+
+  app.post('/api/system/update/apply-online', authRateLimiter, async (req, res) => {
+    const auth = await authorizeSelfHostedInstanceAdmin(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const result = await applyOnlineUpdateFromFeed(prisma);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/system/update/upload-manual', authRateLimiter, async (req, res) => {
+    const auth = await authorizeSelfHostedInstanceAdmin(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const body =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const base64Payload = typeof body.base64Payload === 'string' ? body.base64Payload.trim() : '';
+    const expectedSha256 =
+      typeof body.expectedSha256 === 'string' ? body.expectedSha256.trim() : null;
+    if (!base64Payload) {
+      res.status(400).json({ error: 'Provide a base64-encoded .tar.gz update bundle.' });
+      return;
+    }
+    if (base64Payload.length > 42 * 1024 * 1024) {
+      res.status(413).json({ error: 'Manual update bundle exceeds 30 MB limit.' });
+      return;
+    }
+
+    try {
+      const rawBuf = Buffer.from(base64Payload, 'base64');
+      const record = stageVerifiedReleaseBundleToDisk({
+        rawGzipped: rawBuf,
+        sourceLabel: 'manual_upload',
+        expectedSha256,
+      });
+      res.json({ ok: true, record });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Manual update bundle validation failed.',
+      });
+    }
+  });
 
   // Express error boundary for API routes so database/runtime errors return JSON 500
   // instead of crashing the HTTP + WebSocket server process.
@@ -10856,6 +11943,58 @@ async function bootstrapServer() {
   const disableHmr = process.env.DISABLE_HMR === 'true';
 
   if (!isProduction) {
+    if (disableHmr) {
+      app.get('/dev-sw.js', (_req, res) => {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+        res.send(`self.addEventListener('install', () => { self.skipWaiting(); });
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    try {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    } catch {}
+    try {
+      await self.registration.unregister();
+    } catch {}
+    try {
+      const clients = await self.clients.matchAll({ type: 'window' });
+      for (const client of clients) {
+        client.navigate(client.url);
+      }
+    } catch {}
+  })());
+});
+`);
+      });
+
+      app.get('/manifest.webmanifest', (_req, res) => {
+        res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+        res.json({
+          id: '/',
+          name: 'Folio — Self-Hosted Workspace',
+          short_name: 'Folio',
+          description:
+            'Zero-knowledge client-to-execution workspace unifying projects, daily time-blocking, client proposals, portals, bookings, and portable SQLite storage.',
+          theme_color: '#191919',
+          background_color: '#191919',
+          display: 'standalone',
+          start_url: '/',
+          scope: '/',
+          icons: [
+            { src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+            { src: '/pwa-512x512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+            {
+              src: '/pwa-maskable-512x512.png',
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'maskable',
+            },
+          ],
+        });
+      });
+    }
+
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {

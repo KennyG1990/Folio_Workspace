@@ -81,15 +81,14 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
+          enabled: process.env.DISABLE_HMR !== 'true',
           type: 'module',
         },
       }),
-      // When DISABLE_HMR=true (AI Studio preview), Vite's HMR WebSocket is disabled,
-      // so vite-plugin-pwa's `@vite-plugin-pwa/pwa-entry-point-loaded` throws
-      // `SendBeforeConnectError: send was called before connect`. Replace that HMR
-      // bootstrap in dev HTML with direct HTTP dev-sw registration while keeping
-      // `/manifest.webmanifest` and `/dev-sw.js?dev-sw` active.
+      // When DISABLE_HMR=true (AI Studio preview), Nginx serves /warmup.html with HTTP 200
+      // during server restarts. If a dev Service Worker precaches index.html, Workbox can
+      // cache warmup.html and block __aistudio_warmup_succeeded. Purge any stale dev-sw.js
+      // registration and workbox precache in preview mode while keeping production PWA intact.
       {
         name: 'pwa-safe-dev-register-without-hmr',
         apply: 'serve',
@@ -99,16 +98,32 @@ export default defineConfig(() => {
             if (process.env.DISABLE_HMR !== 'true') {
               return html;
             }
-            return html.replace(
+            const stripped = html.replace(
               /<script id="vite-plugin-pwa:register-dev-sw"[\s\S]*?<\/script>/,
-              `<script id="vite-plugin-pwa:register-dev-sw" type="module">
-if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/dev-sw.js?dev-sw', { scope: '/', type: 'module' }).catch(() => {});
-  });
-}
-</script>`
+              ''
             );
+            const cleanupScript = `<script id="folio-preview-sw-cleanup">
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.getRegistrations().then(function(regs) {
+    regs.forEach(function(reg) {
+      var url = (reg.active && reg.active.scriptURL) || (reg.waiting && reg.waiting.scriptURL) || (reg.installing && reg.installing.scriptURL) || '';
+      if (url.indexOf('dev-sw.js') !== -1) {
+        reg.unregister();
+      }
+    });
+  }).catch(function() {});
+  if (typeof caches !== 'undefined') {
+    caches.keys().then(function(keys) {
+      keys.forEach(function(k) {
+        if (k.indexOf('workbox') !== -1 || k.indexOf('precache') !== -1) {
+          caches.delete(k);
+        }
+      });
+    }).catch(function() {});
+  }
+}
+</script></head>`;
+            return stripped.replace('</head>', cleanupScript);
           },
         },
       },

@@ -23,6 +23,11 @@ export interface JarvisEnvironmentTelemetry {
   unreadMentionsCount: number;
   localTimeLabel: string;
   recentUiEvents: JarvisUiEventRecord[];
+  todayScheduledCount?: number;
+  todayCompletedCount?: number;
+  todayTaskCompletionPct?: number;
+  todayFocusCompletionPct?: number;
+  todayNextBlockSummary?: string | null;
 }
 
 export interface JarvisWorkspaceRollup {
@@ -278,6 +283,13 @@ export function formatOmniscientWorkspaceTelemetry(
     lines.push(
       `- Continuity Signals: ${telemetry.openProposalsCount} open proposals · ${telemetry.openAgentBlockers} agent blockers · ${telemetry.unreadMentionsCount} unread mentions · ${telemetry.privateVaultPageCount} private E2EE vault page(s) (contents protected) · ${telemetry.trashedPageCount} trashed item(s)`
     );
+    if (typeof telemetry.todayScheduledCount === 'number') {
+      lines.push(
+        `- Today Schedule: ${telemetry.todayCompletedCount ?? 0}/${telemetry.todayScheduledCount} blocks done (${telemetry.todayTaskCompletionPct ?? 0}% tasks · ${telemetry.todayFocusCompletionPct ?? 0}% focus time)${
+          telemetry.todayNextBlockSummary ? ` · Next up: ${telemetry.todayNextBlockSummary}` : ''
+        }`
+      );
+    }
     if (telemetry.recentUiEvents.length > 0) {
       lines.push(
         `- Recent Live UI Events: ${telemetry.recentUiEvents

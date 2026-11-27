@@ -97,31 +97,42 @@ export function getOrCreateDeviceId(): string {
   }
 }
 
-export async function loadLocalWorkspace(): Promise<WorkspaceState | null> {
-  return idbGet<WorkspaceState>(KEY_WORKSPACE);
+function scopedKey(baseKey: string, workspaceId = 'default'): string {
+  const normalized = (workspaceId || 'default').trim() || 'default';
+  return normalized === 'default' ? baseKey : `${baseKey}__${normalized}`;
 }
 
-export async function saveLocalWorkspace(state: WorkspaceState): Promise<void> {
-  await idbSet(KEY_WORKSPACE, state);
+export async function loadLocalWorkspace(workspaceId = 'default'): Promise<WorkspaceState | null> {
+  return idbGet<WorkspaceState>(scopedKey(KEY_WORKSPACE, workspaceId));
 }
 
-export async function loadPendingOutbox(): Promise<EncryptedEnvelope[]> {
-  return (await idbGet<EncryptedEnvelope[]>(KEY_PENDING_OUTBOX)) ?? [];
+export async function saveLocalWorkspace(
+  state: WorkspaceState,
+  workspaceId = 'default'
+): Promise<void> {
+  await idbSet(scopedKey(KEY_WORKSPACE, workspaceId), state);
 }
 
-export async function savePendingOutbox(outbox: EncryptedEnvelope[]): Promise<void> {
-  await idbSet(KEY_PENDING_OUTBOX, outbox);
+export async function loadPendingOutbox(workspaceId = 'default'): Promise<EncryptedEnvelope[]> {
+  return (await idbGet<EncryptedEnvelope[]>(scopedKey(KEY_PENDING_OUTBOX, workspaceId))) ?? [];
 }
 
-export async function loadStoredVaultMaterial(): Promise<{
+export async function savePendingOutbox(
+  outbox: EncryptedEnvelope[],
+  workspaceId = 'default'
+): Promise<void> {
+  await idbSet(scopedKey(KEY_PENDING_OUTBOX, workspaceId), outbox);
+}
+
+export async function loadStoredVaultMaterial(workspaceId = 'default'): Promise<{
   rawKeyBase64: string | null;
   saltBase64: string | null;
   passphraseProtected: boolean;
 }> {
   const [rawKeyBase64, saltBase64, passphraseProtected] = await Promise.all([
-    idbGet<string>(KEY_VAULT_KEY_RAW),
-    idbGet<string>(KEY_VAULT_SALT),
-    idbGet<boolean>(KEY_VAULT_LOCKED),
+    idbGet<string>(scopedKey(KEY_VAULT_KEY_RAW, workspaceId)),
+    idbGet<string>(scopedKey(KEY_VAULT_SALT, workspaceId)),
+    idbGet<boolean>(scopedKey(KEY_VAULT_LOCKED, workspaceId)),
   ]);
   return {
     rawKeyBase64,
@@ -130,15 +141,18 @@ export async function loadStoredVaultMaterial(): Promise<{
   };
 }
 
-export async function saveStoredVaultMaterial(params: {
-  rawKeyBase64: string | null;
-  saltBase64: string;
-  passphraseProtected: boolean;
-}): Promise<void> {
+export async function saveStoredVaultMaterial(
+  params: {
+    rawKeyBase64: string | null;
+    saltBase64: string;
+    passphraseProtected: boolean;
+  },
+  workspaceId = 'default'
+): Promise<void> {
   await Promise.all([
-    idbSet(KEY_VAULT_KEY_RAW, params.rawKeyBase64),
-    idbSet(KEY_VAULT_SALT, params.saltBase64),
-    idbSet(KEY_VAULT_LOCKED, params.passphraseProtected),
+    idbSet(scopedKey(KEY_VAULT_KEY_RAW, workspaceId), params.rawKeyBase64),
+    idbSet(scopedKey(KEY_VAULT_SALT, workspaceId), params.saltBase64),
+    idbSet(scopedKey(KEY_VAULT_LOCKED, workspaceId), params.passphraseProtected),
   ]);
 }
 

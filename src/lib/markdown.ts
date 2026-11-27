@@ -196,6 +196,30 @@ export function pageToMarkdown(page: NotionPage): string {
       case 'sketch':
         lines.push(`> [Sketch · ${(block.sketchStrokes ?? []).length} strokes] ${block.content || ''}`.trim());
         break;
+      case 'proposal_estimate': {
+        const cfg = block.proposalConfig;
+        if (cfg) {
+          const itemLines = cfg.lineItems
+            .map(
+              (li) =>
+                `- ${li.description} (${li.quantity} × ${li.unitPrice.toFixed(2)} ${cfg.currency}${li.optional ? ' · Optional' : ''})`
+            )
+            .join('\n');
+          lines.push(`### Proposal: ${cfg.title} (${cfg.status})\nClient: ${cfg.clientName}\n${itemLines}`);
+        } else {
+          lines.push(block.content || '[Proposal & Estimate]');
+        }
+        break;
+      }
+      case 'flowchart': {
+        const fc = block.flowchartConfig;
+        if (fc) {
+          lines.push(`### Flowchart: ${fc.title || 'Process Diagram'} (${fc.direction})\n\`\`\`text\n${fc.shorthand}\n\`\`\``);
+        } else {
+          lines.push(block.content || '[Flowchart]');
+        }
+        break;
+      }
       case 'paragraph':
       default:
         lines.push(block.content);

@@ -336,6 +336,8 @@ export function normalizeMeetingSynthesisPayload(
 }
 
 export interface CompiledMeetingBlock {
+  id?: string;
+  actionItemId?: string;
   type: BlockType;
   content: string;
   checked?: boolean;
@@ -362,9 +364,15 @@ export function buildMeetingNoteBlocksFromSynthesis(
 
   if (synthesis.actionItems.length > 0) {
     blocks.push({ type: 'heading2', content: 'Follow-Up Action Items' });
-    for (const item of synthesis.actionItems) {
+    for (let idx = 0; idx < synthesis.actionItems.length; idx += 1) {
+      const item = synthesis.actionItems[idx];
       const metaParts = [item.owner, item.dueHint, `${item.durationMinutes}m`].filter(Boolean);
+      const deterministicBlockId = `mblk_${Date.now().toString(36)}_${idx}_${Math.random()
+        .toString(36)
+        .slice(2, 5)}`;
       blocks.push({
+        id: deterministicBlockId,
+        actionItemId: item.id,
         type: 'todo',
         content: `${item.title} (${metaParts.join(' · ')})`,
         checked: false,

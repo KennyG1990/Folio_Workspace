@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowUpCircle,
   BookMarked,
   BookOpen,
   Bot,
@@ -102,6 +103,8 @@ interface TopBarProps {
   onDuplicatePage: () => void;
   onTrashPage: () => void;
   onImportMarkdown: (md: string) => void;
+  availableUpdateVersion?: string | null;
+  onOpenSelfHostedUpdater?: () => void;
 }
 
 export function TopBar({
@@ -151,6 +154,8 @@ export function TopBar({
   onDuplicatePage,
   onTrashPage,
   onImportMarkdown,
+  availableUpdateVersion = null,
+  onOpenSelfHostedUpdater,
 }: TopBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [collabOpen, setCollabOpen] = useState(false);
@@ -231,6 +236,11 @@ export function TopBar({
           <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
             <FolderKanban className="h-3.5 w-3.5 opacity-75" />
             <span>Projects</span>
+          </div>
+        ) : activeView === 'clients' ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <Users className="h-3.5 w-3.5 opacity-75" />
+            <span>Clients</span>
           </div>
         ) : activeView === 'jarvis-agent' ? (
           <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
@@ -315,8 +325,20 @@ export function TopBar({
         ) : null}
       </div>
 
-      {/* Right: Clean Notion Action Cluster (Share · Updates/Analytics · Favorite · ···) */}
+      {/* Right: Clean Notion Action Cluster (Update · Share · Updates/Analytics · Favorite · ···) */}
       <div ref={menuContainerRef} className="relative flex shrink-0 items-center gap-1">
+        {availableUpdateVersion && onOpenSelfHostedUpdater && (
+          <button
+            type="button"
+            data-testid="topbar-update-available-btn"
+            onClick={onOpenSelfHostedUpdater}
+            className="mr-1 inline-flex h-7 items-center gap-1.5 rounded-lg bg-[#0F7B6C] px-2.5 text-[11.5px] font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#0B6256]"
+          >
+            <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />
+            <span>Update v{availableUpdateVersion} Available — Click to Update</span>
+          </button>
+        )}
+
         {/* Quiet InboxPopover mount so Sidebar's Inbox button (`externalOpenInboxTick`) works seamlessly */}
         <div className={externalOpenInboxTick > 0 ? 'block' : 'sr-only'}>
           <InboxPopover
