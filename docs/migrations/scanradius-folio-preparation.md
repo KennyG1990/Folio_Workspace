@@ -2,7 +2,7 @@
 
 > **Status: PREPARED — NOT ACTIVATED.**
 >
-> This document preserves the approved planning and baseline findings from the [ScanRadius → Folio Notion plan](https://app.notion.com/p/4264618ed15b81ef997ad7c0967edcb5). It does not implement, configure, deploy, enable, or certify any ScanRadius/Folio integration.
+> This document preserves the planning and baseline findings from the [ScanRadius → Folio Notion plan](https://app.notion.com/p/4264618ed15b81ef997ad7c0967edcb5). It does not implement, configure, deploy, enable, or certify any ScanRadius/Folio integration.
 >
 > Tracking issue: [#1](https://github.com/KennyG1990/Folio_Workspace/issues/1). Prepared on branch `docs/scanradius-folio-preparation`; do not merge or deploy as an activation.
 
@@ -12,7 +12,7 @@ The source Notion page is retained as history and detailed planning evidence. Th
 
 The ScanRadius tests analyze application source as corpus input. They are **not** Folio application tests, production integration tests, native-extension QA, game QA, or deployment proof. No claim below turns an architecture proposal or a successful process exit into implementation proof.
 
-No personal machine paths, tokens, database files, source-tree copies, or raw runtime logs are reproduced here.
+The concise record below omits local paths and raw logs. [The preserved software planning source](sources/scanradius-folio-notion-source.md) retains the full proposed contract and historical provenance; no tokens, database artifacts or application source trees are imported.
 
 ## Preserved state as of 2026-11-28
 
@@ -51,7 +51,7 @@ Baseline source revisions and treatment:
 
 The ReviewCtl run reported a synthetic redaction self-test at severity 10 and risk 6.8, then removed it from the displayed result at `--min-risk 7`. This is a reporting/policy defect. It is **not** evidence of a leaked credential.
 
-## Approved implementation order
+## Specified implementation order — proposed behavior
 
 ### Phase 1 — repair analysis core
 
@@ -107,6 +107,10 @@ This branch is documentation preparation only.
 ## Approval and next action
 
 The next action is a separately bounded implementation issue for **Phase 1 plus ReviewCtl safeguards only**. It must attach a full candidate SHA, commands and exit codes, candidate JSON, source-integrity evidence, known coverage limits, and candidate acceptance results before runner, Folio schema/UI, or enforcement work begins.
+
+## Full contract and remaining evidence
+
+Read the [preserved source snapshot](sources/scanradius-folio-notion-source.md) for the complete parser/CLI-v2 contract, exit precedence, negative-path matrix, receipt fields and historical counts. The source's referenced evidence bundle is not retrievable from an exposed asset identifier in the page; it remains at the original source pending recovery. This limits independent reproduction, not the accuracy of the preserved reported results.
 
 ## Source links
 
