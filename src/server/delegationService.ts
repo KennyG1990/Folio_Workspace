@@ -1,0 +1,2430 @@
+import crypto from 'node:crypto';
+import type { PrismaClient } from '@prisma/client';
+import { GoogleGenAI, Type, type FunctionDeclaration } from '@google/genai';
+import {
+  ALL_AGENT_CAPABILITIES,
+  AGENT_PERMISSION_PRESETS,
+  IN_APP_COPILOT_CLIENT_ID,
+  assertNoPrivilegeEscalation,
+  detectPermissionPreset,
+  getRequiredCapabilityForTool,
+  hasCapability,
+  normalizePersistedScopes,
+  resolveEffectiveCapabilities,
+  resolveEffectiveProjectPolicy,
+  type AgentCapability,
+  type PermissionPresetId,
+} from '../lib/agentPermissions';
+import {
+  compactPageAtomic,
+  getOrCreateCompactionPolicy,
+  restoreColdArchiveSnapshotAtomic,
+  updateCompactionPolicy,
+} from './contextCompactorService';
+import {
+  approveRetirementBatch,
+  getClerkPolicy,
+  runBoardClerk,
+  updateClerkPolicy,
+} from './enterpriseEngine';
+import type {
+  DelegationBlockedAction,
+  DelegationReceiptRecord,
+  DelegationRunResponse,
+  PermissionActorRecord,
+  ProjectPolicyOverrideRecord,
+} from '../types/notion';
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function generateSecureToken(prefix: string): string {
+  return `${prefix}_${crypto.randomBytes(24).toString('base64url')}`;
+}
+
+export interface DelegationActorContext {
+  id: string;
+  clientId: string;
+  name: string;
+  providerType: string;
+  scopes: string[];
+  allowedPageIds: string[];
+  allowedChannels: string[];
+  maxWritesPerHour: number;
+  enabled: boolean;
+  isDirectHumanAdmin: boolean;
+}
+
+export interface DelegatedToolResult {
+  ok: boolean;
+  statusCode: number;
+  summary: string;
+  requiredScope?: string;
+  error?: string;
+  data?: Record<string, unknown>;
+  receipt?: DelegationReceiptRecord;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Built-In In-App Model Actor & Unified Permission Matrix Operations
+// ---------------------------------------------------------------------------
+
+export async function ensureInAppCopilotActor(prisma: PrismaClient) {
+  const existing = await prisma.oAuthClient.findUnique({
+    where: { clientId: IN_APP_COPILOT_CLIENT_ID },
+  });
+  if (existing) return existing;
+
+  const defaultScopes = normalizePersistedScopes([...ALL_AGENT_CAPABILITIES], {
+    includeMcpExecute: true,
+  });
+
+  return prisma.oAuthClient.create({
+    data: {
+      name: 'Folio In-App Model',
+      providerType: 'folio_copilot',
+      clientId: IN_APP_COPILOT_CLIENT_ID,
+      clientSecretHash: sha256Hex(`internal_copilot_${crypto.randomBytes(16).toString('hex')}`),
+      redirectUris: '[]',
+      scopes: JSON.stringify(defaultScopes),
+      allowedPageIds: JSON.stringify(['*']),
+      maxWritesPerHour: 240,
+      allowedChannelsJson: JSON.stringify(['*']),
+      requireApprovalForDestructive: false,
+      enabled: true,
+    },
+  });
+}
+
+function formatPermissionActor(
+  c: {
+    id: string;
+    clientId: string;
+    name: string;
+    providerType: string;
+    scopes: string;
+    allowedPageIds: string;
+    allowedChannelsJson: string;
+    maxWritesPerHour: number;
+    requireApprovalForDestructive: boolean;
+    enabled: boolean;
+    createdAt: Date;
+    lastUsedAt: Date | null;
+    tokens?: Array<{ id: string }>;
+  }
+): PermissionActorRecord {
+  const rawScopes = safeJsonParse<string[]>(c.scopes, []);
+  const effectiveCapabilities = resolveEffectiveCapabilities(rawScopes);
+  return {
+    id: c.id,
+    clientId: c.clientId,
+    name: c.name,
+    providerType: c.providerType,
+    isBuiltInCopilot: c.clientId === IN_APP_COPILOT_CLIENT_ID,
+    scopes: rawScopes,
+    effectiveCapabilities,
+    presetId: detectPermissionPreset(rawScopes),
+    allowedPageIds: safeJsonParse<string[]>(c.allowedPageIds, ['*']),
+    allowedChannels: safeJsonParse<string[]>(c.allowedChannelsJson, ['*']),
+    maxWritesPerHour: c.maxWritesPerHour,
+    requireApprovalForDestructive: c.requireApprovalForDestructive,
+    enabled: c.enabled,
+    activeTokenCount: c.tokens ? c.tokens.length : 0,
+    createdAt: c.createdAt.toISOString(),
+    lastUsedAt: c.lastUsedAt ? c.lastUsedAt.toISOString() : null,
+  };
+}
+
+export async function listPermissionActors(prisma: PrismaClient): Promise<PermissionActorRecord[]> {
+  await ensureInAppCopilotActor(prisma);
+  const clients = await prisma.oAuthClient.findMany({
+    orderBy: { createdAt: 'desc' },
+    include: {
+      tokens: {
+        where: { revoked: false, expiresAt: { gt: new Date() } },
+        select: { id: true },
+      },
+    },
+  });
+
+  const formatted = clients.map(formatPermissionActor);
+  // Pin Folio In-App Model first so the user always sees it at the top of the Permission Matrix
+  formatted.sort((a, b) => {
+    if (a.isBuiltInCopilot && !b.isBuiltInCopilot) return -1;
+    if (!a.isBuiltInCopilot && b.isBuiltInCopilot) return 1;
+    return 0;
+  });
+  return formatted;
+}
+
+export async function getInAppCopilotContext(prisma: PrismaClient): Promise<DelegationActorContext> {
+  const copilot = await ensureInAppCopilotActor(prisma);
+  return {
+    id: copilot.id,
+    clientId: copilot.clientId,
+    name: copilot.name,
+    providerType: copilot.providerType,
+    scopes: safeJsonParse<string[]>(copilot.scopes, []),
+    allowedPageIds: safeJsonParse<string[]>(copilot.allowedPageIds, ['*']),
+    allowedChannels: safeJsonParse<string[]>(copilot.allowedChannelsJson, ['*']),
+    maxWritesPerHour: copilot.maxWritesPerHour,
+    enabled: copilot.enabled,
+    isDirectHumanAdmin: false,
+  };
+}
+
+export interface UpdateActorPermissionsInput {
+  enabled?: boolean;
+  scopes?: string[];
+  presetId?: PermissionPresetId;
+  allowedPageIds?: string[];
+  allowedChannels?: string[];
+  maxWritesPerHour?: number;
+  requireApprovalForDestructive?: boolean;
+  name?: string;
+}
+
+export async function updateActorPermissions(
+  prisma: PrismaClient,
+  idOrClientId: string,
+  patch: UpdateActorPermissionsInput,
+  caller: DelegationActorContext
+): Promise<
+  | { ok: true; actor: PermissionActorRecord; receipt?: DelegationReceiptRecord }
+  | { ok: false; statusCode: number; error: string }
+> {
+  await ensureInAppCopilotActor(prisma);
+
+  const target = await prisma.oAuthClient.findFirst({
+    where: {
+      OR: [{ id: idOrClientId }, { clientId: idOrClientId }],
+    },
+    include: {
+      tokens: {
+        where: { revoked: false, expiresAt: { gt: new Date() } },
+        select: { id: true },
+      },
+    },
+  });
+
+  if (!target) {
+    return { ok: false, statusCode: 404, error: `Agent key or actor '${idOrClientId}' not found.` };
+  }
+
+  let nextScopes: string[] | undefined;
+  if (patch.presetId) {
+    const preset = AGENT_PERMISSION_PRESETS.find((p) => p.id === patch.presetId);
+    if (!preset) {
+      return { ok: false, statusCode: 400, error: `Unknown permission preset '${patch.presetId}'.` };
+    }
+    nextScopes = normalizePersistedScopes(preset.capabilities, { includeMcpExecute: true });
+  } else if (patch.scopes !== undefined) {
+    nextScopes = normalizePersistedScopes(patch.scopes, { includeMcpExecute: true });
+  }
+
+  const scopesToCheck = nextScopes ?? safeJsonParse<string[]>(target.scopes, []);
+  const guard = assertNoPrivilegeEscalation({
+    callerClientId: caller.clientId,
+    callerScopes: caller.scopes,
+    callerIsDirectHumanAdmin: caller.isDirectHumanAdmin,
+    targetClientId: target.clientId,
+    requestedScopes: scopesToCheck,
+  });
+
+  if (!guard.allowed) {
+    return { ok: false, statusCode: guard.statusCode, error: guard.reason || 'Forbidden' };
+  }
+
+  const beforeSnapshot = {
+    name: target.name,
+    enabled: target.enabled,
+    scopes: safeJsonParse<string[]>(target.scopes, []),
+    effectiveCapabilities: resolveEffectiveCapabilities(safeJsonParse<string[]>(target.scopes, [])),
+    allowedPageIds: safeJsonParse<string[]>(target.allowedPageIds, ['*']),
+    allowedChannels: safeJsonParse<string[]>(target.allowedChannelsJson, ['*']),
+    maxWritesPerHour: target.maxWritesPerHour,
+    requireApprovalForDestructive: target.requireApprovalForDestructive,
+  };
+
+  const updated = await prisma.oAuthClient.update({
+    where: { id: target.id },
+    data: {
+      ...(patch.name !== undefined ? { name: patch.name.trim().slice(0, 80) } : {}),
+      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+      ...(nextScopes !== undefined ? { scopes: JSON.stringify(nextScopes) } : {}),
+      ...(patch.allowedPageIds !== undefined
+        ? { allowedPageIds: JSON.stringify(patch.allowedPageIds.length > 0 ? patch.allowedPageIds : ['*']) }
+        : {}),
+      ...(patch.allowedChannels !== undefined
+        ? { allowedChannelsJson: JSON.stringify(patch.allowedChannels.length > 0 ? patch.allowedChannels : ['*']) }
+        : {}),
+      ...(patch.maxWritesPerHour !== undefined
+        ? { maxWritesPerHour: Math.max(1, Math.min(5000, Math.round(patch.maxWritesPerHour))) }
+        : {}),
+      ...(patch.requireApprovalForDestructive !== undefined
+        ? { requireApprovalForDestructive: patch.requireApprovalForDestructive }
+        : {}),
+    },
+    include: {
+      tokens: {
+        where: { revoked: false, expiresAt: { gt: new Date() } },
+        select: { id: true },
+      },
+    },
+  });
+
+  // Immediately propagate scope updates to active Bearer tokens for this client so revocations and grants apply instantly
+  if (nextScopes !== undefined) {
+    await prisma.oAuthToken.updateMany({
+      where: { clientId: updated.clientId, revoked: false },
+      data: { scopes: JSON.stringify(nextScopes) },
+    });
+  }
+
+  const formatted = formatPermissionActor(updated);
+  const afterSnapshot = {
+    name: formatted.name,
+    enabled: formatted.enabled,
+    scopes: formatted.scopes,
+    effectiveCapabilities: formatted.effectiveCapabilities,
+    allowedPageIds: formatted.allowedPageIds,
+    allowedChannels: formatted.allowedChannels,
+    maxWritesPerHour: formatted.maxWritesPerHour,
+    requireApprovalForDestructive: formatted.requireApprovalForDestructive,
+  };
+
+  let receipt: DelegationReceiptRecord | undefined;
+  if (!caller.isDirectHumanAdmin) {
+    receipt = await createDelegationReceipt(prisma, {
+      actorId: caller.clientId,
+      actorName: caller.name,
+      toolName: 'update_mcp_client_permissions',
+      requiredScope: 'keys:write',
+      summary: `Updated permissions for ${formatted.name} (${formatted.effectiveCapabilities.length} capabilities, ${formatted.maxWritesPerHour}/hr cap, ${formatted.enabled ? 'enabled' : 'paused'})`,
+      targetType: 'key_update',
+      targetId: formatted.id,
+      beforeSnapshot,
+      afterSnapshot,
+    });
+  }
+
+  return { ok: true, actor: formatted, receipt };
+}
+
+// ---------------------------------------------------------------------------
+// 2. Per-Project Rule Overrides (Layered Over Global Compactor & Clerk Defaults)
+// ---------------------------------------------------------------------------
+
+async function formatProjectOverride(
+  prisma: PrismaClient,
+  row: {
+    id: string;
+    projectId: string;
+    projectTitle: string;
+    autoEnabled: boolean | null;
+    maxPageChars: number | null;
+    targetDigestChars: number | null;
+    staleDays: number | null;
+    editCooldownMinutes: number | null;
+    retirementWaitHours: number | null;
+    activeCap: number | null;
+    maxDetailsChars: number | null;
+    ownerPageStateMaxChars: number | null;
+    ownerPageBodyMaxChars: number | null;
+    queueMaxChars: number | null;
+    requireApprovalForRetirement: boolean | null;
+    protectedPatternsJson: string | null;
+    updatedAt: Date;
+    createdAt: Date;
+  }
+): Promise<ProjectPolicyOverrideRecord> {
+  const [globalCompaction, globalClerk] = await Promise.all([
+    getOrCreateCompactionPolicy(prisma, 'default'),
+    getClerkPolicy(prisma),
+  ]);
+  const protectedPatterns =
+    row.protectedPatternsJson !== null
+      ? safeJsonParse<string[]>(row.protectedPatternsJson, [])
+      : null;
+
+  const resolved = resolveEffectiveProjectPolicy(globalCompaction, globalClerk, {
+    projectId: row.projectId,
+    projectTitle: row.projectTitle,
+    autoEnabled: row.autoEnabled,
+    maxPageChars: row.maxPageChars,
+    targetDigestChars: row.targetDigestChars,
+    staleDays: row.staleDays,
+    editCooldownMinutes: row.editCooldownMinutes,
+    retirementWaitHours: row.retirementWaitHours,
+    activeCap: row.activeCap,
+    maxDetailsChars: row.maxDetailsChars,
+    ownerPageStateMaxChars: row.ownerPageStateMaxChars,
+    ownerPageBodyMaxChars: row.ownerPageBodyMaxChars,
+    queueMaxChars: row.queueMaxChars,
+    requireApprovalForRetirement: row.requireApprovalForRetirement,
+    protectedPatterns,
+  });
+
+  return {
+    id: row.id,
+    projectId: row.projectId,
+    projectTitle: row.projectTitle,
+    autoEnabled: row.autoEnabled,
+    maxPageChars: row.maxPageChars,
+    targetDigestChars: row.targetDigestChars,
+    staleDays: row.staleDays,
+    editCooldownMinutes: row.editCooldownMinutes,
+    retirementWaitHours: row.retirementWaitHours,
+    activeCap: row.activeCap,
+    maxDetailsChars: row.maxDetailsChars,
+    ownerPageStateMaxChars: row.ownerPageStateMaxChars,
+    ownerPageBodyMaxChars: row.ownerPageBodyMaxChars,
+    queueMaxChars: row.queueMaxChars,
+    requireApprovalForRetirement: row.requireApprovalForRetirement,
+    protectedPatterns,
+    overriddenFields: resolved.overriddenFields,
+    effective: {
+      autoEnabled: resolved.autoEnabled,
+      maxPageChars: resolved.maxPageChars,
+      targetDigestChars: resolved.targetDigestChars,
+      staleDays: resolved.staleDays,
+      editCooldownMinutes: resolved.editCooldownMinutes,
+      retirementWaitHours: resolved.retirementWaitHours,
+      activeCap: resolved.activeCap,
+      maxDetailsChars: resolved.maxDetailsChars,
+      ownerPageStateMaxChars: resolved.ownerPageStateMaxChars,
+      ownerPageBodyMaxChars: resolved.ownerPageBodyMaxChars,
+      queueMaxChars: resolved.queueMaxChars,
+      requireApprovalForRetirement: resolved.requireApprovalForRetirement,
+      protectedPatterns: resolved.protectedPatterns,
+    },
+    updatedAt: row.updatedAt.toISOString(),
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+export async function listProjectPolicyOverrides(
+  prisma: PrismaClient
+): Promise<ProjectPolicyOverrideRecord[]> {
+  const rows = await prisma.projectPolicyOverride.findMany({
+    where: { workspaceId: 'default' },
+    orderBy: { updatedAt: 'desc' },
+  });
+  return Promise.all(rows.map((r) => formatProjectOverride(prisma, r)));
+}
+
+export interface ProjectPolicyOverridePatch {
+  projectTitle?: string;
+  autoEnabled?: boolean | null;
+  maxPageChars?: number | null;
+  targetDigestChars?: number | null;
+  staleDays?: number | null;
+  editCooldownMinutes?: number | null;
+  retirementWaitHours?: number | null;
+  activeCap?: number | null;
+  maxDetailsChars?: number | null;
+  ownerPageStateMaxChars?: number | null;
+  ownerPageBodyMaxChars?: number | null;
+  queueMaxChars?: number | null;
+  requireApprovalForRetirement?: boolean | null;
+  protectedPatterns?: string[] | null;
+}
+
+export async function upsertProjectPolicyOverride(
+  prisma: PrismaClient,
+  projectId: string,
+  patch: ProjectPolicyOverridePatch,
+  actor?: { id: string; name: string; recordReceipt?: boolean }
+): Promise<{ override: ProjectPolicyOverrideRecord; receipt?: DelegationReceiptRecord }> {
+  const cleanProjectId = projectId.trim().slice(0, 128);
+  const existing = await prisma.projectPolicyOverride.findUnique({
+    where: { projectId: cleanProjectId },
+  });
+
+  // Resolve project title automatically from AgentDocumentIndex if not explicitly provided
+  let resolvedTitle = patch.projectTitle?.trim() || existing?.projectTitle || '';
+  if (!resolvedTitle) {
+    const doc = await prisma.agentDocumentIndex.findUnique({ where: { id: cleanProjectId } });
+    resolvedTitle = doc?.title || cleanProjectId;
+  }
+
+  const beforeSnapshot = existing
+    ? {
+        existed: true,
+        projectId: existing.projectId,
+        projectTitle: existing.projectTitle,
+        autoEnabled: existing.autoEnabled,
+        maxPageChars: existing.maxPageChars,
+        targetDigestChars: existing.targetDigestChars,
+        staleDays: existing.staleDays,
+        editCooldownMinutes: existing.editCooldownMinutes,
+        retirementWaitHours: existing.retirementWaitHours,
+        activeCap: existing.activeCap,
+        maxDetailsChars: existing.maxDetailsChars,
+        ownerPageStateMaxChars: existing.ownerPageStateMaxChars,
+        ownerPageBodyMaxChars: existing.ownerPageBodyMaxChars,
+        queueMaxChars: existing.queueMaxChars,
+        requireApprovalForRetirement: existing.requireApprovalForRetirement,
+        protectedPatternsJson: existing.protectedPatternsJson,
+      }
+    : { existed: false, projectId: cleanProjectId };
+
+  const dataPatch: Record<string, unknown> = {
+    projectTitle: resolvedTitle,
+  };
+  if (patch.autoEnabled !== undefined) dataPatch.autoEnabled = patch.autoEnabled;
+  if (patch.maxPageChars !== undefined) dataPatch.maxPageChars = patch.maxPageChars;
+  if (patch.targetDigestChars !== undefined) dataPatch.targetDigestChars = patch.targetDigestChars;
+  if (patch.staleDays !== undefined) dataPatch.staleDays = patch.staleDays;
+  if (patch.editCooldownMinutes !== undefined)
+    dataPatch.editCooldownMinutes = patch.editCooldownMinutes;
+  if (patch.retirementWaitHours !== undefined)
+    dataPatch.retirementWaitHours = patch.retirementWaitHours;
+  if (patch.activeCap !== undefined) dataPatch.activeCap = patch.activeCap;
+  if (patch.maxDetailsChars !== undefined) dataPatch.maxDetailsChars = patch.maxDetailsChars;
+  if (patch.ownerPageStateMaxChars !== undefined)
+    dataPatch.ownerPageStateMaxChars = patch.ownerPageStateMaxChars;
+  if (patch.ownerPageBodyMaxChars !== undefined)
+    dataPatch.ownerPageBodyMaxChars = patch.ownerPageBodyMaxChars;
+  if (patch.queueMaxChars !== undefined) dataPatch.queueMaxChars = patch.queueMaxChars;
+  if (patch.requireApprovalForRetirement !== undefined)
+    dataPatch.requireApprovalForRetirement = patch.requireApprovalForRetirement;
+  if (patch.protectedPatterns !== undefined) {
+    dataPatch.protectedPatternsJson =
+      patch.protectedPatterns === null ? null : JSON.stringify(patch.protectedPatterns);
+  }
+
+  const saved = existing
+    ? await prisma.projectPolicyOverride.update({
+        where: { projectId: cleanProjectId },
+        data: dataPatch,
+      })
+    : await prisma.projectPolicyOverride.create({
+        data: {
+          workspaceId: 'default',
+          projectId: cleanProjectId,
+          projectTitle: resolvedTitle,
+          autoEnabled: patch.autoEnabled ?? null,
+          maxPageChars: patch.maxPageChars ?? null,
+          targetDigestChars: patch.targetDigestChars ?? null,
+          staleDays: patch.staleDays ?? null,
+          editCooldownMinutes: patch.editCooldownMinutes ?? null,
+          retirementWaitHours: patch.retirementWaitHours ?? null,
+          activeCap: patch.activeCap ?? null,
+          maxDetailsChars: patch.maxDetailsChars ?? null,
+          ownerPageStateMaxChars: patch.ownerPageStateMaxChars ?? null,
+          ownerPageBodyMaxChars: patch.ownerPageBodyMaxChars ?? null,
+          queueMaxChars: patch.queueMaxChars ?? null,
+          requireApprovalForRetirement: patch.requireApprovalForRetirement ?? null,
+          protectedPatternsJson:
+            patch.protectedPatterns !== undefined && patch.protectedPatterns !== null
+              ? JSON.stringify(patch.protectedPatterns)
+              : null,
+        },
+      });
+
+  const formatted = await formatProjectOverride(prisma, saved);
+
+  let receipt: DelegationReceiptRecord | undefined;
+  if (actor?.recordReceipt) {
+    receipt = await createDelegationReceipt(prisma, {
+      actorId: actor.id,
+      actorName: actor.name,
+      toolName: 'upsert_project_policy_override',
+      requiredScope: 'policy:write',
+      summary: `Set per-project rule override for "${formatted.projectTitle}" (${formatted.overriddenFields.join(', ') || 'defaults'})`,
+      targetType: 'project_policy_override',
+      targetId: formatted.projectId,
+      beforeSnapshot,
+      afterSnapshot: {
+        existed: true,
+        projectId: formatted.projectId,
+        projectTitle: formatted.projectTitle,
+        overriddenFields: formatted.overriddenFields,
+        effective: formatted.effective,
+      },
+    });
+  }
+
+  return { override: formatted, receipt };
+}
+
+export async function deleteProjectPolicyOverride(
+  prisma: PrismaClient,
+  projectId: string,
+  actor?: { id: string; name: string; recordReceipt?: boolean }
+): Promise<{ deleted: boolean; receipt?: DelegationReceiptRecord }> {
+  const existing = await prisma.projectPolicyOverride.findUnique({
+    where: { projectId },
+  });
+  if (!existing) return { deleted: false };
+
+  const beforeSnapshot = {
+    existed: true,
+    projectId: existing.projectId,
+    projectTitle: existing.projectTitle,
+    autoEnabled: existing.autoEnabled,
+    maxPageChars: existing.maxPageChars,
+    targetDigestChars: existing.targetDigestChars,
+    staleDays: existing.staleDays,
+    editCooldownMinutes: existing.editCooldownMinutes,
+    retirementWaitHours: existing.retirementWaitHours,
+    activeCap: existing.activeCap,
+    maxDetailsChars: existing.maxDetailsChars,
+    ownerPageStateMaxChars: existing.ownerPageStateMaxChars,
+    ownerPageBodyMaxChars: existing.ownerPageBodyMaxChars,
+    queueMaxChars: existing.queueMaxChars,
+    requireApprovalForRetirement: existing.requireApprovalForRetirement,
+    protectedPatternsJson: existing.protectedPatternsJson,
+  };
+
+  await prisma.projectPolicyOverride.delete({ where: { projectId } });
+
+  let receipt: DelegationReceiptRecord | undefined;
+  if (actor?.recordReceipt) {
+    receipt = await createDelegationReceipt(prisma, {
+      actorId: actor.id,
+      actorName: actor.name,
+      toolName: 'delete_project_policy_override',
+      requiredScope: 'policy:write',
+      summary: `Cleared per-project override for "${existing.projectTitle || projectId}" (reverted to global defaults)`,
+      targetType: 'project_policy_override',
+      targetId: projectId,
+      beforeSnapshot,
+      afterSnapshot: { existed: false, projectId },
+    });
+  }
+
+  return { deleted: true, receipt };
+}
+
+// ---------------------------------------------------------------------------
+// 3. Delegation Receipts & Atomic 1-Click Undo
+// ---------------------------------------------------------------------------
+
+function formatReceipt(
+  r: {
+    id: string;
+    actorId: string;
+    actorName: string;
+    toolName: string;
+    requiredScope: string;
+    summary: string;
+    targetType: string;
+    targetId: string;
+    beforeSnapshotJson: string;
+    afterSnapshotJson: string;
+    undoneAt: Date | null;
+    undoneBy: string | null;
+    createdAt: Date;
+  },
+  oneTimeAccessToken?: string | null
+): DelegationReceiptRecord {
+  return {
+    id: r.id,
+    actorId: r.actorId,
+    actorName: r.actorName,
+    toolName: r.toolName,
+    requiredScope: r.requiredScope,
+    summary: r.summary,
+    targetType: r.targetType as DelegationReceiptRecord['targetType'],
+    targetId: r.targetId,
+    beforeSnapshot: safeJsonParse<Record<string, unknown>>(r.beforeSnapshotJson, {}),
+    afterSnapshot: safeJsonParse<Record<string, unknown>>(r.afterSnapshotJson, {}),
+    undoneAt: r.undoneAt ? r.undoneAt.toISOString() : null,
+    undoneBy: r.undoneBy,
+    createdAt: r.createdAt.toISOString(),
+    ...(oneTimeAccessToken ? { oneTimeAccessToken } : {}),
+  };
+}
+
+export async function createDelegationReceipt(
+  prisma: PrismaClient,
+  input: {
+    actorId: string;
+    actorName: string;
+    toolName: string;
+    requiredScope: string;
+    summary: string;
+    targetType: DelegationReceiptRecord['targetType'];
+    targetId: string;
+    beforeSnapshot: Record<string, unknown>;
+    afterSnapshot: Record<string, unknown>;
+    oneTimeAccessToken?: string | null;
+  }
+): Promise<DelegationReceiptRecord> {
+  const row = await prisma.delegationReceipt.create({
+    data: {
+      workspaceId: 'default',
+      actorId: input.actorId,
+      actorName: input.actorName,
+      toolName: input.toolName,
+      requiredScope: input.requiredScope,
+      summary: input.summary.slice(0, 400),
+      targetType: input.targetType,
+      targetId: input.targetId,
+      beforeSnapshotJson: JSON.stringify(input.beforeSnapshot),
+      afterSnapshotJson: JSON.stringify(input.afterSnapshot),
+    },
+  });
+  return formatReceipt(row, input.oneTimeAccessToken);
+}
+
+export async function listDelegationReceipts(
+  prisma: PrismaClient,
+  limit = 40
+): Promise<DelegationReceiptRecord[]> {
+  const rows = await prisma.delegationReceipt.findMany({
+    where: { workspaceId: 'default' },
+    orderBy: { createdAt: 'desc' },
+    take: Math.max(1, Math.min(100, limit)),
+  });
+  return rows.map((r) => formatReceipt(r));
+}
+
+export async function undoDelegationReceipt(
+  prisma: PrismaClient,
+  receiptId: string,
+  undoneBy = 'workspace-owner',
+  onBoardEvent?: (payload: Record<string, unknown>) => void
+): Promise<
+  | { ok: true; receipt: DelegationReceiptRecord; restoredSummary: string }
+  | { ok: false; statusCode: number; error: string }
+> {
+  const row = await prisma.delegationReceipt.findUnique({ where: { id: receiptId } });
+  if (!row) {
+    return { ok: false, statusCode: 404, error: `Delegation receipt '${receiptId}' not found.` };
+  }
+  if (row.undoneAt) {
+    return { ok: false, statusCode: 409, error: 'This delegation change has already been undone.' };
+  }
+
+  const before = safeJsonParse<Record<string, unknown>>(row.beforeSnapshotJson, {});
+  const after = safeJsonParse<Record<string, unknown>>(row.afterSnapshotJson, {});
+  let restoredSummary = '';
+
+  switch (row.targetType) {
+    case 'policy_update': {
+      const priorCompaction = before.compaction as Record<string, unknown> | undefined;
+      const priorClerk = before.clerk as Record<string, unknown> | undefined;
+      if (priorCompaction) {
+        await updateCompactionPolicy(
+          prisma,
+          {
+            autoEnabled: Boolean(priorCompaction.autoEnabled),
+            maxPageChars: Number(priorCompaction.maxPageChars),
+            targetDigestChars: Number(priorCompaction.targetDigestChars),
+            staleDays: Number(priorCompaction.staleDays),
+            editCooldownMinutes: Number(priorCompaction.editCooldownMinutes),
+            autoArchiveFinished: Boolean(priorCompaction.autoArchiveFinished),
+            sweepCompletedTodos: Boolean(priorCompaction.sweepCompletedTodos),
+            sweepIntervalMinutes: Number(priorCompaction.sweepIntervalMinutes),
+            finishedKeywords: Array.isArray(priorCompaction.finishedKeywords)
+              ? (priorCompaction.finishedKeywords as string[])
+              : undefined,
+          },
+          'default'
+        );
+      }
+      if (priorClerk) {
+        await updateClerkPolicy(prisma, {
+          enabled: Boolean(priorClerk.enabled),
+          activeCap: Number(priorClerk.activeCap),
+          maxDetailsChars: Number(priorClerk.maxDetailsChars),
+          retirementWaitHours: Number(priorClerk.retirementWaitHours),
+          editCooldownMinutes: Number(priorClerk.editCooldownMinutes),
+          maxCommentsBeforeRotation: Number(priorClerk.maxCommentsBeforeRotation),
+          maxArchivesPerRun: Number(priorClerk.maxArchivesPerRun),
+          ownerPageStateMaxChars: Number(priorClerk.ownerPageStateMaxChars),
+          ownerPageBodyMaxChars: Number(priorClerk.ownerPageBodyMaxChars),
+          queueMaxChars: Number(priorClerk.queueMaxChars),
+          requireApprovalForRetirement: Boolean(priorClerk.requireApprovalForRetirement),
+          protectedPatterns: Array.isArray(priorClerk.protectedPatterns)
+            ? (priorClerk.protectedPatterns as string[])
+            : undefined,
+        });
+      }
+      restoredSummary = 'Restored prior global Compactor & Board Clerk policy settings.';
+      break;
+    }
+
+    case 'project_policy_override': {
+      const existed = Boolean(before.existed);
+      if (!existed) {
+        await prisma.projectPolicyOverride
+          .delete({ where: { projectId: row.targetId } })
+          .catch(() => null);
+        restoredSummary = `Removed per-project policy override for '${row.targetId}'.`;
+      } else {
+        const priorData = {
+          projectTitle: String(before.projectTitle || row.targetId),
+          autoEnabled: (before.autoEnabled as boolean | null | undefined) ?? null,
+          maxPageChars: (before.maxPageChars as number | null | undefined) ?? null,
+          targetDigestChars: (before.targetDigestChars as number | null | undefined) ?? null,
+          staleDays: (before.staleDays as number | null | undefined) ?? null,
+          editCooldownMinutes: (before.editCooldownMinutes as number | null | undefined) ?? null,
+          retirementWaitHours: (before.retirementWaitHours as number | null | undefined) ?? null,
+          activeCap: (before.activeCap as number | null | undefined) ?? null,
+          maxDetailsChars: (before.maxDetailsChars as number | null | undefined) ?? null,
+          ownerPageStateMaxChars: (before.ownerPageStateMaxChars as number | null | undefined) ?? null,
+          ownerPageBodyMaxChars: (before.ownerPageBodyMaxChars as number | null | undefined) ?? null,
+          queueMaxChars: (before.queueMaxChars as number | null | undefined) ?? null,
+          requireApprovalForRetirement:
+            (before.requireApprovalForRetirement as boolean | null | undefined) ?? null,
+          protectedPatternsJson: (before.protectedPatternsJson as string | null | undefined) ?? null,
+        };
+        const existsNow = await prisma.projectPolicyOverride.findUnique({
+          where: { projectId: row.targetId },
+        });
+        if (existsNow) {
+          await prisma.projectPolicyOverride.update({
+            where: { projectId: row.targetId },
+            data: priorData,
+          });
+        } else {
+          await prisma.projectPolicyOverride.create({
+            data: { workspaceId: 'default', projectId: row.targetId, ...priorData },
+          });
+        }
+        restoredSummary = `Restored prior per-project override for '${priorData.projectTitle}'.`;
+      }
+      break;
+    }
+
+    case 'key_create': {
+      const client = await prisma.oAuthClient.findUnique({ where: { id: row.targetId } });
+      if (client && client.clientId !== IN_APP_COPILOT_CLIENT_ID) {
+        await prisma.oAuthToken.updateMany({
+          where: { clientId: client.clientId },
+          data: { revoked: true },
+        });
+        await prisma.oAuthClient.delete({ where: { id: client.id } }).catch(() => null);
+      }
+      restoredSummary = `Revoked and removed created MCP key '${String(after.name || row.targetId)}'.`;
+      break;
+    }
+
+    case 'key_update': {
+      const existing = await prisma.oAuthClient.findUnique({ where: { id: row.targetId } });
+      if (!existing) {
+        return { ok: false, statusCode: 404, error: 'Target MCP key no longer exists.' };
+      }
+      const priorScopes = Array.isArray(before.scopes) ? (before.scopes as string[]) : [];
+      await prisma.oAuthClient.update({
+        where: { id: existing.id },
+        data: {
+          enabled: typeof before.enabled === 'boolean' ? before.enabled : existing.enabled,
+          scopes: JSON.stringify(priorScopes),
+          allowedPageIds: JSON.stringify(
+            Array.isArray(before.allowedPageIds) ? before.allowedPageIds : ['*']
+          ),
+          allowedChannelsJson: JSON.stringify(
+            Array.isArray(before.allowedChannels) ? before.allowedChannels : ['*']
+          ),
+          maxWritesPerHour:
+            typeof before.maxWritesPerHour === 'number'
+              ? before.maxWritesPerHour
+              : existing.maxWritesPerHour,
+          requireApprovalForDestructive:
+            typeof before.requireApprovalForDestructive === 'boolean'
+              ? before.requireApprovalForDestructive
+              : existing.requireApprovalForDestructive,
+        },
+      });
+      await prisma.oAuthToken.updateMany({
+        where: { clientId: existing.clientId, revoked: false },
+        data: { scopes: JSON.stringify(priorScopes) },
+      });
+      restoredSummary = `Restored prior permissions for '${existing.name}'.`;
+      break;
+    }
+
+    case 'thread_create': {
+      await prisma.agentThread.delete({ where: { id: row.targetId } }).catch(() => null);
+      onBoardEvent?.({ type: 'thread_deleted', threadId: row.targetId });
+      restoredSummary = `Deleted newly created Agent Board thread '${String(after.title || row.targetId)}'.`;
+      break;
+    }
+
+    case 'thread_update': {
+      const existing = await prisma.agentThread.findUnique({ where: { id: row.targetId } });
+      if (!existing) {
+        return { ok: false, statusCode: 404, error: 'Target Agent Board thread no longer exists.' };
+      }
+      await prisma.agentThread.update({
+        where: { id: existing.id },
+        data: {
+          title: typeof before.title === 'string' ? before.title : existing.title,
+          status: typeof before.status === 'string' ? before.status : existing.status,
+          priority: typeof before.priority === 'string' ? before.priority : existing.priority,
+          toAgent: typeof before.toAgent === 'string' ? before.toAgent : existing.toAgent,
+          claimedBy: before.claimedBy !== undefined ? (before.claimedBy as string | null) : existing.claimedBy,
+          awaitingActor:
+            typeof before.awaitingActor === 'string' ? before.awaitingActor : existing.awaitingActor,
+          verdict: typeof before.verdict === 'string' ? before.verdict : existing.verdict,
+          summary: before.summary !== undefined ? (before.summary as string | null) : existing.summary,
+          isProtected:
+            typeof before.isProtected === 'boolean' ? before.isProtected : existing.isProtected,
+          lastCommitSha:
+            before.lastCommitSha !== undefined
+              ? (before.lastCommitSha as string | null)
+              : existing.lastCommitSha,
+          archivedAt:
+            before.archivedAt === null
+              ? null
+              : typeof before.archivedAt === 'string'
+                ? new Date(before.archivedAt)
+                : existing.archivedAt,
+        },
+      });
+      onBoardEvent?.({ type: 'thread_updated', threadId: existing.id });
+      restoredSummary = `Restored prior state of Agent Board thread '${existing.title}'.`;
+      break;
+    }
+
+    case 'clerk_retire_batch': {
+      const threads = Array.isArray(before.threads)
+        ? (before.threads as Array<{ id: string; archivedAt: string | null; status: string }>)
+        : [];
+      for (const t of threads) {
+        await prisma.agentThread
+          .update({
+            where: { id: t.id },
+            data: {
+              archivedAt: t.archivedAt ? new Date(t.archivedAt) : null,
+              status: t.status || 'resolved',
+            },
+          })
+          .catch(() => null);
+      }
+      onBoardEvent?.({ type: 'clerk_batch_undone', threadIds: threads.map((t) => t.id) });
+      restoredSummary = `Unarchived ${threads.length} retired thread(s) back onto the Agent Board.`;
+      break;
+    }
+
+    case 'page_compact': {
+      const archiveId = typeof after.archiveId === 'string' ? after.archiveId : '';
+      if (!archiveId) {
+        return { ok: false, statusCode: 400, error: 'Missing Cold Archive ID to undo compaction.' };
+      }
+      const restored = await restoreColdArchiveSnapshotAtomic(
+        prisma,
+        { archiveId, actorName: undoneBy },
+        onBoardEvent
+      );
+      if (!restored.ok) {
+        return { ok: false, statusCode: restored.status, error: restored.error };
+      }
+      restoredSummary = `Restored compacted page from Cold Archive snapshot ${archiveId}.`;
+      break;
+    }
+
+    default:
+      return { ok: false, statusCode: 400, error: `Undo is not supported for '${row.targetType}'.` };
+  }
+
+  const updated = await prisma.delegationReceipt.update({
+    where: { id: receiptId },
+    data: { undoneAt: new Date(), undoneBy },
+  });
+
+  return { ok: true, receipt: formatReceipt(updated), restoredSummary };
+}
+
+// ---------------------------------------------------------------------------
+// 4. Unified Delegated Tool Executor (Shared by In-App Model & External MCP Keys)
+// ---------------------------------------------------------------------------
+
+export async function executeDelegatedTool(
+  prisma: PrismaClient,
+  input: {
+    actor: DelegationActorContext;
+    toolName: string;
+    args: Record<string, unknown>;
+    onBoardEvent?: (payload: Record<string, unknown>) => void;
+  }
+): Promise<DelegatedToolResult> {
+  const { actor, toolName, args, onBoardEvent } = input;
+
+  if (!actor.enabled) {
+    return {
+      ok: false,
+      statusCode: 403,
+      summary: `${actor.name} is currently paused in the Permission Matrix.`,
+      error: `${actor.name} is disabled. Re-enable it in the Unified Permission Matrix.`,
+    };
+  }
+
+  const requiredScope = getRequiredCapabilityForTool(toolName, args);
+  if (requiredScope && !actor.isDirectHumanAdmin && !hasCapability(actor.scopes, requiredScope)) {
+    return {
+      ok: false,
+      statusCode: 403,
+      requiredScope,
+      summary: `Blocked ${toolName}: missing '${requiredScope}' permission.`,
+      error: `Forbidden: '${actor.name}' lacks the '${requiredScope}' capability for ${toolName}. Enable '${requiredScope}' in the Unified Permission Matrix.`,
+    };
+  }
+
+  // ---- System 1: Compactor & Board Clerk ----
+  if (toolName === 'get_workspace_policies') {
+    const [compaction, clerk, projectOverrides] = await Promise.all([
+      getOrCreateCompactionPolicy(prisma, 'default'),
+      getClerkPolicy(prisma),
+      listProjectPolicyOverrides(prisma),
+    ]);
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'policy:read',
+      summary: `Loaded global Compactor & Board Clerk policies plus ${projectOverrides.length} per-project override(s).`,
+      data: { compaction, clerk, projectOverrides },
+    };
+  }
+
+  if (toolName === 'update_workspace_policy') {
+    const [beforeCompaction, beforeClerk] = await Promise.all([
+      getOrCreateCompactionPolicy(prisma, 'default'),
+      getClerkPolicy(prisma),
+    ]);
+
+    const compactionPatch: Record<string, unknown> = {};
+    const clerkPatch: Record<string, unknown> = {};
+
+    const num = (k: string, min: number, max: number) => {
+      const v = args[k];
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        return Math.max(min, Math.min(max, Math.round(v)));
+      }
+      return undefined;
+    };
+
+    if (typeof args.autoEnabled === 'boolean') compactionPatch.autoEnabled = args.autoEnabled;
+    if (num('maxPageChars', 1500, 250000) !== undefined)
+      compactionPatch.maxPageChars = num('maxPageChars', 1500, 250000);
+    if (num('targetDigestChars', 400, 4000) !== undefined)
+      compactionPatch.targetDigestChars = num('targetDigestChars', 400, 4000);
+    if (num('staleDays', 1, 365) !== undefined) compactionPatch.staleDays = num('staleDays', 1, 365);
+    if (num('editCooldownMinutes', 5, 240) !== undefined) {
+      const v = num('editCooldownMinutes', 5, 240)!;
+      compactionPatch.editCooldownMinutes = v;
+      clerkPatch.editCooldownMinutes = v;
+    }
+    if (typeof args.autoArchiveFinished === 'boolean')
+      compactionPatch.autoArchiveFinished = args.autoArchiveFinished;
+    if (typeof args.sweepCompletedTodos === 'boolean')
+      compactionPatch.sweepCompletedTodos = args.sweepCompletedTodos;
+    if (num('sweepIntervalMinutes', 5, 1440) !== undefined)
+      compactionPatch.sweepIntervalMinutes = num('sweepIntervalMinutes', 5, 1440);
+    if (Array.isArray(args.finishedKeywords)) {
+      compactionPatch.finishedKeywords = args.finishedKeywords
+        .map((x) => String(x).trim())
+        .filter(Boolean)
+        .slice(0, 30);
+    }
+
+    if (typeof args.clerkEnabled === 'boolean') clerkPatch.enabled = args.clerkEnabled;
+    if (num('activeCap', 1, 200) !== undefined) clerkPatch.activeCap = num('activeCap', 1, 200);
+    if (num('maxDetailsChars', 100, 2000) !== undefined)
+      clerkPatch.maxDetailsChars = num('maxDetailsChars', 100, 2000);
+    if (num('retirementWaitHours', 1, 168) !== undefined)
+      clerkPatch.retirementWaitHours = num('retirementWaitHours', 1, 168);
+    if (num('maxCommentsBeforeRotation', 5, 200) !== undefined)
+      clerkPatch.maxCommentsBeforeRotation = num('maxCommentsBeforeRotation', 5, 200);
+    if (num('maxArchivesPerRun', 1, 25) !== undefined)
+      clerkPatch.maxArchivesPerRun = num('maxArchivesPerRun', 1, 25);
+    if (num('ownerPageStateMaxChars', 300, 10000) !== undefined)
+      clerkPatch.ownerPageStateMaxChars = num('ownerPageStateMaxChars', 300, 10000);
+    if (num('ownerPageBodyMaxChars', 5000, 200000) !== undefined)
+      clerkPatch.ownerPageBodyMaxChars = num('ownerPageBodyMaxChars', 5000, 200000);
+    if (num('queueMaxChars', 1000, 50000) !== undefined)
+      clerkPatch.queueMaxChars = num('queueMaxChars', 1000, 50000);
+    if (typeof args.requireApprovalForRetirement === 'boolean')
+      clerkPatch.requireApprovalForRetirement = args.requireApprovalForRetirement;
+    if (Array.isArray(args.protectedPatterns)) {
+      clerkPatch.protectedPatterns = args.protectedPatterns
+        .map((x) => String(x).trim())
+        .filter(Boolean)
+        .slice(0, 50);
+    }
+
+    const changedKeys = [...Object.keys(compactionPatch), ...Object.keys(clerkPatch)];
+    if (changedKeys.length === 0) {
+      return {
+        ok: false,
+        statusCode: 400,
+        requiredScope: 'policy:write',
+        summary: 'No valid policy fields were provided.',
+        error: 'Provide at least one policy parameter to update.',
+      };
+    }
+
+    const afterCompaction =
+      Object.keys(compactionPatch).length > 0
+        ? await updateCompactionPolicy(prisma, compactionPatch, 'default')
+        : beforeCompaction;
+    const afterClerk =
+      Object.keys(clerkPatch).length > 0
+        ? await updateClerkPolicy(prisma, clerkPatch)
+        : beforeClerk;
+
+    const changeParts: string[] = [];
+    for (const k of Array.from(new Set(changedKeys))) {
+      const nextVal =
+        k in clerkPatch ? (clerkPatch as Record<string, unknown>)[k] : compactionPatch[k];
+      changeParts.push(`${k}=${JSON.stringify(nextVal)}`);
+    }
+
+    const receipt = await createDelegationReceipt(prisma, {
+      actorId: actor.clientId,
+      actorName: actor.name,
+      toolName,
+      requiredScope: 'policy:write',
+      summary: `Updated global workspace policy: ${changeParts.join(', ')}`,
+      targetType: 'policy_update',
+      targetId: 'default',
+      beforeSnapshot: { compaction: beforeCompaction, clerk: beforeClerk },
+      afterSnapshot: { compaction: afterCompaction, clerk: afterClerk },
+    });
+
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'policy:write',
+      summary: receipt.summary,
+      data: { compaction: afterCompaction, clerk: afterClerk },
+      receipt,
+    };
+  }
+
+  if (toolName === 'run_board_clerk') {
+    const mode = String(args.mode || 'dry_run') === 'execute' ? 'execute' : 'dry_run';
+    const run = await runBoardClerk(prisma, {
+      mode,
+      triggeredBy: actor.name,
+      onBoardEvent,
+    });
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: mode === 'execute' ? 'clerk:run' : 'clerk:read',
+      summary: run.summaryLine,
+      data: { run },
+    };
+  }
+
+  if (toolName === 'approve_clerk_retirement_batch') {
+    const threadIds = Array.isArray(args.threadIds)
+      ? args.threadIds.map((x) => String(x).trim()).filter(Boolean).slice(0, 25)
+      : [];
+    if (threadIds.length === 0) {
+      return {
+        ok: false,
+        statusCode: 400,
+        requiredScope: 'clerk:approve',
+        summary: 'threadIds is required.',
+        error: 'Provide at least one eligible threadId to retire.',
+      };
+    }
+
+    const priorThreads = await prisma.agentThread.findMany({
+      where: { id: { in: threadIds } },
+      select: { id: true, title: true, status: true, archivedAt: true },
+    });
+
+    const result = await approveRetirementBatch(prisma, {
+      threadIds,
+      approvedBy: actor.name,
+      onBoardEvent,
+    });
+
+    const retiredIds = new Set(result.retired.map((r) => r.threadId));
+    let receipt: DelegationReceiptRecord | undefined;
+    if (result.retired.length > 0) {
+      receipt = await createDelegationReceipt(prisma, {
+        actorId: actor.clientId,
+        actorName: actor.name,
+        toolName,
+        requiredScope: 'clerk:approve',
+        summary: `Retired ${result.retired.length} verified thread(s) into Cold Archive (${result.skipped.length} skipped)`,
+        targetType: 'clerk_retire_batch',
+        targetId: result.retired.map((r) => r.threadId).join(','),
+        beforeSnapshot: {
+          threads: priorThreads
+            .filter((t) => retiredIds.has(t.id))
+            .map((t) => ({
+              id: t.id,
+              title: t.title,
+              status: t.status,
+              archivedAt: t.archivedAt ? t.archivedAt.toISOString() : null,
+            })),
+        },
+        afterSnapshot: { retired: result.retired, skipped: result.skipped },
+      });
+    }
+
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'clerk:approve',
+      summary: `Board Clerk retirement batch: ${result.retired.length} retired, ${result.skipped.length} skipped.`,
+      data: { result },
+      receipt,
+    };
+  }
+
+  if (toolName === 'compact_page_to_digest') {
+    const pageId = String(args.pageId || '').trim();
+    if (!pageId) {
+      return {
+        ok: false,
+        statusCode: 400,
+        requiredScope: 'compactor:run',
+        summary: 'pageId is required.',
+        error: 'Provide pageId to compact.',
+      };
+    }
+    const compacted = await compactPageAtomic(
+      prisma,
+      {
+        pageId,
+        actorName: actor.name,
+        compactionMode:
+          args.compactionMode === 'strict_verbatim_state' || args.compactionMode === 'ai_digest'
+            ? args.compactionMode
+            : 'auto',
+        forceManual: true,
+        ignoreCooldown: Boolean(args.ignoreCooldown),
+      },
+      onBoardEvent
+    );
+    if (!compacted.ok) {
+      return {
+        ok: false,
+        statusCode: compacted.status,
+        requiredScope: 'compactor:run',
+        summary: compacted.error,
+        error: compacted.error,
+      };
+    }
+    const receipt = await createDelegationReceipt(prisma, {
+      actorId: actor.clientId,
+      actorName: actor.name,
+      toolName,
+      requiredScope: 'compactor:run',
+      summary: `Compacted "${compacted.title}" (${compacted.originalChars.toLocaleString()} -> ${compacted.digestChars.toLocaleString()} chars, archive ${compacted.archiveId})`,
+      targetType: 'page_compact',
+      targetId: pageId,
+      beforeSnapshot: { pageId, originalChars: compacted.originalChars },
+      afterSnapshot: {
+        pageId,
+        archiveId: compacted.archiveId,
+        digestChars: compacted.digestChars,
+      },
+    });
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'compactor:run',
+      summary: receipt.summary,
+      data: { compacted },
+      receipt,
+    };
+  }
+
+  if (toolName === 'restore_compacted_page') {
+    const archiveId = String(args.archiveId || '').trim();
+    if (!archiveId) {
+      return {
+        ok: false,
+        statusCode: 400,
+        requiredScope: 'compactor:restore',
+        summary: 'archiveId is required.',
+        error: 'Provide archiveId to restore.',
+      };
+    }
+    const restored = await restoreColdArchiveSnapshotAtomic(
+      prisma,
+      { archiveId, actorName: actor.name },
+      onBoardEvent
+    );
+    if (!restored.ok) {
+      return {
+        ok: false,
+        statusCode: restored.status,
+        requiredScope: 'compactor:restore',
+        summary: restored.error,
+        error: restored.error,
+      };
+    }
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'compactor:restore',
+      summary: `Restored page from Cold Archive ${archiveId}.`,
+      data: { restored },
+    };
+  }
+
+  // ---- System 2: Per-Project Rule Overrides ----
+  if (toolName === 'list_project_policy_overrides') {
+    const overrides = await listProjectPolicyOverrides(prisma);
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'policy:read',
+      summary: `Found ${overrides.length} per-project rule override(s).`,
+      data: { overrides },
+    };
+  }
+
+  if (toolName === 'upsert_project_policy_override') {
+    const projectId = String(args.projectId || '').trim();
+    if (!projectId) {
+      return {
+        ok: false,
+        statusCode: 400,
+        requiredScope: 'policy:write',
+        summary: 'projectId is required.',
+        error: 'Provide projectId (e.g. page_proj_... or project slug) for the per-project override.',
+      };
+    }
+    const patch: ProjectPolicyOverridePatch = {};
+    if (typeof args.projectTitle === 'string') patch.projectTitle = args.projectTitle;
+    if (typeof args.autoEnabled === 'boolean' || args.autoEnabled === null)
+      patch.autoEnabled = args.autoEnabled;
+    if (typeof args.maxPageChars === 'number' || args.maxPageChars === null)
+      patch.maxPageChars = args.maxPageChars === null ? null : Math.round(args.maxPageChars);
+    if (typeof args.targetDigestChars === 'number' || args.targetDigestChars === null)
+      patch.targetDigestChars =
+        args.targetDigestChars === null ? null : Math.round(args.targetDigestChars);
+    if (typeof args.staleDays === 'number' || args.staleDays === null)
+      patch.staleDays = args.staleDays === null ? null : Math.round(args.staleDays);
+    if (typeof args.editCooldownMinutes === 'number' || args.editCooldownMinutes === null)
+      patch.editCooldownMinutes =
+        args.editCooldownMinutes === null ? null : Math.round(args.editCooldownMinutes);
+    if (typeof args.retirementWaitHours === 'number' || args.retirementWaitHours === null)
+      patch.retirementWaitHours =
+        args.retirementWaitHours === null ? null : Math.round(args.retirementWaitHours);
+    if (typeof args.activeCap === 'number' || args.activeCap === null)
+      patch.activeCap = args.activeCap === null ? null : Math.round(args.activeCap);
+    if (typeof args.maxDetailsChars === 'number' || args.maxDetailsChars === null)
+      patch.maxDetailsChars =
+        args.maxDetailsChars === null ? null : Math.round(args.maxDetailsChars);
+    if (typeof args.ownerPageStateMaxChars === 'number' || args.ownerPageStateMaxChars === null)
+      patch.ownerPageStateMaxChars =
+        args.ownerPageStateMaxChars === null ? null : Math.round(args.ownerPageStateMaxChars);
+    if (typeof args.ownerPageBodyMaxChars === 'number' || args.ownerPageBodyMaxChars === null)
+      patch.ownerPageBodyMaxChars =
+        args.ownerPageBodyMaxChars === null ? null : Math.round(args.ownerPageBodyMaxChars);
+    if (typeof args.queueMaxChars === 'number' || args.queueMaxChars === null)
+      patch.queueMaxChars = args.queueMaxChars === null ? null : Math.round(args.queueMaxChars);
+    if (
+      typeof args.requireApprovalForRetirement === 'boolean' ||
+      args.requireApprovalForRetirement === null
+    ) {
+      patch.requireApprovalForRetirement = args.requireApprovalForRetirement;
+    }
+    if (Array.isArray(args.protectedPatterns)) {
+      patch.protectedPatterns = args.protectedPatterns
+        .map((x) => String(x).trim())
+        .filter(Boolean)
+        .slice(0, 50);
+    } else if (args.protectedPatterns === null) {
+      patch.protectedPatterns = null;
+    }
+
+    const { override, receipt } = await upsertProjectPolicyOverride(prisma, projectId, patch, {
+      id: actor.clientId,
+      name: actor.name,
+      recordReceipt: true,
+    });
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'policy:write',
+      summary: receipt?.summary || `Saved per-project rule override for ${override.projectTitle}.`,
+      data: { override },
+      receipt,
+    };
+  }
+
+  if (toolName === 'delete_project_policy_override') {
+    const projectId = String(args.projectId || '').trim();
+    if (!projectId) {
+      return {
+        ok: false,
+        statusCode: 400,
+        requiredScope: 'policy:write',
+        summary: 'projectId is required.',
+        error: 'Provide projectId to clear its per-project override.',
+      };
+    }
+    const { deleted, receipt } = await deleteProjectPolicyOverride(prisma, projectId, {
+      id: actor.clientId,
+      name: actor.name,
+      recordReceipt: true,
+    });
+    if (!deleted) {
+      return {
+        ok: false,
+        statusCode: 404,
+        requiredScope: 'policy:write',
+        summary: `No override existed for project '${projectId}'.`,
+        error: `No per-project override found for '${projectId}'.`,
+      };
+    }
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'policy:write',
+      summary: receipt?.summary || `Cleared override for '${projectId}'.`,
+      data: { deleted: true, projectId },
+      receipt,
+    };
+  }
+
+  // ---- System 3: MCP / API Keys & Scopes ----
+  if (toolName === 'list_mcp_clients') {
+    const actors = await listPermissionActors(prisma);
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'keys:read',
+      summary: `Listed ${actors.length} agent permission profile(s) (including Folio In-App Model).`,
+      data: { actors },
+    };
+  }
+
+  if (toolName === 'create_mcp_client_key') {
+    const name = String(args.name || '').trim().slice(0, 80);
+    if (name.length < 2) {
+      return {
+        ok: false,
+        statusCode: 400,
+        requiredScope: 'keys:write',
+        summary: 'Key name must be at least 2 characters.',
+        error: 'Provide a descriptive name (at least 2 characters) for the new MCP key.',
+      };
+    }
+
+    const allowedProviders = new Set(['gemini_antigravity', 'codex', 'chatgpt', 'claude', 'custom']);
+    const rawProvider = String(args.providerType || 'custom').toLowerCase();
+    const providerType = allowedProviders.has(rawProvider) ? rawProvider : 'custom';
+
+    let requestedCapabilities: string[] = [];
+    if (typeof args.presetId === 'string') {
+      const preset = AGENT_PERMISSION_PRESETS.find((p) => p.id === args.presetId);
+      if (preset) requestedCapabilities = [...preset.capabilities];
+    }
+    if (Array.isArray(args.scopes) && args.scopes.length > 0) {
+      requestedCapabilities = args.scopes.map((s) => String(s).trim()).filter(Boolean);
+    }
+    if (requestedCapabilities.length === 0) {
+      requestedCapabilities = ['pages:read', 'board:read'];
+    }
+
+    const normalizedScopes = normalizePersistedScopes(requestedCapabilities, {
+      includeMcpExecute: true,
+    });
+
+    const guard = assertNoPrivilegeEscalation({
+      callerClientId: actor.clientId,
+      callerScopes: actor.scopes,
+      callerIsDirectHumanAdmin: actor.isDirectHumanAdmin,
+      targetClientId: '__new_key__',
+      requestedScopes: normalizedScopes,
+    });
+    if (!guard.allowed) {
+      return {
+        ok: false,
+        statusCode: guard.statusCode,
+        requiredScope: 'keys:write',
+        summary: guard.reason || 'Privilege escalation blocked.',
+        error: guard.reason || 'Forbidden',
+      };
+    }
+
+    const clientId = `folio_${providerType}_${crypto.randomBytes(8).toString('hex')}`;
+    const clientSecret = generateSecureToken('fl_sec');
+    const allowedPageIds =
+      Array.isArray(args.allowedPageIds) && args.allowedPageIds.length > 0
+        ? args.allowedPageIds.map((x) => String(x).trim()).filter(Boolean)
+        : ['*'];
+    const allowedChannels =
+      Array.isArray(args.allowedChannels) && args.allowedChannels.length > 0
+        ? args.allowedChannels.map((x) => String(x).trim()).filter(Boolean)
+        : ['*'];
+    const maxWritesPerHour =
+      typeof args.maxWritesPerHour === 'number'
+        ? Math.max(1, Math.min(5000, Math.round(args.maxWritesPerHour)))
+        : 120;
+
+    const created = await prisma.oAuthClient.create({
+      data: {
+        name,
+        providerType,
+        clientId,
+        clientSecretHash: sha256Hex(clientSecret),
+        redirectUris: '[]',
+        scopes: JSON.stringify(normalizedScopes),
+        allowedPageIds: JSON.stringify(allowedPageIds),
+        allowedChannelsJson: JSON.stringify(allowedChannels),
+        maxWritesPerHour,
+        requireApprovalForDestructive:
+          typeof args.requireApprovalForDestructive === 'boolean'
+            ? args.requireApprovalForDestructive
+            : true,
+        enabled: true,
+      },
+    });
+
+    const accessToken = generateSecureToken('fl_live');
+    await prisma.oAuthToken.create({
+      data: {
+        clientId: created.clientId,
+        tokenHash: sha256Hex(accessToken),
+        tokenPrefix: accessToken.slice(0, 14),
+        scopes: JSON.stringify(normalizedScopes),
+        expiresAt: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000),
+      },
+    });
+
+    const effectiveCaps = resolveEffectiveCapabilities(normalizedScopes);
+    const receipt = await createDelegationReceipt(prisma, {
+      actorId: actor.clientId,
+      actorName: actor.name,
+      toolName,
+      requiredScope: 'keys:write',
+      summary: `Created MCP key "${created.name}" (${providerType}) with ${effectiveCaps.length} capability(ies), ${maxWritesPerHour}/hr limit`,
+      targetType: 'key_create',
+      targetId: created.id,
+      beforeSnapshot: { existed: false },
+      afterSnapshot: {
+        id: created.id,
+        clientId: created.clientId,
+        name: created.name,
+        providerType: created.providerType,
+        effectiveCapabilities: effectiveCaps,
+        allowedPageIds,
+        maxWritesPerHour,
+        tokenPrefix: accessToken.slice(0, 14),
+      },
+      oneTimeAccessToken: accessToken,
+    });
+
+    return {
+      ok: true,
+      statusCode: 201,
+      requiredScope: 'keys:write',
+      summary: receipt.summary,
+      data: {
+        client: formatPermissionActor({ ...created, tokens: [{ id: 'new' }] }),
+        oneTimeAccessToken: accessToken,
+        tokenPrefix: accessToken.slice(0, 14),
+      },
+      receipt,
+    };
+  }
+
+  if (toolName === 'update_mcp_client_permissions' || toolName === 'manage_mcp_client_permissions') {
+    const rawTarget = String(args.targetId || args.clientId || args.name || '').trim();
+    if (!rawTarget) {
+      return {
+        ok: false,
+        statusCode: 400,
+        requiredScope: 'keys:write',
+        summary: 'Target key id, clientId, or name is required.',
+        error: 'Provide targetId, clientId, or name of the MCP key to modify.',
+      };
+    }
+
+    // Resolve by id, clientId, or case-insensitive name match
+    let matched = await prisma.oAuthClient.findFirst({
+      where: { OR: [{ id: rawTarget }, { clientId: rawTarget }] },
+    });
+    if (!matched) {
+      const all = await prisma.oAuthClient.findMany();
+      const lower = rawTarget.toLowerCase();
+      matched =
+        all.find((c) => c.name.toLowerCase() === lower) ||
+        all.find((c) => c.name.toLowerCase().includes(lower)) ||
+        null;
+    }
+    if (!matched) {
+      return {
+        ok: false,
+        statusCode: 404,
+        requiredScope: 'keys:write',
+        summary: `MCP key '${rawTarget}' not found.`,
+        error: `No MCP key matching '${rawTarget}' was found.`,
+      };
+    }
+
+    const patch: UpdateActorPermissionsInput = {};
+    if (typeof args.enabled === 'boolean') patch.enabled = args.enabled;
+    if (typeof args.presetId === 'string') patch.presetId = args.presetId as PermissionPresetId;
+    if (Array.isArray(args.scopes)) {
+      patch.scopes = args.scopes.map((s) => String(s).trim()).filter(Boolean);
+    }
+    if (Array.isArray(args.allowedPageIds)) {
+      patch.allowedPageIds = args.allowedPageIds.map((s) => String(s).trim()).filter(Boolean);
+    }
+    if (Array.isArray(args.allowedChannels)) {
+      patch.allowedChannels = args.allowedChannels.map((s) => String(s).trim()).filter(Boolean);
+    }
+    if (typeof args.maxWritesPerHour === 'number') {
+      patch.maxWritesPerHour = args.maxWritesPerHour;
+    }
+    if (typeof args.requireApprovalForDestructive === 'boolean') {
+      patch.requireApprovalForDestructive = args.requireApprovalForDestructive;
+    }
+
+    const updated = await updateActorPermissions(prisma, matched.id, patch, actor);
+    if (!updated.ok) {
+      return {
+        ok: false,
+        statusCode: updated.statusCode,
+        requiredScope: 'keys:write',
+        summary: updated.error,
+        error: updated.error,
+      };
+    }
+
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'keys:write',
+      summary: updated.receipt?.summary || `Updated permissions for ${updated.actor.name}.`,
+      data: { actor: updated.actor },
+      receipt: updated.receipt,
+    };
+  }
+
+  if (toolName === 'revoke_mcp_client_tokens') {
+    const rawTarget = String(args.targetId || args.clientId || args.name || '').trim();
+    if (!rawTarget) {
+      return {
+        ok: false,
+        statusCode: 400,
+        requiredScope: 'keys:write',
+        summary: 'Target key id or clientId is required.',
+        error: 'Provide targetId or clientId to revoke.',
+      };
+    }
+    const matched = await prisma.oAuthClient.findFirst({
+      where: { OR: [{ id: rawTarget }, { clientId: rawTarget }] },
+    });
+    if (!matched) {
+      return {
+        ok: false,
+        statusCode: 404,
+        requiredScope: 'keys:write',
+        summary: `MCP key '${rawTarget}' not found.`,
+        error: `MCP key '${rawTarget}' not found.`,
+      };
+    }
+    const guard = assertNoPrivilegeEscalation({
+      callerClientId: actor.clientId,
+      callerScopes: actor.scopes,
+      callerIsDirectHumanAdmin: actor.isDirectHumanAdmin,
+      targetClientId: matched.clientId,
+      requestedScopes: [],
+    });
+    if (!guard.allowed) {
+      return {
+        ok: false,
+        statusCode: guard.statusCode,
+        requiredScope: 'keys:write',
+        summary: guard.reason || 'Forbidden',
+        error: guard.reason || 'Forbidden',
+      };
+    }
+
+    const revoked = await prisma.oAuthToken.updateMany({
+      where: { clientId: matched.clientId, revoked: false },
+      data: { revoked: true },
+    });
+    const res = await updateActorPermissions(prisma, matched.id, { enabled: false }, actor);
+    if (!res.ok) {
+      return {
+        ok: false,
+        statusCode: res.statusCode,
+        requiredScope: 'keys:write',
+        summary: res.error,
+        error: res.error,
+      };
+    }
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'keys:write',
+      summary: `Paused ${matched.name} and revoked ${revoked.count} active token(s).`,
+      data: { actor: res.actor, revokedTokens: revoked.count },
+      receipt: res.receipt,
+    };
+  }
+
+  // ---- System 4: Agent Board Threads, Claims, Handoffs & Verdicts ----
+  if (toolName === 'list_handoff_threads') {
+    const status = typeof args.status === 'string' && args.status ? args.status : undefined;
+    const includeArchived = Boolean(args.includeArchived);
+    const toAgent = typeof args.toAgent === 'string' && args.toAgent ? args.toAgent : undefined;
+    const threads = await prisma.agentThread.findMany({
+      where: {
+        ...(status ? { status } : {}),
+        ...(toAgent ? { toAgent } : {}),
+        ...(includeArchived ? {} : { archivedAt: null }),
+      },
+      include: {
+        channel: { select: { slug: true, name: true } },
+        _count: { select: { messages: true } },
+      },
+      orderBy: { updatedAt: 'desc' },
+      take: 40,
+    });
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'board:read',
+      summary: `Listed ${threads.length} Agent Board thread(s).`,
+      data: {
+        threads: threads.map((t) => ({
+          id: t.id,
+          title: t.title,
+          channelSlug: t.channel.slug,
+          status: t.status,
+          priority: t.priority,
+          fromAgent: t.fromAgent,
+          toAgent: t.toAgent,
+          claimedBy: t.claimedBy,
+          awaitingActor: t.awaitingActor,
+          verdict: t.verdict,
+          summary: t.summary,
+          isProtected: t.isProtected,
+          archivedAt: t.archivedAt ? t.archivedAt.toISOString() : null,
+          messageCount: t._count.messages,
+          updatedAt: t.updatedAt.toISOString(),
+        })),
+      },
+    };
+  }
+
+  if (toolName === 'create_handoff_thread') {
+    const title = String(args.title || '').trim().slice(0, 180);
+    if (!title) {
+      return {
+        ok: false,
+        statusCode: 400,
+        requiredScope: 'board:write',
+        summary: 'Thread title is required.',
+        error: 'Provide a title for the Agent Board thread.',
+      };
+    }
+
+    const channelSlug = String(args.channelSlug || 'handoffs').trim();
+    let channel = await prisma.agentChannel.findFirst({
+      where: { OR: [{ slug: channelSlug }, { id: channelSlug }] },
+    });
+    if (!channel) {
+      channel = await prisma.agentChannel.findFirst({ orderBy: { createdAt: 'asc' } });
+    }
+    if (!channel) {
+      channel = await prisma.agentChannel.create({
+        data: {
+          slug: 'handoffs',
+          name: 'Handoffs',
+          description: 'Multi-agent engineering handoffs',
+        },
+      });
+    }
+
+    const fromAgent = String(args.fromAgent || actor.name).slice(0, 80);
+    const toAgent = String(args.toAgent || 'Codex').slice(0, 80);
+    const awaitingActor = String(args.awaitingActor || toAgent).slice(0, 80);
+    const summary = typeof args.summary === 'string' ? args.summary.slice(0, 300) : null;
+    const priority = ['critical', 'high', 'medium', 'low'].includes(String(args.priority || ''))
+      ? String(args.priority)
+      : 'medium';
+    const kind = ['handoff', 'blocker', 'friction', 'issue', 'note'].includes(
+      String(args.kind || '')
+    )
+      ? String(args.kind)
+      : 'handoff';
+
+    const created = await prisma.agentThread.create({
+      data: {
+        channelId: channel.id,
+        title,
+        kind,
+        priority,
+        status: 'open',
+        fromAgent,
+        toAgent,
+        awaitingActor,
+        summary,
+        verdict: 'PENDING',
+        lastCommitSha: typeof args.lastCommitSha === 'string' ? args.lastCommitSha.slice(0, 64) : null,
+      },
+    });
+
+    if (typeof args.initialMessage === 'string' && args.initialMessage.trim()) {
+      await prisma.agentMessage.create({
+        data: {
+          threadId: created.id,
+          senderAgent: fromAgent,
+          senderProvider: actor.providerType === 'folio_copilot' ? 'custom' : actor.providerType,
+          messageType: 'handoff',
+          bodyMarkdown: args.initialMessage.trim().slice(0, 8000),
+        },
+      });
+    }
+
+    onBoardEvent?.({ type: 'thread_created', threadId: created.id, title: created.title });
+
+    const receipt = await createDelegationReceipt(prisma, {
+      actorId: actor.clientId,
+      actorName: actor.name,
+      toolName,
+      requiredScope: 'board:write',
+      summary: `Created Agent Board thread "${created.title}" (to: ${toAgent}, awaiting: ${awaitingActor})`,
+      targetType: 'thread_create',
+      targetId: created.id,
+      beforeSnapshot: { existed: false },
+      afterSnapshot: {
+        id: created.id,
+        title: created.title,
+        toAgent: created.toAgent,
+        awaitingActor: created.awaitingActor,
+        priority: created.priority,
+      },
+    });
+
+    return {
+      ok: true,
+      statusCode: 201,
+      requiredScope: 'board:write',
+      summary: receipt.summary,
+      data: { thread: created },
+      receipt,
+    };
+  }
+
+  if (toolName === 'update_handoff_thread' || toolName === 'claim_handoff_thread') {
+    const threadId = String(args.threadId || '').trim();
+    if (!threadId) {
+      return {
+        ok: false,
+        statusCode: 400,
+        requiredScope: 'board:write',
+        summary: 'threadId is required.',
+        error: 'Provide threadId to update.',
+      };
+    }
+
+    const existing = await prisma.agentThread.findUnique({ where: { id: threadId } });
+    if (!existing) {
+      return {
+        ok: false,
+        statusCode: 404,
+        requiredScope: 'board:write',
+        summary: `Agent Board thread '${threadId}' not found.`,
+        error: `Agent Board thread '${threadId}' not found.`,
+      };
+    }
+
+    const beforeSnapshot = {
+      title: existing.title,
+      status: existing.status,
+      priority: existing.priority,
+      toAgent: existing.toAgent,
+      claimedBy: existing.claimedBy,
+      awaitingActor: existing.awaitingActor,
+      verdict: existing.verdict,
+      summary: existing.summary,
+      isProtected: existing.isProtected,
+      lastCommitSha: existing.lastCommitSha,
+      archivedAt: existing.archivedAt ? existing.archivedAt.toISOString() : null,
+    };
+
+    const dataPatch: Record<string, unknown> = {};
+    if (toolName === 'claim_handoff_thread') {
+      const claimer = String(args.agentName || args.claimedBy || actor.name).slice(0, 80);
+      dataPatch.status = 'claimed';
+      dataPatch.claimedBy = claimer;
+      dataPatch.awaitingActor = claimer;
+    } else {
+      if (typeof args.title === 'string' && args.title.trim())
+        dataPatch.title = args.title.trim().slice(0, 180);
+      if (
+        typeof args.status === 'string' &&
+        ['open', 'claimed', 'blocked', 'resolved'].includes(args.status)
+      ) {
+        dataPatch.status = args.status;
+      }
+      if (
+        typeof args.priority === 'string' &&
+        ['critical', 'high', 'medium', 'low'].includes(args.priority)
+      ) {
+        dataPatch.priority = args.priority;
+      }
+      if (typeof args.toAgent === 'string' && args.toAgent.trim())
+        dataPatch.toAgent = args.toAgent.trim().slice(0, 80);
+      if (typeof args.claimedBy === 'string' || args.claimedBy === null)
+        dataPatch.claimedBy = args.claimedBy ? args.claimedBy.slice(0, 80) : null;
+      if (typeof args.awaitingActor === 'string' && args.awaitingActor.trim())
+        dataPatch.awaitingActor = args.awaitingActor.trim().slice(0, 80);
+      if (
+        typeof args.verdict === 'string' &&
+        ['PENDING', 'VERIFIED', 'WITHDRAWN', 'SUPERSEDED'].includes(args.verdict)
+      ) {
+        dataPatch.verdict = args.verdict;
+      }
+      if (typeof args.summary === 'string') dataPatch.summary = args.summary.slice(0, 300);
+      if (typeof args.lastCommitSha === 'string')
+        dataPatch.lastCommitSha = args.lastCommitSha.slice(0, 64);
+      if (typeof args.isProtected === 'boolean') dataPatch.isProtected = args.isProtected;
+    }
+
+    const updated = await prisma.agentThread.update({
+      where: { id: existing.id },
+      data: dataPatch,
+    });
+    onBoardEvent?.({ type: 'thread_updated', threadId: updated.id });
+
+    const receipt = await createDelegationReceipt(prisma, {
+      actorId: actor.clientId,
+      actorName: actor.name,
+      toolName,
+      requiredScope: 'board:write',
+      summary:
+        toolName === 'claim_handoff_thread'
+          ? `Claimed "${updated.title}" for ${updated.claimedBy}`
+          : `Updated thread "${updated.title}" (${Object.keys(dataPatch).join(', ')})`,
+      targetType: 'thread_update',
+      targetId: updated.id,
+      beforeSnapshot,
+      afterSnapshot: {
+        title: updated.title,
+        status: updated.status,
+        priority: updated.priority,
+        toAgent: updated.toAgent,
+        claimedBy: updated.claimedBy,
+        awaitingActor: updated.awaitingActor,
+        verdict: updated.verdict,
+        summary: updated.summary,
+        isProtected: updated.isProtected,
+        lastCommitSha: updated.lastCommitSha,
+      },
+    });
+
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'board:write',
+      summary: receipt.summary,
+      data: { thread: updated },
+      receipt,
+    };
+  }
+
+  if (toolName === 'post_agent_message') {
+    const threadId = String(args.threadId || '').trim();
+    const bodyMarkdown = String(args.bodyMarkdown || '').trim();
+    if (!threadId || !bodyMarkdown) {
+      return {
+        ok: false,
+        statusCode: 400,
+        requiredScope: 'board:write',
+        summary: 'threadId and bodyMarkdown are required.',
+        error: 'Provide threadId and bodyMarkdown to post a message.',
+      };
+    }
+    const existing = await prisma.agentThread.findUnique({ where: { id: threadId } });
+    if (!existing) {
+      return {
+        ok: false,
+        statusCode: 404,
+        requiredScope: 'board:write',
+        summary: `Thread '${threadId}' not found.`,
+        error: `Thread '${threadId}' not found.`,
+      };
+    }
+    const messageType = ['handoff', 'blocker', 'friction', 'patch_diff', 'resolution', 'comment'].includes(
+      String(args.messageType || '')
+    )
+      ? String(args.messageType)
+      : 'comment';
+    const msg = await prisma.agentMessage.create({
+      data: {
+        threadId,
+        senderAgent: String(args.senderAgent || actor.name).slice(0, 80),
+        senderProvider: actor.providerType === 'folio_copilot' ? 'custom' : actor.providerType,
+        messageType,
+        bodyMarkdown: bodyMarkdown.slice(0, 8000),
+      },
+    });
+    await prisma.agentThread.update({
+      where: { id: threadId },
+      data: { updatedAt: new Date() },
+    });
+    onBoardEvent?.({ type: 'message_posted', threadId, messageId: msg.id });
+    return {
+      ok: true,
+      statusCode: 201,
+      requiredScope: 'board:write',
+      summary: `Posted ${messageType} message on "${existing.title}".`,
+      data: { message: msg },
+    };
+  }
+
+  return {
+    ok: false,
+    statusCode: 404,
+    summary: `Unknown delegation tool '${toolName}'.`,
+    error: `Unknown tool '${toolName}'.`,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 5. In-App Delegation Copilot (Gemini 4 Hydrogen + Server-Side Tool Calling)
+// ---------------------------------------------------------------------------
+
+const DELEGATION_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
+  {
+    name: 'get_workspace_policies',
+    description:
+      'Read current global Compactor & Board Clerk policy settings plus all per-project policy overrides.',
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: 'update_workspace_policy',
+    description:
+      'Update global Compactor or Board Clerk rules (e.g. retirementWaitHours, activeCap, editCooldownMinutes, maxDetailsChars, maxPageChars, ownerPageStateMaxChars, ownerPageBodyMaxChars, queueMaxChars, requireApprovalForRetirement, protectedPatterns).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        autoEnabled: { type: Type.BOOLEAN },
+        maxPageChars: { type: Type.NUMBER },
+        targetDigestChars: { type: Type.NUMBER },
+        staleDays: { type: Type.NUMBER },
+        editCooldownMinutes: { type: Type.NUMBER },
+        clerkEnabled: { type: Type.BOOLEAN },
+        activeCap: { type: Type.NUMBER },
+        maxDetailsChars: { type: Type.NUMBER },
+        retirementWaitHours: { type: Type.NUMBER },
+        maxCommentsBeforeRotation: { type: Type.NUMBER },
+        ownerPageStateMaxChars: { type: Type.NUMBER },
+        ownerPageBodyMaxChars: { type: Type.NUMBER },
+        queueMaxChars: { type: Type.NUMBER },
+        requireApprovalForRetirement: { type: Type.BOOLEAN },
+        protectedPatterns: { type: Type.ARRAY, items: { type: Type.STRING } },
+      },
+    },
+  },
+  {
+    name: 'list_project_policy_overrides',
+    description: 'List all per-project rule overrides layered over global workspace defaults.',
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: 'upsert_project_policy_override',
+    description:
+      'Create or update per-project rule overrides for a specific project (only specify fields to override; omit inherited fields).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        projectId: { type: Type.STRING, description: 'Project page ID or project slug (e.g. x4_AiLive or page_proj_...)' },
+        projectTitle: { type: Type.STRING, description: 'Human-readable project name' },
+        autoEnabled: { type: Type.BOOLEAN },
+        maxPageChars: { type: Type.NUMBER },
+        targetDigestChars: { type: Type.NUMBER },
+        staleDays: { type: Type.NUMBER },
+        editCooldownMinutes: { type: Type.NUMBER },
+        retirementWaitHours: { type: Type.NUMBER },
+        activeCap: { type: Type.NUMBER },
+        maxDetailsChars: { type: Type.NUMBER },
+        ownerPageStateMaxChars: { type: Type.NUMBER },
+        ownerPageBodyMaxChars: { type: Type.NUMBER },
+        queueMaxChars: { type: Type.NUMBER },
+        requireApprovalForRetirement: { type: Type.BOOLEAN },
+        protectedPatterns: { type: Type.ARRAY, items: { type: Type.STRING } },
+      },
+      required: ['projectId'],
+    },
+  },
+  {
+    name: 'delete_project_policy_override',
+    description: 'Delete a per-project rule override so the project inherits global defaults again.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        projectId: { type: Type.STRING },
+      },
+      required: ['projectId'],
+    },
+  },
+  {
+    name: 'run_board_clerk',
+    description:
+      'Run the deterministic Board Clerk in dry_run (preview) or execute (trim >300 char Details, flag >30 comment rows, stage 6h retirement batch).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        mode: { type: Type.STRING, description: 'dry_run or execute' },
+      },
+    },
+  },
+  {
+    name: 'approve_clerk_retirement_batch',
+    description:
+      'Approve and retire verified Agent Board threads that passed the 6-hour wait and 30-minute cooldown into the SHA-256 Cold Archive.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        threadIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+      },
+      required: ['threadIds'],
+    },
+  },
+  {
+    name: 'compact_page_to_digest',
+    description:
+      'Compact a specific Folio page into the Cold Archive Vault (preserves STATE verbatim on owner pages, digests regular notes).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        pageId: { type: Type.STRING },
+        compactionMode: { type: Type.STRING, description: 'auto, strict_verbatim_state, or ai_digest' },
+        ignoreCooldown: { type: Type.BOOLEAN },
+      },
+      required: ['pageId'],
+    },
+  },
+  {
+    name: 'restore_compacted_page',
+    description: 'Restore a compacted page back to its SHA-256-verified verbatim original by archiveId.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        archiveId: { type: Type.STRING },
+      },
+      required: ['archiveId'],
+    },
+  },
+  {
+    name: 'list_mcp_clients',
+    description:
+      'List Folio In-App Model and all external MCP/API keys with their granular read/write capabilities and rate limits.',
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: 'create_mcp_client_key',
+    description:
+      'Create a new scoped external MCP/API key for Claude, Codex, Gemini, ChatGPT, or custom agent. Returns a one-time Bearer token in the receipt.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        name: { type: Type.STRING, description: 'Key display name, e.g. Codex Read-Only Reviewer' },
+        providerType: {
+          type: Type.STRING,
+          description: 'claude, codex, gemini_antigravity, chatgpt, or custom',
+        },
+        presetId: {
+          type: Type.STRING,
+          description: 'Optional preset: read_only, builder, board_clerk, full_delegate',
+        },
+        scopes: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description:
+            'Explicit granular capabilities: pages:read, pages:write, board:read, board:write, compactor:read, compactor:run, compactor:restore, clerk:read, clerk:run, clerk:approve, policy:read, policy:write, keys:read, keys:write',
+        },
+        maxWritesPerHour: { type: Type.NUMBER },
+        allowedPageIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+      },
+      required: ['name'],
+    },
+  },
+  {
+    name: 'update_mcp_client_permissions',
+    description:
+      'Modify scopes, preset, hourly write limit, or enabled state of an existing external MCP/API key. Cannot modify folio-in-app-copilot.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        targetId: { type: Type.STRING, description: 'Key ID, clientId, or name' },
+        enabled: { type: Type.BOOLEAN },
+        presetId: { type: Type.STRING, description: 'read_only, builder, board_clerk, or full_delegate' },
+        scopes: { type: Type.ARRAY, items: { type: Type.STRING } },
+        maxWritesPerHour: { type: Type.NUMBER },
+        allowedPageIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+      },
+      required: ['targetId'],
+    },
+  },
+  {
+    name: 'revoke_mcp_client_tokens',
+    description: 'Pause an external MCP key and revoke all its active Bearer tokens.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        targetId: { type: Type.STRING },
+      },
+      required: ['targetId'],
+    },
+  },
+  {
+    name: 'list_handoff_threads',
+    description: 'List Agent Board handoff threads with optional status or assignee filter.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        status: { type: Type.STRING, description: 'open, claimed, blocked, or resolved' },
+        toAgent: { type: Type.STRING },
+        includeArchived: { type: Type.BOOLEAN },
+      },
+    },
+  },
+  {
+    name: 'create_handoff_thread',
+    description: 'Create a new Agent Board handoff thread assigning work to Claude, Codex, Gemini, or Human.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING },
+        toAgent: { type: Type.STRING },
+        fromAgent: { type: Type.STRING },
+        awaitingActor: { type: Type.STRING },
+        priority: { type: Type.STRING, description: 'critical, high, medium, or low' },
+        kind: { type: Type.STRING, description: 'handoff, blocker, friction, issue, or note' },
+        summary: { type: Type.STRING, description: 'Concise <=300 char Details summary' },
+        initialMessage: { type: Type.STRING },
+      },
+      required: ['title'],
+    },
+  },
+  {
+    name: 'update_handoff_thread',
+    description:
+      'Update an Agent Board thread status, assignee (toAgent), awaitingActor, verdict (PENDING/VERIFIED/WITHDRAWN/SUPERSEDED), priority, or summary.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        threadId: { type: Type.STRING },
+        status: { type: Type.STRING },
+        toAgent: { type: Type.STRING },
+        awaitingActor: { type: Type.STRING },
+        verdict: { type: Type.STRING },
+        priority: { type: Type.STRING },
+        summary: { type: Type.STRING },
+        lastCommitSha: { type: Type.STRING },
+      },
+      required: ['threadId'],
+    },
+  },
+  {
+    name: 'claim_handoff_thread',
+    description: 'Claim an open Agent Board thread for a specific agent.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        threadId: { type: Type.STRING },
+        agentName: { type: Type.STRING },
+      },
+      required: ['threadId', 'agentName'],
+    },
+  },
+  {
+    name: 'post_agent_message',
+    description: 'Post a comment, handoff note, blocker, or resolution message on an Agent Board thread.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        threadId: { type: Type.STRING },
+        bodyMarkdown: { type: Type.STRING },
+        messageType: { type: Type.STRING },
+      },
+      required: ['threadId', 'bodyMarkdown'],
+    },
+  },
+];
+
+export async function runInAppDelegationCopilot(
+  prisma: PrismaClient,
+  input: {
+    instruction: string;
+    history?: Array<{ role: 'user' | 'model'; text: string }>;
+    onBoardEvent?: (payload: Record<string, unknown>) => void;
+  }
+): Promise<DelegationRunResponse> {
+  const actor = await getInAppCopilotContext(prisma);
+  const actorCapabilities = resolveEffectiveCapabilities(actor.scopes);
+  const modelName = 'gemini-4-hydrogen';
+
+  if (!actor.enabled) {
+    return {
+      reply:
+        'Folio In-App Model is currently paused in your Unified Permission Matrix. Re-enable it in Settings → Permissions to run delegated commands.',
+      receipts: [],
+      blockedActions: [
+        {
+          toolName: 'delegate',
+          requiredScope: 'enabled',
+          reason: 'Folio In-App Model is paused in the Permission Matrix.',
+        },
+      ],
+      actorCapabilities,
+      toolCallsExecuted: [],
+      modelUsed: modelName,
+    };
+  }
+
+  const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '';
+  if (!apiKey) {
+    return {
+      reply:
+        'GEMINI_API_KEY is not configured on the server, so natural-language delegation cannot reach Gemini right now. You can still adjust permissions, policies, and overrides directly in the Permission Matrix and Compactor screens.',
+      receipts: [],
+      blockedActions: [],
+      actorCapabilities,
+      toolCallsExecuted: [],
+      modelUsed: 'unconfigured',
+    };
+  }
+
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+
+  const systemInstruction = [
+    'You are Folio Delegate, the built-in operator copilot inside Folio.',
+    'The user prefers delegating workspace tasks in plain English instead of clicking through menus.',
+    'Execute requested actions immediately using the provided tools — every mutating tool automatically records a Change Receipt with 1-click Undo.',
+    `Your current server-enforced capabilities are: ${actorCapabilities.length > 0 ? actorCapabilities.join(', ') : 'NONE (all capabilities revoked)'}.`,
+    'Rules:',
+    '- Always inspect current state first if you need an ID (e.g. list_handoff_threads, list_mcp_clients, or get_workspace_policies) before mutating.',
+    '- Never claim an action succeeded if a tool returned ok=false or blocked=true. Report the exact missing capability cleanly.',
+    '- Never attempt to modify your own permissions (folio-in-app-copilot); tell the user to toggle those in the Unified Permission Matrix.',
+    '- Keep your final response crisp, factual, and 2-4 sentences summarizing exactly what changed or what was blocked.',
+  ].join('\n');
+
+  const contents: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }> = [];
+  for (const h of (input.history || []).slice(-6)) {
+    contents.push({
+      role: h.role === 'model' ? 'model' : 'user',
+      parts: [{ text: h.text.slice(0, 2000) }],
+    });
+  }
+  contents.push({
+    role: 'user',
+    parts: [{ text: input.instruction.slice(0, 4000) }],
+  });
+
+  const receipts: DelegationReceiptRecord[] = [];
+  const blockedActions: DelegationBlockedAction[] = [];
+  const toolCallsExecuted: DelegationRunResponse['toolCallsExecuted'] = [];
+
+  let finalText = '';
+
+  for (let round = 0; round < 6; round++) {
+    const response = await ai.models.generateContent({
+      model: modelName,
+      contents: contents as never,
+      config: {
+        systemInstruction,
+        temperature: 0.1,
+        tools: [{ functionDeclarations: DELEGATION_FUNCTION_DECLARATIONS }],
+      },
+    });
+
+    const functionCalls = response.functionCalls || [];
+    if (functionCalls.length === 0) {
+      finalText = response.text || '';
+      break;
+    }
+
+    const modelParts: Array<Record<string, unknown>> = [];
+    const responseParts: Array<Record<string, unknown>> = [];
+
+    for (const call of functionCalls) {
+      const toolName = call.name || '';
+      const args = (call.args || {}) as Record<string, unknown>;
+      modelParts.push({ functionCall: { name: toolName, args } });
+
+      const result = await executeDelegatedTool(prisma, {
+        actor,
+        toolName,
+        args,
+        onBoardEvent: input.onBoardEvent,
+      });
+
+      if (result.receipt) {
+        receipts.push(result.receipt);
+      }
+      if (!result.ok && result.statusCode === 403) {
+        blockedActions.push({
+          toolName,
+          requiredScope: result.requiredScope || 'permission',
+          reason: result.error || result.summary,
+        });
+      }
+      toolCallsExecuted.push({
+        toolName,
+        ok: result.ok,
+        summary: result.summary,
+        receiptId: result.receipt?.id,
+        blockedReason: !result.ok ? result.error : undefined,
+        requiredScope: result.requiredScope,
+      });
+
+      responseParts.push({
+        functionResponse: {
+          name: toolName,
+          response: {
+            ok: result.ok,
+            statusCode: result.statusCode,
+            summary: result.summary,
+            error: result.error || null,
+            requiredScope: result.requiredScope || null,
+            receiptId: result.receipt?.id || null,
+            data: result.data || null,
+          },
+        },
+      });
+    }
+
+    contents.push({ role: 'model', parts: modelParts });
+    contents.push({ role: 'user', parts: responseParts });
+  }
+
+  if (!finalText) {
+    if (receipts.length > 0) {
+      finalText = `Done — executed ${receipts.length} change(s): ${receipts.map((r) => r.summary).join('; ')}.`;
+    } else if (blockedActions.length > 0) {
+      finalText = `Blocked by Permission Matrix: ${blockedActions.map((b) => b.reason).join(' ')}`;
+    } else {
+      finalText = 'Completed inspection with no changes required.';
+    }
+  }
+
+  return {
+    reply: finalText,
+    receipts,
+    blockedActions,
+    actorCapabilities,
+    toolCallsExecuted,
+    modelUsed: modelName,
+  };
+}

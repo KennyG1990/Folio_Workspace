@@ -1389,3 +1389,52 @@ model ColdArchiveSnapshot {
   @@index([linkedSuccessorId])
 }
 
+// ---------------------------------------------------------------------------
+// Unified Agent Permissions, Per-Project Policy Overrides & Delegation Receipts
+// (Strictly additive tables — preserves zero-downtime SQLite compatibility)
+// ---------------------------------------------------------------------------
+
+model ProjectPolicyOverride {
+  id                           String   @id @default(cuid())
+  workspaceId                  String   @default("default")
+  projectId                    String   @unique
+  projectTitle                 String   @default("")
+  autoEnabled                  Boolean?
+  maxPageChars                 Int?
+  targetDigestChars            Int?
+  staleDays                    Int?
+  editCooldownMinutes          Int?
+  retirementWaitHours          Int?
+  activeCap                    Int?
+  maxDetailsChars              Int?
+  ownerPageStateMaxChars       Int?
+  ownerPageBodyMaxChars        Int?
+  queueMaxChars                Int?
+  requireApprovalForRetirement Boolean?
+  protectedPatternsJson        String?
+  updatedAt                    DateTime @updatedAt
+  createdAt                    DateTime @default(now())
+
+  @@index([workspaceId, updatedAt])
+}
+
+model DelegationReceipt {
+  id                 String    @id @default(cuid())
+  workspaceId        String    @default("default")
+  actorId            String
+  actorName          String
+  toolName           String
+  requiredScope      String
+  summary            String
+  targetType         String    // policy_update | project_policy_override | key_create | key_update | thread_create | thread_update | clerk_retire_batch | page_compact
+  targetId           String
+  beforeSnapshotJson String    @default("{}")
+  afterSnapshotJson  String    @default("{}")
+  undoneAt           DateTime?
+  undoneBy           String?
+  createdAt          DateTime  @default(now())
+
+  @@index([workspaceId, createdAt])
+  @@index([actorId, createdAt])
+  @@index([targetType, targetId])
+}

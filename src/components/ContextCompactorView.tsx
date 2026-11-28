@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
+  Bot,
   Check,
   CheckSquare,
   Copy,
@@ -10,6 +11,7 @@ import {
   Play,
   RotateCcw,
   Search,
+  Shield,
   ShieldCheck,
   Sliders,
   Unlock,
@@ -22,6 +24,7 @@ import type {
   ClerkRunLogRecord,
 } from '../types/notion';
 import { ColdArchiveInspectorDrawer } from './ColdArchiveInspectorDrawer';
+import { ProjectPolicyOverridesSection } from './ProjectPolicyOverridesSection';
 
 interface ClerkLivePlanSummary {
   visibleRowsBefore: number;
@@ -174,6 +177,8 @@ interface ContextCompactorViewProps {
   }) => void;
   onForceSyncNow?: () => Promise<void> | void;
   onShowToast?: (msg: string) => void;
+  onOpenDelegate?: () => void;
+  onOpenPermissions?: () => void;
 }
 
 function formatTriggerShort(reason: string | null): string {
@@ -220,6 +225,8 @@ export function ContextCompactorView({
   onApplyLocalRestore,
   onForceSyncNow,
   onShowToast,
+  onOpenDelegate,
+  onOpenPermissions,
 }: ContextCompactorViewProps) {
   const [data, setData] = useState<CompactorOverviewData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -619,7 +626,31 @@ export function ContextCompactorView({
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onOpenDelegate && (
+            <button
+              type="button"
+              data-testid="compactor-open-delegate-btn"
+              onClick={onOpenDelegate}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-black/[0.12] bg-white px-3 py-2 text-xs font-medium text-[#2F2E2B] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.04] dark:border-white/[0.14] dark:bg-[#222221] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+            >
+              <Bot className="h-3.5 w-3.5 text-[#2383E2]" />
+              <span>Delegate</span>
+            </button>
+          )}
+
+          {onOpenPermissions && (
+            <button
+              type="button"
+              data-testid="compactor-open-permissions-btn"
+              onClick={onOpenPermissions}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-black/[0.12] bg-white px-3 py-2 text-xs font-medium text-[#2F2E2B] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.04] dark:border-white/[0.14] dark:bg-[#222221] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+            >
+              <Shield className="h-3.5 w-3.5 text-[#787774]" />
+              <span>Permissions</span>
+            </button>
+          )}
+
           <button
             type="button"
             data-testid="compactor-preview-btn"
@@ -1541,6 +1572,7 @@ export function ContextCompactorView({
 
       {/* TAB 4: UNIFIED RULES & PROTECTED PATTERNS */}
       {activeTab === 'policy' && (
+        <>
         <form onSubmit={handleSaveUnifiedPolicy} className="mt-6 max-w-3xl space-y-6">
           <div className="flex items-center justify-between gap-4 border-b border-black/[0.07] pb-4 dark:border-white/[0.08]">
             <div>
@@ -1886,6 +1918,16 @@ export function ContextCompactorView({
             </button>
           </div>
         </form>
+        <div className="max-w-3xl">
+          <ProjectPolicyOverridesSection
+            availableProjects={(data?.indexedPages || []).map((p) => ({
+              id: p.id,
+              title: p.title,
+            }))}
+            onOverrideChanged={() => void loadOverview()}
+          />
+        </div>
+        </>
       )}
 
       {/* TAB 5: CODEX MCP SWEEPER INTEGRATION */}

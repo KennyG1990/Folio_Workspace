@@ -8,6 +8,28 @@ import { PrismaClient } from '@prisma/client';
 import { WebSocketServer, WebSocket } from 'ws';
 import { z } from 'zod';
 import {
+  ALL_AGENT_CAPABILITIES,
+  IN_APP_COPILOT_CLIENT_ID,
+  getRequiredCapabilityForTool,
+  hasAnyMcpCapability,
+  hasCapability,
+  normalizePersistedScopes,
+} from './src/lib/agentPermissions';
+import {
+  deleteProjectPolicyOverride,
+  ensureInAppCopilotActor,
+  executeDelegatedTool,
+  getInAppCopilotContext,
+  listDelegationReceipts,
+  listPermissionActors,
+  listProjectPolicyOverrides,
+  runInAppDelegationCopilot,
+  undoDelegationReceipt,
+  updateActorPermissions,
+  upsertProjectPolicyOverride,
+  type DelegationActorContext,
+} from './src/server/delegationService';
+import {
   ensureDefaultAiRouteRules,
   getAiProviderStatuses,
   isSafeAiEndpointUrl,
@@ -344,11 +366,14 @@ function isSafeExternalWebhookUrl(rawUrl: string): boolean {
 }
 
 interface VerifiedAuthContext {
+  clientDbId: string;
   clientId: string;
   clientName: string;
   providerType: string;
   scopes: string[];
   allowedPageIds: string[];
+  allowedChannels: string[];
+  maxWritesPerHour: number;
   tokenId: string;
 }
 
@@ -376,15 +401,22 @@ async function verifyBearerToken(req: Request): Promise<VerifiedAuthContext | nu
     data: { lastUsedAt: new Date() },
   });
 
-  const scopes = safeJsonParse<string[]>(record.scopes, []);
+  // Live scopes on OAuthClient take immediate effect for active tokens
+  const clientScopes = safeJsonParse<string[]>(record.client.scopes, []);
+  const tokenScopes = safeJsonParse<string[]>(record.scopes, []);
+  const scopes = clientScopes.length > 0 ? clientScopes : tokenScopes;
   const allowedPageIds = safeJsonParse<string[]>(record.client.allowedPageIds, ['*']);
+  const allowedChannels = safeJsonParse<string[]>(record.client.allowedChannelsJson, ['*']);
 
   return {
+    clientDbId: record.client.id,
     clientId: record.clientId,
     clientName: record.client.name,
     providerType: record.client.providerType,
     scopes,
     allowedPageIds,
+    allowedChannels,
+    maxWritesPerHour: record.client.maxWritesPerHour,
     tokenId: record.id,
   };
 }
@@ -519,6 +551,7 @@ async function seedDefaultDatabaseState(): Promise<void> {
   await seedDefaultAgentBoard(prisma);
   await seedDefaultGitHubHub(prisma);
   await seedDefaultEnterpriseToolkit(prisma);
+  await ensureInAppCopilotActor(prisma);
   await seedDefaultDiscordBots(prisma);
   await seedInitialScheduledJobs(prisma);
   await seedDefaultLlmWiki(prisma);
@@ -3164,12 +3197,18 @@ async function bootstrapServer() {
     });
   });
 
+  const ALLOWED_OAUTH_SCOPES = new Set<string>([
+    ...ALL_AGENT_CAPABILITIES,
+    'databases:read',
+    'mcp:execute',
+  ]);
+
   const createClientSchema = z.object({
     name: z.string().min(2).max(80),
     providerType: z.enum(['gemini_antigravity', 'codex', 'chatgpt', 'claude', 'custom']),
     redirectUris: z.array(z.string()).default([]),
     scopes: z
-      .array(z.enum(['pages:read', 'pages:write', 'databases:read', 'mcp:execute']))
+      .array(z.string().refine((s) => ALLOWED_OAUTH_SCOPES.has(s), 'Unsupported capability scope'))
       .min(1),
     allowedPageIds: z.array(z.string()).default(['*']),
     maxWritesPerHour: z.number().int().min(1).max(5000).default(120),
@@ -3185,6 +3224,9 @@ async function bootstrapServer() {
       return;
     }
 
+    const normalizedScopes = normalizePersistedScopes(parsed.data.scopes, {
+      includeMcpExecute: true,
+    });
     const clientId = `folio_${parsed.data.providerType}_${crypto.randomBytes(8).toString('hex')}`;
     const clientSecret = generateSecureToken('fl_sec');
     const clientSecretHash = sha256Hex(`${RUNTIME_SIGNING_SECRET}:${clientSecret}`);
@@ -3196,7 +3238,7 @@ async function bootstrapServer() {
         clientId,
         clientSecretHash,
         redirectUris: JSON.stringify(parsed.data.redirectUris),
-        scopes: JSON.stringify(parsed.data.scopes),
+        scopes: JSON.stringify(normalizedScopes),
         allowedPageIds: JSON.stringify(parsed.data.allowedPageIds),
         maxWritesPerHour: parsed.data.maxWritesPerHour,
         allowedChannelsJson: JSON.stringify(parsed.data.allowedChannels),
@@ -3213,7 +3255,7 @@ async function bootstrapServer() {
           clientId: created.clientId,
           tokenHash: sha256Hex(accessToken),
           tokenPrefix: accessToken.slice(0, 14),
-          scopes: JSON.stringify(parsed.data.scopes),
+          scopes: JSON.stringify(normalizedScopes),
           expiresAt: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000),
         },
       });
@@ -3226,7 +3268,7 @@ async function bootstrapServer() {
         providerType: created.providerType,
         clientId: created.clientId,
         redirectUris: parsed.data.redirectUris,
-        scopes: parsed.data.scopes,
+        scopes: normalizedScopes,
         allowedPageIds: parsed.data.allowedPageIds,
         maxWritesPerHour: created.maxWritesPerHour,
         allowedChannels: parsed.data.allowedChannels,
@@ -3283,11 +3325,15 @@ async function bootstrapServer() {
       return;
     }
 
+    const normalizedScopes = parsed.data.scopes
+      ? normalizePersistedScopes(parsed.data.scopes, { includeMcpExecute: true })
+      : undefined;
+
     const updated = await prisma.oAuthClient.update({
       where: { id: req.params.id },
       data: {
         ...(parsed.data.enabled !== undefined ? { enabled: parsed.data.enabled } : {}),
-        ...(parsed.data.scopes ? { scopes: JSON.stringify(parsed.data.scopes) } : {}),
+        ...(normalizedScopes ? { scopes: JSON.stringify(normalizedScopes) } : {}),
         ...(parsed.data.allowedPageIds
           ? { allowedPageIds: JSON.stringify(parsed.data.allowedPageIds) }
           : {}),
@@ -3302,15 +3348,29 @@ async function bootstrapServer() {
           : {}),
       },
     });
+    if (normalizedScopes) {
+      await prisma.oAuthToken.updateMany({
+        where: { clientId: updated.clientId, revoked: false },
+        data: { scopes: JSON.stringify(normalizedScopes) },
+      });
+    }
     res.json({
       id: updated.id,
       enabled: updated.enabled,
+      scopes: safeJsonParse<string[]>(updated.scopes, []),
       maxWritesPerHour: updated.maxWritesPerHour,
       requireApprovalForDestructive: updated.requireApprovalForDestructive,
     });
   });
 
   app.delete('/api/oauth/clients/:id', async (req, res) => {
+    const existing = await prisma.oAuthClient.findUnique({ where: { id: req.params.id } });
+    if (existing?.clientId === IN_APP_COPILOT_CLIENT_ID) {
+      res.status(403).json({
+        error: 'Built-in Folio In-App Model cannot be deleted; pause or adjust its capabilities in the Permission Matrix instead.',
+      });
+      return;
+    }
     await prisma.oAuthClient.delete({ where: { id: req.params.id } }).catch(() => null);
     res.json({ deleted: true });
   });
@@ -4057,6 +4117,96 @@ async function bootstrapServer() {
         required: ['archiveId'],
       },
     },
+    {
+      name: 'get_workspace_policies',
+      description: 'Read current global Context Compactor & Board Clerk policy limits along with all per-project policy overrides. Requires policy:read.',
+      inputSchema: {
+        type: 'object',
+        properties: {},
+      },
+    },
+    {
+      name: 'update_workspace_policy',
+      description: 'Update global Compactor or Board Clerk rules (retirementWaitHours, activeCap, editCooldownMinutes, maxDetailsChars, maxPageChars, ownerPageStateMaxChars, ownerPageBodyMaxChars, queueMaxChars, protectedPatterns). Requires policy:write. Emits a Change Receipt with 1-click Undo.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          autoEnabled: { type: 'boolean' },
+          maxPageChars: { type: 'number' },
+          targetDigestChars: { type: 'number' },
+          staleDays: { type: 'number' },
+          editCooldownMinutes: { type: 'number' },
+          activeCap: { type: 'number' },
+          maxDetailsChars: { type: 'number' },
+          retirementWaitHours: { type: 'number' },
+          ownerPageStateMaxChars: { type: 'number' },
+          ownerPageBodyMaxChars: { type: 'number' },
+          queueMaxChars: { type: 'number' },
+          requireApprovalForRetirement: { type: 'boolean' },
+          protectedPatterns: { type: 'array', items: { type: 'string' } },
+        },
+      },
+    },
+    {
+      name: 'upsert_project_policy_override',
+      description: 'Create or update per-project Compactor & Board Clerk rule overrides layered over global defaults. Requires policy:write. Emits a Change Receipt with 1-click Undo.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string', description: 'Project page ID or project slug' },
+          projectTitle: { type: 'string' },
+          autoEnabled: { type: 'boolean' },
+          maxPageChars: { type: 'number' },
+          targetDigestChars: { type: 'number' },
+          staleDays: { type: 'number' },
+          editCooldownMinutes: { type: 'number' },
+          retirementWaitHours: { type: 'number' },
+          activeCap: { type: 'number' },
+          maxDetailsChars: { type: 'number' },
+          ownerPageStateMaxChars: { type: 'number' },
+          ownerPageBodyMaxChars: { type: 'number' },
+          queueMaxChars: { type: 'number' },
+          requireApprovalForRetirement: { type: 'boolean' },
+          protectedPatterns: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['projectId'],
+      },
+    },
+    {
+      name: 'delete_project_policy_override',
+      description: 'Remove a per-project policy override so the project inherits global defaults again. Requires policy:write.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+        },
+        required: ['projectId'],
+      },
+    },
+    {
+      name: 'list_mcp_clients',
+      description: 'List Folio In-App Model and external MCP/API keys with their granular capabilities and rate limits. Requires keys:read.',
+      inputSchema: {
+        type: 'object',
+        properties: {},
+      },
+    },
+    {
+      name: 'manage_mcp_client_permissions',
+      description: 'Update another external MCP/API key scopes, preset, hourly write limit, or enabled state. Requires keys:write. Enforces anti-privilege-escalation (cannot edit self, cannot edit folio-in-app-copilot, cannot grant capabilities caller does not hold).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          targetId: { type: 'string', description: 'Target OAuthClient id, clientId, or name' },
+          enabled: { type: 'boolean' },
+          presetId: { type: 'string', enum: ['read_only', 'builder', 'board_clerk', 'full_delegate'] },
+          scopes: { type: 'array', items: { type: 'string' } },
+          maxWritesPerHour: { type: 'number' },
+          allowedPageIds: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['targetId'],
+      },
+    },
   ];
 
   app.get('/api/mcp/manifest', (_req, res) => {
@@ -4099,12 +4249,12 @@ async function bootstrapServer() {
     res.locals.auditActor = auth.providerType || 'MCP Agent';
     res.locals.auditClientId = auth.clientId || null;
 
-    if (!auth.scopes.includes('mcp:execute') && !auth.scopes.includes('pages:read')) {
+    if (!hasAnyMcpCapability(auth.scopes)) {
       await recordAudit(auth.providerType, 'POST', '/api/mcp', 403, startMs, 'Insufficient OAuth scope');
       res.status(403).json({
         jsonrpc: '2.0',
         id: req.body?.id ?? null,
-        error: { code: -32003, message: 'Forbidden: token lacks mcp:execute scope.' },
+        error: { code: -32003, message: 'Forbidden: token lacks any valid MCP capability scope.' },
       });
       return;
     }
@@ -4280,27 +4430,32 @@ async function bootstrapServer() {
         const toolName = String(params.name || '');
         const args = (params.arguments || {}) as Record<string, unknown>;
 
-        // Enforce OAuth write scope BEFORE guardrails on Board Clerk write actions so read-only tokens always receive 403
-        const isBoardClerkWrite =
-          (toolName === 'run_board_clerk' && String(args.mode || '') === 'execute') ||
-          toolName === 'approve_clerk_retirement_batch' ||
-          toolName === 'approve_retirement_batch';
-        if (isBoardClerkWrite && !auth.scopes.includes('pages:write')) {
+        // Enforce unified granular capability gate BEFORE guardrails so unauthorized tokens always receive 403 immediately
+        const requiredCapability = getRequiredCapabilityForTool(toolName, args);
+        if (requiredCapability && !hasCapability(auth.scopes, requiredCapability)) {
           await recordAudit(
             auth.providerType,
             'POST',
             '/api/mcp',
             403,
             startMs,
-            `MCP ${toolName} missing pages:write`
+            `MCP ${toolName} missing ${requiredCapability}`
           );
           res.status(403).json({
             jsonrpc: '2.0',
             id: rpcId,
-            error: { code: -32003, message: `Forbidden: pages:write scope required for ${toolName}.` },
+            error: {
+              code: -32003,
+              message: `Forbidden: '${requiredCapability}' capability required for ${toolName}. Enable it in the Unified Permission Matrix.`,
+            },
           });
           return;
         }
+
+        const isBoardClerkWrite =
+          (toolName === 'run_board_clerk' && String(args.mode || '') === 'execute') ||
+          toolName === 'approve_clerk_retirement_batch' ||
+          toolName === 'approve_retirement_batch';
 
         // Enforce per-agent MCP write quotas, channel ACLs & human approval gates
         const writeTools = new Set([
@@ -4319,6 +4474,13 @@ async function bootstrapServer() {
           'notebooklm_import_to_board',
           'complete_spec_handoff',
           'propose_project_change',
+          'update_workspace_policy',
+          'upsert_project_policy_override',
+          'delete_project_policy_override',
+          'manage_mcp_client_permissions',
+          'update_mcp_client_permissions',
+          'create_mcp_client_key',
+          'revoke_mcp_client_tokens',
         ]);
         const isWikiCompoundWrite = toolName === 'wiki_query' && Boolean(args.saveToWiki);
         if (writeTools.has(toolName) || isWikiCompoundWrite || isBoardClerkWrite) {
@@ -6099,14 +6261,6 @@ async function bootstrapServer() {
 
         if (toolName === 'run_board_clerk') {
           const mode = args.mode === 'execute' ? 'execute' : 'dry_run';
-          if (mode === 'execute' && !auth.scopes.includes('pages:write')) {
-            res.status(403).json({
-              jsonrpc: '2.0',
-              id: rpcId,
-              error: { code: -32003, message: 'Forbidden: pages:write scope required to execute Board Clerk.' },
-            });
-            return;
-          }
           try {
             const run = await runBoardClerk(prisma, {
               mode,
@@ -6130,14 +6284,6 @@ async function bootstrapServer() {
         }
 
         if (toolName === 'approve_clerk_retirement_batch') {
-          if (!auth.scopes.includes('pages:write')) {
-            res.status(403).json({
-              jsonrpc: '2.0',
-              id: rpcId,
-              error: { code: -32003, message: 'Forbidden: pages:write scope required to approve retirement batches.' },
-            });
-            return;
-          }
           const threadIds = Array.isArray(args.threadIds)
             ? args.threadIds.map((id: unknown) => String(id || '').trim()).filter(Boolean)
             : [];
@@ -6166,6 +6312,80 @@ async function bootstrapServer() {
             jsonrpc: '2.0',
             id: rpcId,
             result: { content: [{ type: 'text', text: JSON.stringify(batchResult, null, 2) }] },
+          });
+          return;
+        }
+
+        const delegatedPolicyAndKeyTools = new Set([
+          'get_workspace_policies',
+          'update_workspace_policy',
+          'list_project_policy_overrides',
+          'upsert_project_policy_override',
+          'delete_project_policy_override',
+          'list_mcp_clients',
+          'create_mcp_client_key',
+          'update_mcp_client_permissions',
+          'manage_mcp_client_permissions',
+          'revoke_mcp_client_tokens',
+        ]);
+        if (delegatedPolicyAndKeyTools.has(toolName)) {
+          const actorCtx: DelegationActorContext = {
+            id: auth.clientDbId,
+            clientId: auth.clientId,
+            name: auth.clientName || auth.providerType,
+            providerType: auth.providerType,
+            scopes: auth.scopes,
+            allowedPageIds: auth.allowedPageIds,
+            allowedChannels: auth.allowedChannels,
+            maxWritesPerHour: auth.maxWritesPerHour,
+            enabled: true,
+            isDirectHumanAdmin: false,
+          };
+          const delegated = await executeDelegatedTool(prisma, {
+            actor: actorCtx,
+            toolName,
+            args,
+            onBoardEvent: broadcastAgentBoardEvent,
+          });
+          await recordAudit(
+            auth.providerType,
+            'POST',
+            '/api/mcp',
+            delegated.statusCode,
+            startMs,
+            `MCP ${toolName} -> ${delegated.summary}`
+          );
+          if (!delegated.ok) {
+            res.status(delegated.statusCode).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: {
+                code: delegated.statusCode === 403 ? -32003 : -32602,
+                message: delegated.error || delegated.summary,
+              },
+            });
+            return;
+          }
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify(
+                    {
+                      ok: true,
+                      summary: delegated.summary,
+                      receipt: delegated.receipt || null,
+                      ...(delegated.data || {}),
+                    },
+                    null,
+                    2
+                  ),
+                },
+              ],
+            },
           });
           return;
         }
@@ -7487,6 +7707,178 @@ async function bootstrapServer() {
       return;
     }
     res.json(restored);
+  });
+
+  // ---------------------------------------------------------------------------
+  // 9D-3. UNIFIED AGENT PERMISSIONS MATRIX, PER-PROJECT OVERRIDES & DELEGATION
+  // ---------------------------------------------------------------------------
+  app.get('/api/permissions/actors', async (_req, res) => {
+    const actors = await listPermissionActors(prisma);
+    res.json({ actors });
+  });
+
+  const UpdateActorPermissionSchema = z.object({
+    enabled: z.boolean().optional(),
+    scopes: z.array(z.string()).optional(),
+    presetId: z.enum(['read_only', 'builder', 'board_clerk', 'full_delegate']).optional(),
+    allowedPageIds: z.array(z.string()).optional(),
+    allowedChannels: z.array(z.string()).optional(),
+    maxWritesPerHour: z.number().int().min(1).max(5000).optional(),
+    requireApprovalForDestructive: z.boolean().optional(),
+    name: z.string().min(2).max(80).optional(),
+  });
+
+  app.patch('/api/permissions/actors/:id', adminLockGuard, async (req, res) => {
+    const parsed = UpdateActorPermissionSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid permission update payload.', details: parsed.error.flatten() });
+      return;
+    }
+    const humanAdmin: DelegationActorContext = {
+      id: 'human-admin',
+      clientId: 'human-admin',
+      name: 'Workspace Owner',
+      providerType: 'human',
+      scopes: [...ALL_AGENT_CAPABILITIES],
+      allowedPageIds: ['*'],
+      allowedChannels: ['*'],
+      maxWritesPerHour: 5000,
+      enabled: true,
+      isDirectHumanAdmin: true,
+    };
+    const result = await updateActorPermissions(prisma, req.params.id, parsed.data, humanAdmin);
+    if (!result.ok) {
+      res.status(result.statusCode).json({ error: result.error });
+      return;
+    }
+    res.json({ actor: result.actor });
+  });
+
+  app.get('/api/policies/projects', async (_req, res) => {
+    const overrides = await listProjectPolicyOverrides(prisma);
+    res.json({ overrides });
+  });
+
+  const ProjectPolicyOverrideSchema = z.object({
+    projectTitle: z.string().max(120).optional(),
+    autoEnabled: z.boolean().nullable().optional(),
+    maxPageChars: z.number().int().min(1500).max(250000).nullable().optional(),
+    targetDigestChars: z.number().int().min(400).max(4000).nullable().optional(),
+    staleDays: z.number().int().min(1).max(365).nullable().optional(),
+    editCooldownMinutes: z.number().int().min(0).max(1440).nullable().optional(),
+    retirementWaitHours: z.number().int().min(1).max(168).nullable().optional(),
+    activeCap: z.number().int().min(1).max(200).nullable().optional(),
+    maxDetailsChars: z.number().int().min(100).max(2000).nullable().optional(),
+    ownerPageStateMaxChars: z.number().int().min(300).max(10000).nullable().optional(),
+    ownerPageBodyMaxChars: z.number().int().min(5000).max(200000).nullable().optional(),
+    queueMaxChars: z.number().int().min(1000).max(50000).nullable().optional(),
+    requireApprovalForRetirement: z.boolean().nullable().optional(),
+    protectedPatterns: z.array(z.string().min(1).max(80)).max(50).nullable().optional(),
+  });
+
+  app.put('/api/policies/projects/:projectId', adminLockGuard, async (req, res) => {
+    const projectId = String(req.params.projectId || '').trim();
+    const parsed = ProjectPolicyOverrideSchema.safeParse(req.body || {});
+    if (!projectId || !parsed.success) {
+      res.status(400).json({ error: 'Invalid per-project policy override payload.' });
+      return;
+    }
+    const { override, receipt } = await upsertProjectPolicyOverride(prisma, projectId, parsed.data, {
+      id: 'human-admin',
+      name: 'Workspace Owner',
+      recordReceipt: true,
+    });
+    res.json({ override, receipt });
+  });
+
+  app.delete('/api/policies/projects/:projectId', adminLockGuard, async (req, res) => {
+    const projectId = String(req.params.projectId || '').trim();
+    const result = await deleteProjectPolicyOverride(prisma, projectId, {
+      id: 'human-admin',
+      name: 'Workspace Owner',
+      recordReceipt: true,
+    });
+    res.json(result);
+  });
+
+  const DelegateRequestSchema = z.object({
+    instruction: z.string().min(2).max(4000),
+    history: z
+      .array(z.object({ role: z.enum(['user', 'model']), text: z.string().max(2500) }))
+      .max(12)
+      .optional(),
+  });
+
+  app.post('/api/ai/delegate', adminLockGuard, async (req, res) => {
+    const startMs = Date.now();
+    const parsed = DelegateRequestSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please provide an instruction for Folio Delegate.' });
+      return;
+    }
+    try {
+      const outcome = await runInAppDelegationCopilot(prisma, {
+        instruction: parsed.data.instruction,
+        history: parsed.data.history,
+        onBoardEvent: broadcastAgentBoardEvent,
+      });
+      await recordAudit(
+        'folio-delegate',
+        'POST',
+        '/api/ai/delegate',
+        200,
+        startMs,
+        `Delegate (${outcome.receipts.length} receipts, ${outcome.blockedActions.length} blocked)`
+      );
+      res.json(outcome);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Delegation failed';
+      await recordAudit('folio-delegate', 'POST', '/api/ai/delegate', 500, startMs, message);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  const DirectDelegatedToolSchema = z.object({
+    toolName: z.string().min(2).max(80),
+    args: z.record(z.string(), z.unknown()).default({}),
+  });
+
+  app.post('/api/delegation/execute-tool', adminLockGuard, async (req, res) => {
+    const parsed = DirectDelegatedToolSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid tool execution payload.' });
+      return;
+    }
+    const copilotActor = await getInAppCopilotContext(prisma);
+    const result = await executeDelegatedTool(prisma, {
+      actor: copilotActor,
+      toolName: parsed.data.toolName,
+      args: parsed.data.args,
+      onBoardEvent: broadcastAgentBoardEvent,
+    });
+    res.status(result.statusCode).json(result);
+  });
+
+  app.get('/api/delegation/receipts', async (req, res) => {
+    const limit = Number(req.query.limit) || 40;
+    const receipts = await listDelegationReceipts(prisma, limit);
+    res.json({ receipts });
+  });
+
+  app.post('/api/delegation/receipts/:id/undo', adminLockGuard, async (req, res) => {
+    const startMs = Date.now();
+    const result = await undoDelegationReceipt(
+      prisma,
+      req.params.id,
+      'Workspace Owner',
+      broadcastAgentBoardEvent
+    );
+    if (!result.ok) {
+      res.status(result.statusCode).json({ error: result.error });
+      return;
+    }
+    await recordAudit('folio-delegate', 'POST', `/api/delegation/receipts/${req.params.id}/undo`, 200, startMs, result.restoredSummary);
+    res.json(result);
   });
 
   // Periodic background auto-compaction check (respects 30m active-edit cooldown and Keep Full immunity)
