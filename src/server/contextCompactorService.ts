@@ -2,19 +2,28 @@ import crypto from 'node:crypto';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { PrismaClient } from '@prisma/client';
 import {
+  analyzePageCompactionStructure,
   buildSuccessorContinuationHeader,
   compileDeterministicDigest,
+  compileStrictVerbatimStateTrim,
   DEFAULT_COMPACTION_POLICY,
   evaluatePageCompactionCandidate,
-  matchesFinishedSignal,
   mergeRestoredVerbatimWithInterimEdits,
   normalizeCompactionPolicy,
   stampCompactedDigestWithArchiveLink,
   sweepCompletedTodoLines,
   type CompactionCandidateEvaluation,
+  type CompactionPageMode,
   type CompactionPolicy,
   type CompactionTriggerReason,
 } from '../lib/contextCompactorEngine';
+import {
+  evaluateBoardClerkLive,
+  getClerkPolicy,
+  listClerkRuns,
+  runBoardClerk,
+  updateClerkPolicy,
+} from './enterpriseEngine';
 
 function sha256Hex(input: string): string {
   return crypto.createHash('sha256').update(input, 'utf8').digest('hex');
@@ -157,6 +166,8 @@ export async function getOrCreateCompactionPolicy(
     });
   }
 
+  const clerkPolicy = await getClerkPolicy(prisma);
+
   const normalized = normalizeCompactionPolicy({
     autoEnabled: row.autoEnabled,
     maxPageChars: row.maxPageChars,
@@ -171,6 +182,10 @@ export async function getOrCreateCompactionPolicy(
       row.finishedKeywordsJson,
       DEFAULT_COMPACTION_POLICY.finishedKeywords
     ),
+    protectedPatterns: clerkPolicy.protectedPatterns,
+    ownerPageStateMaxChars: clerkPolicy.ownerPageStateMaxChars,
+    ownerPageBodyMaxChars: clerkPolicy.ownerPageBodyMaxChars,
+    queueMaxChars: clerkPolicy.queueMaxChars,
   });
 
   return {
@@ -219,6 +234,31 @@ export async function updateCompactionPolicy(
     },
   });
 
+  // Synchronize shared Clerk governance fields when modified through Compactor policy
+  if (
+    patch.editCooldownMinutes !== undefined ||
+    patch.protectedPatterns !== undefined ||
+    patch.ownerPageStateMaxChars !== undefined ||
+    patch.ownerPageBodyMaxChars !== undefined ||
+    patch.queueMaxChars !== undefined
+  ) {
+    await updateClerkPolicy(prisma, {
+      ...(patch.editCooldownMinutes !== undefined
+        ? { editCooldownMinutes: merged.editCooldownMinutes }
+        : {}),
+      ...(patch.protectedPatterns !== undefined
+        ? { protectedPatterns: merged.protectedPatterns }
+        : {}),
+      ...(patch.ownerPageStateMaxChars !== undefined
+        ? { ownerPageStateMaxChars: merged.ownerPageStateMaxChars }
+        : {}),
+      ...(patch.ownerPageBodyMaxChars !== undefined
+        ? { ownerPageBodyMaxChars: merged.ownerPageBodyMaxChars }
+        : {}),
+      ...(patch.queueMaxChars !== undefined ? { queueMaxChars: merged.queueMaxChars } : {}),
+    });
+  }
+
   return {
     ...merged,
     lastSweepAt: updated.lastSweepAt ? updated.lastSweepAt.toISOString() : null,
@@ -232,6 +272,7 @@ export interface CompactPageInput {
   actorName?: string;
   clientId?: string | null;
   triggerReason?: CompactionTriggerReason;
+  compactionMode?: 'auto' | 'strict_verbatim_state' | 'ai_digest';
   customDigestMarkdown?: string | null;
   targetDigestChars?: number;
   shelveFromSearch?: boolean;
@@ -251,6 +292,7 @@ export async function compactPageAtomic(
       archiveId: string;
       pageId: string;
       title: string;
+      pageMode: CompactionPageMode;
       triggerReason: CompactionTriggerReason;
       summaryEngine: string;
       originalChars: number;
@@ -259,6 +301,9 @@ export async function compactPageAtomic(
       sha256Hash: string;
       isShelvedFromSearch: boolean;
       linkedSuccessorId: string | null;
+      preservedChildLinks: string[];
+      budgetWarning: null | 'OVER_STATE_BUDGET' | 'QUEUE_NEEDS_OWNER_COMPACT';
+      budgetWarningDetail: string | null;
       digestMarkdown: string;
     }
   | { ok: false; status: number; error: string }
@@ -275,6 +320,20 @@ export async function compactPageAtomic(
 
   const policy = await getOrCreateCompactionPolicy(prisma, workspaceId);
   const tags = safeJsonParse<string[]>(doc.tags, []);
+  const structure = analyzePageCompactionStructure(doc.title, doc.markdown, {
+    protectedPatterns: policy.protectedPatterns,
+    ownerPageStateMaxChars: policy.ownerPageStateMaxChars,
+    queueMaxChars: policy.queueMaxChars,
+  });
+
+  if (structure.mode === 'protected_pattern') {
+    return {
+      ok: false,
+      status: 409,
+      error: `Page '${doc.title}' matches protected pattern '${structure.matchedProtectedPattern}' and cannot be compacted.`,
+    };
+  }
+
   const evaluation = evaluatePageCompactionCandidate(
     {
       id: doc.id,
@@ -299,12 +358,34 @@ export async function compactPageAtomic(
     return {
       ok: false,
       status: 409,
-      error: `Page '${doc.title}' skipped (${evaluation.skippedReason || 'within_thresholds'}).`,
+      error:
+        evaluation.budgetWarningDetail ||
+        `Page '${doc.title}' skipped (${evaluation.skippedReason || 'within_thresholds'}).`,
+    };
+  }
+
+  const useStrictVerbatimState =
+    input.compactionMode === 'strict_verbatim_state' ||
+    ((input.compactionMode === undefined || input.compactionMode === 'auto') &&
+      (structure.mode === 'strict_verbatim_state' || structure.mode === 'strict_queue'));
+
+  if (
+    useStrictVerbatimState &&
+    !input.customDigestMarkdown &&
+    structure.historyChars < 40
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      error:
+        structure.budgetWarningDetail ||
+        `Page '${doc.title}' has no historical text below its verbatim ${structure.isQueuePage ? 'ranked list' : 'STATE'} block to archive.`,
     };
   }
 
   const triggerReason: CompactionTriggerReason =
-    input.triggerReason ?? evaluation.triggerReason ?? 'manual';
+    input.triggerReason ??
+    (useStrictVerbatimState ? 'strict_verbatim_state' : evaluation.triggerReason ?? 'manual');
   const archiveId = mintArchiveId();
   const actorName = (input.actorName || 'Folio Auto-Compactor').slice(0, 80);
   const targetChars = Math.max(
@@ -406,6 +487,7 @@ export async function compactPageAtomic(
       archiveId,
       pageId: doc.id,
       title: doc.title,
+      pageMode: structure.mode,
       triggerReason: 'completed_tasks',
       summaryEngine: 'deterministic',
       originalChars: swept.originalChars,
@@ -414,6 +496,9 @@ export async function compactPageAtomic(
       sha256Hash,
       isShelvedFromSearch: false,
       linkedSuccessorId: input.linkedSuccessorId || null,
+      preservedChildLinks: [],
+      budgetWarning: structure.budgetWarning,
+      budgetWarningDetail: structure.budgetWarningDetail,
       digestMarkdown: swept.updatedPageMarkdown,
     };
   }
@@ -430,8 +515,23 @@ export async function compactPageAtomic(
 
   let summaryEngine = 'deterministic';
   let digestMarkdown = '';
+  let preservedChildLinks: string[] = [];
 
-  if (input.customDigestMarkdown && input.customDigestMarkdown.trim().length > 0) {
+  if (useStrictVerbatimState && !input.customDigestMarkdown) {
+    // ZERO-LLM Strict Verbatim-State trim: keeps owner STATE / THE QUEUE word-for-word untouched
+    summaryEngine = 'strict-verbatim-state';
+    const strictTrim = compileStrictVerbatimStateTrim(doc.title, verbatimMarkdown, {
+      archiveId,
+      linkedSuccessorId: input.linkedSuccessorId,
+      linkedSuccessorTitle: successorDoc?.title ?? null,
+      isShelvedFromSearch: shouldShelve,
+      protectedPatterns: policy.protectedPatterns,
+      ownerPageStateMaxChars: policy.ownerPageStateMaxChars,
+      queueMaxChars: policy.queueMaxChars,
+    });
+    digestMarkdown = strictTrim.trimmedMarkdown;
+    preservedChildLinks = strictTrim.analysis.preservedChildLinks;
+  } else if (input.customDigestMarkdown && input.customDigestMarkdown.trim().length > 0) {
     summaryEngine = 'codex-mcp';
     digestMarkdown = stampCompactedDigestWithArchiveLink({
       archiveId,
@@ -577,6 +677,7 @@ export async function compactPageAtomic(
     archiveId,
     pageId: doc.id,
     title: doc.title,
+    pageMode: structure.mode,
     triggerReason,
     summaryEngine,
     originalChars: verbatimMarkdown.length,
@@ -585,6 +686,9 @@ export async function compactPageAtomic(
     sha256Hash,
     isShelvedFromSearch: shouldShelve,
     linkedSuccessorId: input.linkedSuccessorId || null,
+    preservedChildLinks,
+    budgetWarning: structure.budgetWarning,
+    budgetWarningDetail: structure.budgetWarningDetail,
     digestMarkdown,
   };
 }
@@ -933,24 +1037,16 @@ export async function previewCompactionCandidates(
     ignoreCooldown?: boolean;
     allowedPageIds?: string[];
   }
-): Promise<{
-  policy: PersistedCompactionPolicy;
-  candidates: CompactionCandidateEvaluation[];
-  skipped: CompactionCandidateEvaluation[];
-  threadCandidates: Array<{
-    threadId: string;
-    title: string;
-    status: string;
-    charEstimate: number;
-    triggerReason: 'finished_status' | 'char_limit';
-  }>;
-}> {
+) {
   const workspaceId = options?.workspaceId || 'default';
-  const policy = await getOrCreateCompactionPolicy(prisma, workspaceId);
-  const docs = await prisma.agentDocumentIndex.findMany({
-    where: { workspaceId },
-    orderBy: { updatedAt: 'desc' },
-  });
+  const [policy, docs, clerkLive] = await Promise.all([
+    getOrCreateCompactionPolicy(prisma, workspaceId),
+    prisma.agentDocumentIndex.findMany({
+      where: { workspaceId },
+      orderBy: { updatedAt: 'desc' },
+    }),
+    evaluateBoardClerkLive(prisma),
+  ]);
 
   const allowed = options?.allowedPageIds;
   const visibleDocs = allowed
@@ -984,45 +1080,29 @@ export async function previewCompactionCandidates(
     }
   }
 
-  const openOrResolvedThreads = await prisma.agentThread.findMany({
-    where: {
-      archivedAt: null,
-      isProtected: false,
-      isStandingChannel: false,
-    },
-    include: { messages: true },
-    orderBy: { updatedAt: 'desc' },
-    take: 80,
-  });
+  // Thread candidates strictly follow Board Clerk closure rules + 6-hour retirement hold + protected patterns
+  const threadCandidates = clerkLive.plan.retirementCandidates.map((cand) => ({
+    threadId: cand.threadId,
+    title: cand.title,
+    status: cand.verdict,
+    ownerAgent: cand.ownerAgent,
+    awaitingActor: cand.awaitingActor,
+    ageHours: cand.ageHours,
+    eligibleNow: cand.eligibleNow,
+    blockedBy: cand.blockedBy,
+    reason: cand.reason,
+    requireApprovalBatch: clerkLive.policy.requireApprovalForRetirement,
+    triggerReason: 'finished_status' as const,
+  }));
 
-  const threadCandidates: Array<{
-    threadId: string;
-    title: string;
-    status: string;
-    charEstimate: number;
-    triggerReason: 'finished_status' | 'char_limit';
-  }> = [];
-
-  for (const t of openOrResolvedThreads) {
-    const charEst =
-      t.title.length +
-      t.messages.reduce((sum, m) => sum + m.bodyMarkdown.length, 0);
-    const isFinished =
-      policy.autoArchiveFinished &&
-      (t.status === 'resolved' ||
-        matchesFinishedSignal(t.title, t.summary || '', [], policy.finishedKeywords));
-    if (isFinished || charEst > policy.maxPageChars) {
-      threadCandidates.push({
-        threadId: t.id,
-        title: t.title,
-        status: t.status,
-        charEstimate: charEst,
-        triggerReason: isFinished ? 'finished_status' : 'char_limit',
-      });
-    }
-  }
-
-  return { policy, candidates, skipped, threadCandidates };
+  return {
+    policy,
+    clerkPolicy: clerkLive.policy,
+    clerkPlan: clerkLive.plan,
+    candidates,
+    skipped,
+    threadCandidates,
+  };
 }
 
 export async function runCompactionSweep(
@@ -1037,6 +1117,7 @@ export async function runCompactionSweep(
 ): Promise<{
   compactedPagesCount: number;
   archivedThreadsCount: number;
+  pendingRetirementApprovalCount: number;
   totalSavedChars: number;
   archiveIds: string[];
   summary: string;
@@ -1072,28 +1153,38 @@ export async function runCompactionSweep(
     }
   }
 
-  for (const tc of preview.threadCandidates) {
-    const tRes = await archiveFinishedThreadAtomic(
-      prisma,
-      {
-        threadId: tc.threadId,
-        workspaceId,
-        actorName: options?.actorName || 'Folio Auto-Compactor',
-        targetDigestChars: preview.policy.targetDigestChars,
-      },
-      onBroadcastEvent
-    );
-    if (tRes.ok) {
-      archivedThreadsCount += 1;
-      totalSavedChars += Math.max(0, tRes.originalChars - tRes.digestChars);
-      archiveIds.push(tRes.archiveId);
+  // Board threads ALWAYS obey the Board Clerk 6h hold + 1-click batch approval gate
+  let pendingRetirementApprovalCount = preview.clerkPlan.eligibleRetirementsNow.length;
+
+  if (preview.clerkPolicy.enabled) {
+    try {
+      const clerkRun = await runBoardClerk(prisma, {
+        mode: 'execute',
+        triggeredBy: options?.actorName || 'Folio Unified Sweep',
+        onBoardEvent: onBroadcastEvent,
+      });
+      archivedThreadsCount = clerkRun.retiredCount;
+      pendingRetirementApprovalCount = clerkRun.pendingRetirementCount;
+    } catch {
+      // Non-fatal if another clerk run holds the non-overlap lock
     }
   }
 
+  const parts: string[] = [];
+  if (compactedPagesCount > 0) {
+    parts.push(`compacted ${compactedPagesCount} page(s) (-${totalSavedChars.toLocaleString('en-US')} chars)`);
+  }
+  if (archivedThreadsCount > 0) {
+    parts.push(`retired ${archivedThreadsCount} verified thread(s)`);
+  }
+  if (pendingRetirementApprovalCount > 0) {
+    parts.push(`${pendingRetirementApprovalCount} thread(s) ready in 1-click retirement batch`);
+  }
+
   const summary =
-    compactedPagesCount === 0 && archivedThreadsCount === 0
-      ? 'Hot index already lean — 0 items needed compaction.'
-      : `Compacted ${compactedPagesCount} page(s) and shelved ${archivedThreadsCount} thread(s), saving ${totalSavedChars.toLocaleString('en-US')} chars.`;
+    parts.length === 0
+      ? 'Hot index & board already lean — 0 items needed compaction.'
+      : `Unified sweep: ${parts.join(', ')}.`;
 
   const rowId = workspaceId === 'default' ? 'default' : `policy_${workspaceId}`;
   await prisma.compactionPolicyConfig
@@ -1109,6 +1200,7 @@ export async function runCompactionSweep(
   return {
     compactedPagesCount,
     archivedThreadsCount,
+    pendingRetirementApprovalCount,
     totalSavedChars,
     archiveIds,
     summary,
@@ -1119,7 +1211,7 @@ export async function getCompactorOverview(
   prisma: PrismaClient,
   workspaceId: string = 'default'
 ) {
-  const [policy, docs, archives] = await Promise.all([
+  const [policy, docs, archives, clerkLive, clerkRuns] = await Promise.all([
     getOrCreateCompactionPolicy(prisma, workspaceId),
     prisma.agentDocumentIndex.findMany({
       where: { workspaceId },
@@ -1130,6 +1222,8 @@ export async function getCompactorOverview(
       orderBy: { createdAt: 'desc' },
       take: 100,
     }),
+    evaluateBoardClerkLive(prisma),
+    listClerkRuns(prisma),
   ]);
 
   const hotDocs = docs.filter((d) => !d.isColdArchived);
@@ -1158,8 +1252,53 @@ export async function getCompactorOverview(
         )
       : 0;
 
+  let strictStatePageCount = 0;
+  let protectedPatternPageCount = 0;
+
+  const indexedPages = docs.map((d) => {
+    const analysis = analyzePageCompactionStructure(d.title, d.markdown, {
+      protectedPatterns: clerkLive.policy.protectedPatterns,
+      ownerPageStateMaxChars: clerkLive.policy.ownerPageStateMaxChars,
+      queueMaxChars: clerkLive.policy.queueMaxChars,
+    });
+    if (analysis.mode === 'strict_verbatim_state' || analysis.mode === 'strict_queue') {
+      strictStatePageCount += 1;
+    }
+    if (analysis.mode === 'protected_pattern') {
+      protectedPatternPageCount += 1;
+    }
+    return {
+      id: d.id,
+      title: d.title,
+      icon: d.icon,
+      pageType: d.pageType,
+      charCount: d.markdown.length,
+      pageMode: analysis.mode,
+      matchedProtectedPattern: analysis.matchedProtectedPattern,
+      stateChars: analysis.stateChars,
+      historyChars: analysis.historyChars,
+      budgetWarning: analysis.budgetWarning,
+      budgetWarningDetail: analysis.budgetWarningDetail,
+      isColdArchived: d.isColdArchived,
+      compactionImmune: d.compactionImmune,
+      latestArchiveId: d.latestArchiveId,
+      originalCharsBeforeCompact: d.originalCharsBeforeCompact,
+      lastCompactedAt: d.lastCompactedAt ? d.lastCompactedAt.toISOString() : null,
+      updatedAt: d.updatedAt.toISOString(),
+    };
+  });
+
+  const pendingRetirementReadyCount = clerkLive.plan.retirementCandidates.filter(
+    (c) => c.eligibleNow
+  ).length;
+  const pendingRetirementWaitingCount =
+    clerkLive.plan.retirementCandidates.length - pendingRetirementReadyCount;
+
   return {
     policy,
+    clerkPolicy: clerkLive.policy,
+    clerkLivePlan: clerkLive.plan,
+    clerkRuns: clerkRuns.slice(0, 10),
     aiDistillerAvailable: Boolean(
       process.env.GEMINI_API_KEY?.trim() && process.env.PUBLIC_DEMO_MODE !== 'true'
     ),
@@ -1171,20 +1310,17 @@ export async function getCompactorOverview(
       activeColdSnapshotCount: activeArchives.length,
       totalCharsSaved,
       compressionRatioPct,
+      strictStatePageCount,
+      protectedPatternPageCount,
+      visibleBoardRows: clerkLive.plan.visibleRowsBefore,
+      activeBoardRows: clerkLive.plan.activeRowsBefore,
+      boardActiveCap: clerkLive.policy.activeCap,
+      standingBoardRows: clerkLive.plan.standingRows,
+      supersededBoardRows: clerkLive.plan.supersededRows,
+      pendingRetirementReadyCount,
+      pendingRetirementWaitingCount,
     },
-    indexedPages: docs.map((d) => ({
-      id: d.id,
-      title: d.title,
-      icon: d.icon,
-      pageType: d.pageType,
-      charCount: d.markdown.length,
-      isColdArchived: d.isColdArchived,
-      compactionImmune: d.compactionImmune,
-      latestArchiveId: d.latestArchiveId,
-      originalCharsBeforeCompact: d.originalCharsBeforeCompact,
-      lastCompactedAt: d.lastCompactedAt ? d.lastCompactedAt.toISOString() : null,
-      updatedAt: d.updatedAt.toISOString(),
-    })),
+    indexedPages,
     archives: archives.map((a) => ({
       id: a.id,
       sourceKind: a.sourceKind,

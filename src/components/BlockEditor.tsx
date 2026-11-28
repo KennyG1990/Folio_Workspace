@@ -1849,40 +1849,86 @@ export function BlockEditor({
                   </button>
                 </>
               )}
-              {page.mcpExposed && !isReadOnly && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <button
-                    type="button"
-                    data-testid="page-keep-full-btn"
-                    aria-pressed={Boolean(page.compactionImmune)}
-                    onClick={() => {
-                      if (onToggleCompactionImmune) {
-                        onToggleCompactionImmune();
-                      } else {
-                        onUpdatePageMeta({ compactionImmune: !page.compactionImmune });
-                      }
-                    }}
-                    title={
-                      page.compactionImmune
-                        ? 'Keep Full enabled — automated context sweeps will never compact this page.'
-                        : 'Click to lock this page so automated sweeps never boil it down.'
-                    }
-                    className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11.5px] font-medium whitespace-nowrap shrink-0 transition-colors ${
-                      page.compactionImmune
-                        ? 'text-amber-700 hover:bg-amber-500/10 dark:text-amber-400'
-                        : 'text-[#787774] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]'
-                    }`}
-                  >
-                    {page.compactionImmune ? (
-                      <Lock className="h-3 w-3 shrink-0" />
+              {page.mcpExposed && !isReadOnly && (() => {
+                const upperTitle = (page.title || '').toUpperCase();
+                const isProtectedPatternTitle = [
+                  'CONTRACT - READ FIRST',
+                  'DEPLOY LOCK',
+                  'JOBS',
+                  'CLERK',
+                  'START HERE',
+                  'PAPER-LITE-1',
+                ].some((pat) => upperTitle.includes(pat));
+                const hasStateHeading = orderedBlocks
+                  .slice(0, 20)
+                  .some(
+                    (b) =>
+                      (b.type === 'heading1' ||
+                        b.type === 'heading2' ||
+                        b.type === 'heading3' ||
+                        b.type === 'toggle_h1' ||
+                        b.type === 'toggle_h2' ||
+                        b.type === 'toggle_h3' ||
+                        b.type === 'paragraph') &&
+                      /^\s*(?:current\s+)?state\b/i.test((b.content || '').trim())
+                  );
+                return (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    {isProtectedPatternTitle ? (
+                      <span
+                        data-testid="page-protected-pattern-note"
+                        className="text-[11.5px] font-medium text-[#0F7B6C] whitespace-nowrap shrink-0 dark:text-[#34D399]"
+                      >
+                        Protected pattern (locked)
+                      </span>
                     ) : (
-                      <Unlock className="h-3 w-3 shrink-0 opacity-75" />
+                      <>
+                        {hasStateHeading && (
+                          <>
+                            <span
+                              data-testid="page-strict-state-note"
+                              className="text-[11.5px] font-medium text-[#0F7B6C] whitespace-nowrap shrink-0 dark:text-[#34D399]"
+                            >
+                              Strict Verbatim-State
+                            </span>
+                            <span aria-hidden="true">·</span>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          data-testid="page-keep-full-btn"
+                          aria-pressed={Boolean(page.compactionImmune)}
+                          onClick={() => {
+                            if (onToggleCompactionImmune) {
+                              onToggleCompactionImmune();
+                            } else {
+                              onUpdatePageMeta({ compactionImmune: !page.compactionImmune });
+                            }
+                          }}
+                          title={
+                            page.compactionImmune
+                              ? 'Keep Full enabled — automated context sweeps will never compact this page.'
+                              : 'Click to lock this page so automated sweeps never boil it down.'
+                          }
+                          className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11.5px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+                            page.compactionImmune
+                              ? 'text-amber-700 hover:bg-amber-500/10 dark:text-amber-400'
+                              : 'text-[#787774] hover:bg-black/[0.05] hover:text-[#37352F] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-[#E6E5E1]'
+                          }`}
+                        >
+                          {page.compactionImmune ? (
+                            <Lock className="h-3 w-3 shrink-0" />
+                          ) : (
+                            <Unlock className="h-3 w-3 shrink-0 opacity-75" />
+                          )}
+                          <span>{page.compactionImmune ? 'Keep Full (Locked)' : 'Keep Full'}</span>
+                        </button>
+                      </>
                     )}
-                    <span>{page.compactionImmune ? 'Keep Full (Locked)' : 'Keep Full'}</span>
-                  </button>
-                </>
-              )}
+                  </>
+                );
+              })()}
               {!isReadOnly &&
                 onSweepCompletedTodosOnPage &&
                 orderedBlocks.some((b) => b.type === 'todo' && Boolean(b.checked)) && (
@@ -1908,14 +1954,17 @@ export function BlockEditor({
 
             {/* Compacted Context Provenance Banner (single-elevation, zero pills, zero thick left borders) */}
             {(() => {
-              const firstBlocksText = orderedBlocks
-                .slice(0, 4)
+              const scannedBlocksText = orderedBlocks
+                .slice(0, 24)
                 .map((b) => b.content || '')
                 .join('\n');
-              const archiveMatch = firstBlocksText.match(/Verbatim Archive:\s*`?(arch_[a-z0-9_]+)`?/i);
-              const countsMatch = firstBlocksText.match(
+              const archiveMatch = scannedBlocksText.match(/Verbatim Archive:\s*`?(arch_[a-z0-9_]+)`?/i);
+              const countsMatch = scannedBlocksText.match(
                 /Compacted Digest\s*\(([\d,]+)\s*→\s*([\d,]+)\s*chars/i
               );
+              const isStrictStateBanner =
+                page.compactedMeta?.triggerReason === 'strict_verbatim_state' ||
+                /Strict Owner-State|Strict Queue/i.test(scannedBlocksText);
               const detectedArchiveId = page.compactedMeta?.archiveId || archiveMatch?.[1] || null;
               if (!detectedArchiveId) return null;
 
@@ -1938,7 +1987,9 @@ export function BlockEditor({
                 >
                   <div className="flex min-w-0 flex-wrap items-center gap-1.5 leading-relaxed">
                     <Archive className="h-3.5 w-3.5 shrink-0 text-[#0F7B6C] dark:text-[#4DAB9A]" />
-                    <span className="font-medium">Compacted digest</span>
+                    <span className="font-medium">
+                      {isStrictStateBanner ? 'Strict Verbatim-State · History archived' : 'Compacted digest'}
+                    </span>
                     {origChars !== null && digChars !== null && (
                       <>
                         <span aria-hidden="true" className="text-[#9B9A97]">·</span>

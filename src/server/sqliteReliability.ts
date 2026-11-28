@@ -68,6 +68,86 @@ function pruneOldRollingBackups(backupsDir: string, maxKeep = 3): string[] {
   return entries.slice(0, maxKeep).map((e) => e.name);
 }
 
+export async function ensureSqliteIntegrityOrRecover(
+  prisma: PrismaClient
+): Promise<{ recovered: boolean; sourceBackup: string | null }> {
+  const dbPath = resolveActiveSqliteFilePath();
+  const walPath = `${dbPath}-wal`;
+  const shmPath = `${dbPath}-shm`;
+
+  const checkHealthy = async (): Promise<boolean> => {
+    try {
+      const rows = await prisma.$queryRawUnsafe<Array<{ quick_check?: string }>>(
+        'PRAGMA quick_check;'
+      );
+      const val = rows?.[0]?.quick_check ?? '';
+      return String(val).toLowerCase() === 'ok';
+    } catch {
+      return false;
+    }
+  };
+
+  if (await checkHealthy()) {
+    return { recovered: false, sourceBackup: null };
+  }
+
+  console.warn('[SQLite Self-Heal] Detected malformed SQLite database on startup; attempting recovery from rolling backups...');
+  await prisma.$disconnect().catch(() => {});
+
+  const backupsDir = getBackupsDirectory();
+  const quarantineDir = path.resolve(backupsDir, `corrupt-${Date.now()}`);
+  fs.mkdirSync(quarantineDir, { recursive: true });
+
+  for (const target of [dbPath, walPath, shmPath]) {
+    if (fs.existsSync(target)) {
+      const dest = path.resolve(quarantineDir, path.basename(target));
+      try {
+        fs.renameSync(target, dest);
+      } catch {
+        try {
+          fs.copyFileSync(target, dest);
+          fs.unlinkSync(target);
+        } catch {
+          // Best-effort quarantine
+        }
+      }
+    }
+  }
+
+  const candidates = fs.existsSync(backupsDir)
+    ? fs
+        .readdirSync(backupsDir)
+        .filter((f) => /^folio-rolling-[0-9]{8}-[0-9]{2}\.db$/.test(f))
+        .sort()
+        .reverse()
+    : [];
+
+  for (const candidateName of candidates) {
+    const candidatePath = path.resolve(backupsDir, candidateName);
+    if (!candidatePath.startsWith(backupsDir + path.sep) || !fs.existsSync(candidatePath)) {
+      continue;
+    }
+    try {
+      for (const sidecar of [walPath, shmPath]) {
+        if (fs.existsSync(sidecar)) fs.unlinkSync(sidecar);
+      }
+      fs.copyFileSync(candidatePath, dbPath);
+      await prisma.$connect();
+      if (await checkHealthy()) {
+        console.warn(`[SQLite Self-Heal] Successfully restored healthy database from ${candidateName}`);
+        return { recovered: true, sourceBackup: candidateName };
+      }
+      await prisma.$disconnect().catch(() => {});
+    } catch {
+      await prisma.$disconnect().catch(() => {});
+    }
+  }
+
+  // Last resort: reconnect so Prisma surfaces the underlying error cleanly if no healthy backup exists
+  await prisma.$connect().catch(() => {});
+  return { recovered: false, sourceBackup: null };
+}
+
 export async function runSqliteMaintenanceAndRollingBackup(
   prisma: PrismaClient,
   options: { forceSnapshot?: boolean } = {}
@@ -77,8 +157,12 @@ export async function runSqliteMaintenanceAndRollingBackup(
   }
   maintenanceInFlight = true;
   try {
-    await prisma.$queryRawUnsafe('PRAGMA busy_timeout = 5000;');
-    await prisma.$queryRawUnsafe('PRAGMA wal_checkpoint(TRUNCATE);');
+    await prisma.$queryRawUnsafe('PRAGMA busy_timeout = 10000;');
+    try {
+      await prisma.$queryRawUnsafe('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      // No-op when using DELETE journal mode
+    }
     await prisma.$queryRawUnsafe('PRAGMA optimize;');
     lastCheckpointIso = new Date().toISOString();
 

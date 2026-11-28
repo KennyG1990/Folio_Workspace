@@ -3,6 +3,7 @@ import type { PrismaClient } from '@prisma/client';
 import {
   DEFAULT_PROTECTED_PATTERNS,
   evaluateBoardClerkPlan,
+  evaluateRetirementCandidate,
   isWithinEditCooldown,
   type ClerkThreadInput,
 } from '../lib/boardClerk';
@@ -1434,10 +1435,52 @@ async function createVerifiedArchiveCopy(
   const verifiedMatch =
     saved.charLength === input.verbatimText.length &&
     saved.verbatimText === input.verbatimText;
+
+  // Also mirror into unified ColdArchiveSnapshot vault so 1-click Inspect & Restore work from Context Compactor
+  if (verifiedMatch && (input.sourceType === 'thread_retirement' || input.sourceType === 'thread_details')) {
+    const archId = `arch_${contentHash.slice(0, 10)}`;
+    const digestPreview =
+      typeof input.metadata?.digestPreview === 'string' && input.metadata.digestPreview.trim()
+        ? input.metadata.digestPreview.trim()
+        : input.verbatimText.slice(0, 320);
+    await prisma.coldArchiveSnapshot
+      .upsert({
+        where: { id: archId },
+        update: {},
+        create: {
+          id: archId,
+          workspaceId: 'default',
+          sourceKind: 'handoff_thread',
+          sourceId: input.sourceId,
+          sourceTitle:
+            input.sourceType === 'thread_details'
+              ? `${input.sourceTitle} · Details Archive`
+              : input.sourceTitle,
+          sourceIcon: input.sourceType === 'thread_details' ? '✂️' : '💬',
+          triggerReason:
+            input.sourceType === 'thread_details' ? 'clerk_details_trim' : 'clerk_retirement',
+          actorName:
+            typeof input.metadata?.approvedBy === 'string'
+              ? input.metadata.approvedBy
+              : 'Folio Board Clerk',
+          summaryEngine: 'board-clerk',
+          originalChars: input.verbatimText.length,
+          digestChars: digestPreview.length,
+          sha256Hash: contentHash,
+          verbatimMarkdown: input.verbatimText,
+          digestMarkdown: digestPreview,
+          isShelvedFromSearch: input.sourceType === 'thread_retirement',
+          linkedSuccessorId:
+            typeof input.metadata?.successor === 'string' ? input.metadata.successor : null,
+        },
+      })
+      .catch(() => null);
+  }
+
   return { id: saved.id, verifiedMatch };
 }
 
-async function loadClerkInputs(prisma: PrismaClient): Promise<{
+export async function loadClerkInputs(prisma: PrismaClient): Promise<{
   threads: ClerkThreadInput[];
   pages: Array<{ id: string; title: string; markdown: string }>;
 }> {
@@ -1482,6 +1525,20 @@ async function loadClerkInputs(prisma: PrismaClient): Promise<{
   }));
 
   return { threads, pages: rawPages };
+}
+
+export async function evaluateBoardClerkLive(prisma: PrismaClient) {
+  const [policy, inputs] = await Promise.all([
+    getClerkPolicy(prisma),
+    loadClerkInputs(prisma),
+  ]);
+  const plan = evaluateBoardClerkPlan({
+    threads: inputs.threads,
+    pages: inputs.pages,
+    policy,
+    nowMs: Date.now(),
+  });
+  return { policy, plan };
 }
 
 export async function runBoardClerk(
@@ -1603,6 +1660,7 @@ export async function runBoardClerk(
           sourceTitle: fresh.title,
           ownerAgent: trim.ownerAgent,
           verbatimText: trim.originalSummary,
+          metadata: { digestPreview: trim.trimmedSummary },
         });
         if (!copy.verifiedMatch) continue;
 
@@ -1669,6 +1727,7 @@ export async function runBoardClerk(
       skippedCooldownIds: plan.skippedCooldownIds,
       heaviestPages: plan.heaviestPages,
       duplicateTitles: plan.duplicateTitles,
+      queueStats: plan.queueStats,
       summaryLine,
     };
 
@@ -1725,7 +1784,14 @@ export async function approveRetirementBatch(
     onBoardEvent?: (evt: Record<string, unknown>) => void;
   }
 ): Promise<{ retired: Array<{ threadId: string; title: string; archiveId: string }>; skipped: Array<{ threadId: string; reason: string }> }> {
-  const policy = await getClerkPolicy(prisma);
+  const [policy, allVisible] = await Promise.all([
+    getClerkPolicy(prisma),
+    prisma.agentThread.findMany({
+      where: { archivedAt: null },
+      select: { id: true },
+    }),
+  ]);
+  const liveThreadIds = new Set(allVisible.map((r) => r.id));
   const retired: Array<{ threadId: string; title: string; archiveId: string }> = [];
   const skipped: Array<{ threadId: string; reason: string }> = [];
 
@@ -1734,20 +1800,55 @@ export async function approveRetirementBatch(
       where: { id: threadId },
       include: {
         messages: { orderBy: { createdAt: 'desc' }, take: 1, select: { createdAt: true } },
+        _count: { select: { messages: true } },
       },
     });
     if (!fresh || fresh.archivedAt) {
       skipped.push({ threadId, reason: 'Already archived or not found.' });
       continue;
     }
-    if (
-      isWithinEditCooldown(
-        { updatedAt: fresh.updatedAt, latestMessageAt: fresh.messages[0]?.createdAt ?? null },
-        Date.now(),
-        policy.editCooldownMinutes
-      )
-    ) {
-      skipped.push({ threadId, reason: `Modified within ${policy.editCooldownMinutes}m cooldown.` });
+
+    // Revalidate closure criteria, protected patterns, 30m cooldown, AND 6-hour hold immediately before retiring
+    const reeval = evaluateRetirementCandidate(
+      {
+        id: fresh.id,
+        title: fresh.title,
+        kind: fresh.kind,
+        priority: fresh.priority,
+        status: fresh.status,
+        fromAgent: fresh.fromAgent,
+        toAgent: fresh.toAgent,
+        claimedBy: fresh.claimedBy,
+        awaitingActor: fresh.awaitingActor,
+        verdict: fresh.verdict,
+        isProtected: fresh.isProtected,
+        isStandingChannel: fresh.isStandingChannel,
+        supersededByThreadId: fresh.supersededByThreadId,
+        lastCommitSha: fresh.lastCommitSha,
+        summary: fresh.summary,
+        messageCount: fresh._count.messages,
+        archivedAt: fresh.archivedAt,
+        clerkFlags: safeJsonParse<ClerkRowFlag[]>(fresh.clerkFlagsJson, []),
+        createdAt: fresh.createdAt,
+        updatedAt: fresh.updatedAt,
+        latestMessageAt: fresh.messages[0]?.createdAt ?? null,
+      },
+      liveThreadIds,
+      policy,
+      Date.now()
+    );
+    if (!reeval) {
+      skipped.push({
+        threadId,
+        reason: 'No longer meets strict closure criteria (Awaiting=Nobody + VERIFIED/WITHDRAWN or verified successor).',
+      });
+      continue;
+    }
+    if (!reeval.eligibleNow) {
+      skipped.push({
+        threadId,
+        reason: reeval.blockedBy || `Blocked by ${policy.retirementWaitHours}h retirement hold or ${policy.editCooldownMinutes}m cooldown.`,
+      });
       continue;
     }
 
@@ -1768,7 +1869,12 @@ export async function approveRetirementBatch(
       sourceTitle: fresh.title,
       ownerAgent: fresh.claimedBy || fresh.fromAgent,
       verbatimText: verbatimPayload,
-      metadata: { approvedBy: input.approvedBy || 'workspace-user' },
+      metadata: {
+        approvedBy: input.approvedBy || 'workspace-user',
+        commit: fresh.lastCommitSha,
+        successor: fresh.supersededByThreadId,
+        digestPreview: `Retired verified row (${fresh.verdict} · Awaiting ${fresh.awaitingActor}${fresh.lastCommitSha ? ` · Commit ${fresh.lastCommitSha.slice(0, 7)}` : ''}).`,
+      },
     });
     if (!copy.verifiedMatch) {
       skipped.push({ threadId, reason: 'Archive copy length verification failed.' });

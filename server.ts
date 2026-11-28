@@ -294,6 +294,7 @@ import {
 } from './src/lib/activeProjectReadiness';
 import {
   clipExternalUrlToMarkdown,
+  ensureSqliteIntegrityOrRecover,
   getSqliteHealthTelemetry,
   runSqliteMaintenanceAndRollingBackup,
 } from './src/server/sqliteReliability';
@@ -484,9 +485,15 @@ function broadcastAgentBoardEvent(event: Record<string, unknown>) {
 
 async function seedDefaultDatabaseState(): Promise<void> {
   try {
-    await prisma.$queryRawUnsafe('PRAGMA journal_mode = WAL;');
-    await prisma.$queryRawUnsafe('PRAGMA synchronous = NORMAL;');
-    await prisma.$queryRawUnsafe('PRAGMA busy_timeout = 5000;');
+    // Use crash-safe DELETE journal mode + FULL sync by default so container overlayfs restarts
+    // never leave desynced -wal/-shm sidecars. Opt into WAL on dedicated ext4 volumes via env.
+    const desiredJournalMode =
+      process.env.FOLIO_SQLITE_JOURNAL_MODE?.toUpperCase() === 'WAL' ? 'WAL' : 'DELETE';
+    await prisma.$queryRawUnsafe(`PRAGMA journal_mode = ${desiredJournalMode};`);
+    await prisma.$queryRawUnsafe(
+      desiredJournalMode === 'WAL' ? 'PRAGMA synchronous = NORMAL;' : 'PRAGMA synchronous = FULL;'
+    );
+    await prisma.$queryRawUnsafe('PRAGMA busy_timeout = 10000;');
   } catch {
     // SQLite pragma optional
   }
@@ -736,6 +743,7 @@ async function seedDefaultDatabaseState(): Promise<void> {
 }
 
 async function bootstrapServer() {
+  await ensureSqliteIntegrityOrRecover(prisma);
   await seedDefaultDatabaseState();
   await seedDefaultExternalAppDatabases(prisma);
   await seedInitialAgentAuditTrail(prisma);
@@ -3652,14 +3660,6 @@ async function bootstrapServer() {
       },
     },
     {
-      name: 'run_board_clerk',
-      description: 'Run the deterministic zero-LLM Board Clerk (dry_run or execute) to check caps, 300-char Details, 6h retirement eligibility, and flags.',
-      inputSchema: {
-        type: 'object',
-        properties: { mode: { type: 'string', enum: ['dry_run', 'execute'] } },
-      },
-    },
-    {
       name: 'get_clerk_status',
       description: 'Read current Board Clerk policy thresholds, latest run ledger, pending retirement batch, and archive entry count.',
       inputSchema: { type: 'object', properties: {} },
@@ -3951,7 +3951,7 @@ async function bootstrapServer() {
     },
     {
       name: 'list_compaction_candidates',
-      description: 'Discover oversized (>15,000 chars), Finished/Done/Shipped, stale, or checked-todo Folio pages and handoff threads ready to be boiled down and cold-archived.',
+      description: 'Discover oversized pages (respecting Strict Verbatim-State mode for ## STATE pages and THE QUEUE, Protected Patterns, and 30m cooldown) plus Board Clerk 6-hour retirement candidates, 20-row cap metrics, and duplicate title warnings.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -3964,16 +3964,21 @@ async function bootstrapServer() {
     },
     {
       name: 'compact_page_to_digest',
-      description: 'Atomically freeze the 100% verbatim page in the Cold Archive Vault (SHA-256 verified), boil the live page down to ~1,000 characters with a permanent archive link, and optionally link to a continuation page.',
+      description: 'Atomically freeze the 100% verbatim page in the Cold Archive Vault (SHA-256 verified). Pages with ## STATE or THE QUEUE automatically run in zero-LLM Strict Verbatim-State mode (keeping STATE word-for-word untouched and archiving only history below it); regular notes boil down to ~1,000 characters.',
       inputSchema: {
         type: 'object',
         properties: {
           pageId: { type: 'string', description: 'Authorized Folio page ID to compact' },
+          mode: {
+            type: 'string',
+            enum: ['auto', 'strict_verbatim_state', 'ai_digest'],
+            description: 'Defaults to auto (enforces Strict Verbatim-State on STATE/QUEUE pages and AI digest on regular notes).',
+          },
           digestMarkdown: {
             type: 'string',
-            description: 'Optional ~1,000-character boiled-down summary authored by Codex/Claude. Omit to use Folio built-in distiller.',
+            description: 'Optional ~1,000-character boiled-down summary authored by Codex/Claude for regular notes. Omit on STATE pages to preserve verbatim STATE automatically.',
           },
-          targetDigestChars: { type: 'number', description: 'Target character ceiling (default 1000)' },
+          targetDigestChars: { type: 'number', description: 'Target character ceiling for regular notes (default 1000)' },
           linkedSuccessorId: {
             type: 'string',
             description: 'Optional new page or thread ID to link the archived context into',
@@ -3988,7 +3993,7 @@ async function bootstrapServer() {
     },
     {
       name: 'archive_finished_item',
-      description: 'Archive a Finished/Done/Shipped page or resolved Agent Board handoff thread into the Cold Archive Vault and link the original conversation into a new page or thread.',
+      description: 'Archive a Finished/Done/Shipped page or verified Agent Board handoff thread into the Cold Archive Vault and link the original conversation into a new page or thread.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -3999,6 +4004,35 @@ async function bootstrapServer() {
           linkedSuccessorPageId: { type: 'string', description: 'Optional Folio page ID to stamp with the archived conversation link' },
         },
         required: ['sourceKind', 'sourceId'],
+      },
+    },
+    {
+      name: 'run_board_clerk',
+      description: 'Run Folio deterministic zero-LLM Board Clerk (dry_run or execute): enforces protected patterns, 30-min edit cooldown, 20-row active cap, 300-char Details trimming, 30-comment successor flags, and 6-hour retirement hold with approval batch gating.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          mode: {
+            type: 'string',
+            enum: ['dry_run', 'execute'],
+            description: 'dry_run previews board hygiene without writing; execute trims >300-char Details, adds 1/day flags, and builds the 6h retirement approval batch.',
+          },
+        },
+      },
+    },
+    {
+      name: 'approve_clerk_retirement_batch',
+      description: 'Revalidate 30-minute cooldown, 6-hour retirement wait, and strict closure criteria (Awaiting=Nobody + VERIFIED/WITHDRAWN or verified successor) for approved thread IDs, archive each verbatim into SHA-256 Cold Archive, and retire them.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          threadIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'List of eligible AgentThread IDs from the pending retirement batch',
+          },
+        },
+        required: ['threadIds'],
       },
     },
     {
@@ -4246,13 +4280,34 @@ async function bootstrapServer() {
         const toolName = String(params.name || '');
         const args = (params.arguments || {}) as Record<string, unknown>;
 
+        // Enforce OAuth write scope BEFORE guardrails on Board Clerk write actions so read-only tokens always receive 403
+        const isBoardClerkWrite =
+          (toolName === 'run_board_clerk' && String(args.mode || '') === 'execute') ||
+          toolName === 'approve_clerk_retirement_batch' ||
+          toolName === 'approve_retirement_batch';
+        if (isBoardClerkWrite && !auth.scopes.includes('pages:write')) {
+          await recordAudit(
+            auth.providerType,
+            'POST',
+            '/api/mcp',
+            403,
+            startMs,
+            `MCP ${toolName} missing pages:write`
+          );
+          res.status(403).json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            error: { code: -32003, message: `Forbidden: pages:write scope required for ${toolName}.` },
+          });
+          return;
+        }
+
         // Enforce per-agent MCP write quotas, channel ACLs & human approval gates
         const writeTools = new Set([
           'create_handoff_thread',
           'update_handoff_thread',
           'claim_handoff_thread',
           'post_agent_message',
-          'run_board_clerk',
           'create_page',
           'append_markdown',
           'attach_file',
@@ -4266,10 +4321,9 @@ async function bootstrapServer() {
           'propose_project_change',
         ]);
         const isWikiCompoundWrite = toolName === 'wiki_query' && Boolean(args.saveToWiki);
-        if (writeTools.has(toolName) || isWikiCompoundWrite) {
+        if (writeTools.has(toolName) || isWikiCompoundWrite || isBoardClerkWrite) {
           const isDestructive =
-            (toolName === 'run_board_clerk' && String(args.mode || '') === 'execute') ||
-            (toolName === 'update_handoff_thread' && Boolean(args.archived));
+            toolName === 'update_handoff_thread' && Boolean(args.archived);
           const guard = await checkAgentMcpGuardrail(prisma, {
             clientId: auth.clientId,
             actionType: toolName,
@@ -4632,21 +4686,6 @@ async function bootstrapServer() {
           return;
         }
 
-        if (toolName === 'run_board_clerk') {
-          const mode = args.mode === 'execute' ? 'execute' : 'dry_run';
-          const run = await runBoardClerk(prisma, {
-            mode,
-            triggeredBy: `mcp:${auth.clientName}`,
-            onBoardEvent: broadcastAgentBoardEvent,
-          });
-          res.json({
-            jsonrpc: '2.0',
-            id: rpcId,
-            result: { content: [{ type: 'text', text: JSON.stringify({ run }, null, 2) }] },
-          });
-          return;
-        }
-
         if (toolName === 'get_clerk_status') {
           const [policy, runs, archiveCount] = await Promise.all([
             getClerkPolicy(prisma),
@@ -4669,6 +4708,14 @@ async function bootstrapServer() {
         }
 
         if (toolName === 'approve_retirement_batch') {
+          if (!auth.scopes.includes('pages:write')) {
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: 'Forbidden: pages:write scope required to approve retirement batches.' },
+            });
+            return;
+          }
           const threadIds = Array.isArray(args.threadIds) ? args.threadIds.map(String) : [];
           const result = await approveRetirementBatch(prisma, {
             threadIds,
@@ -5698,6 +5745,17 @@ async function bootstrapServer() {
                   text: JSON.stringify(
                     {
                       policy: preview.policy,
+                      clerkPolicy: preview.clerkPolicy,
+                      boardSummary: {
+                        visibleRows: preview.clerkPlan.visibleRowsBefore,
+                        activeRows: preview.clerkPlan.activeRowsBefore,
+                        activeCap: preview.clerkPolicy.activeCap,
+                        standingRows: preview.clerkPlan.standingRows,
+                        supersededRows: preview.clerkPlan.supersededRows,
+                        overCapBy: preview.clerkPlan.overCapBy,
+                        duplicateTitles: preview.clerkPlan.duplicateTitles,
+                        queueStats: preview.clerkPlan.queueStats,
+                      },
                       pageCandidates: preview.candidates,
                       threadCandidates: preview.threadCandidates,
                     },
@@ -5763,13 +5821,19 @@ async function bootstrapServer() {
             }
           }
 
+          const modeArg =
+            args.mode === 'strict_verbatim_state' || args.mode === 'ai_digest'
+              ? args.mode
+              : 'auto';
+
           const compacted = await compactPageAtomic(
             prisma,
             {
               pageId,
               actorName: auth.clientName || 'Codex MCP',
               clientId: auth.clientId,
-              triggerReason: 'codex_mcp',
+              triggerReason: modeArg === 'strict_verbatim_state' ? 'strict_verbatim_state' : 'codex_mcp',
+              compactionMode: modeArg,
               customDigestMarkdown: typeof args.digestMarkdown === 'string' ? args.digestMarkdown : null,
               targetDigestChars:
                 typeof args.targetDigestChars === 'number' ? args.targetDigestChars : undefined,
@@ -6029,6 +6093,79 @@ async function bootstrapServer() {
             jsonrpc: '2.0',
             id: rpcId,
             result: { content: [{ type: 'text', text: JSON.stringify(restored, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'run_board_clerk') {
+          const mode = args.mode === 'execute' ? 'execute' : 'dry_run';
+          if (mode === 'execute' && !auth.scopes.includes('pages:write')) {
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: 'Forbidden: pages:write scope required to execute Board Clerk.' },
+            });
+            return;
+          }
+          try {
+            const run = await runBoardClerk(prisma, {
+              mode,
+              triggeredBy: auth.clientName || 'Codex MCP',
+              onBoardEvent: broadcastAgentBoardEvent,
+            });
+            await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP run_board_clerk (${mode}): ${run.summaryLine}`);
+            res.json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              result: { content: [{ type: 'text', text: JSON.stringify(run, null, 2) }] },
+            });
+          } catch (err) {
+            res.status(409).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: err instanceof Error ? err.message : 'Board Clerk busy' },
+            });
+          }
+          return;
+        }
+
+        if (toolName === 'approve_clerk_retirement_batch') {
+          if (!auth.scopes.includes('pages:write')) {
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: 'Forbidden: pages:write scope required to approve retirement batches.' },
+            });
+            return;
+          }
+          const threadIds = Array.isArray(args.threadIds)
+            ? args.threadIds.map((id: unknown) => String(id || '').trim()).filter(Boolean)
+            : [];
+          if (threadIds.length === 0) {
+            res.status(400).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32602, message: 'threadIds array with at least one ID is required.' },
+            });
+            return;
+          }
+          const batchResult = await approveRetirementBatch(prisma, {
+            threadIds,
+            approvedBy: auth.clientName || 'Codex MCP',
+            onBoardEvent: broadcastAgentBoardEvent,
+          });
+          await recordAudit(
+            auth.providerType,
+            'POST',
+            '/api/mcp',
+            200,
+            startMs,
+            `MCP approve_clerk_retirement_batch -> ${batchResult.retired.length} retired, ${batchResult.skipped.length} skipped`
+          );
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(batchResult, null, 2) }] },
           });
           return;
         }
@@ -7189,6 +7326,10 @@ async function bootstrapServer() {
     sweepIntervalMinutes: z.number().int().min(5).max(1440).optional(),
     protectedPageIds: z.array(z.string().min(1).max(128)).max(500).optional(),
     finishedKeywords: z.array(z.string().min(2).max(40)).max(30).optional(),
+    protectedPatterns: z.array(z.string().min(2).max(80)).max(50).optional(),
+    ownerPageStateMaxChars: z.number().int().min(300).max(10000).optional(),
+    ownerPageBodyMaxChars: z.number().int().min(5000).max(200000).optional(),
+    queueMaxChars: z.number().int().min(1000).max(50000).optional(),
   });
 
   app.patch('/api/compactor/policy', adminLockGuard, async (req, res) => {
@@ -7229,8 +7370,17 @@ async function bootstrapServer() {
 
   const SinglePageCompactSchema = z.object({
     triggerReason: z
-      .enum(['finished_status', 'char_limit', 'completed_tasks', 'stale_age', 'codex_mcp', 'manual'])
+      .enum([
+        'finished_status',
+        'char_limit',
+        'completed_tasks',
+        'stale_age',
+        'codex_mcp',
+        'strict_verbatim_state',
+        'manual',
+      ])
       .optional(),
+    compactionMode: z.enum(['auto', 'strict_verbatim_state', 'ai_digest']).optional(),
     customDigestMarkdown: z.string().max(12000).optional(),
     targetDigestChars: z.number().int().min(400).max(4000).optional(),
     shelveFromSearch: z.boolean().optional(),
@@ -7251,6 +7401,7 @@ async function bootstrapServer() {
         pageId,
         actorName: parsed.data.actorName || 'Workspace Owner',
         triggerReason: parsed.data.triggerReason,
+        compactionMode: parsed.data.compactionMode,
         customDigestMarkdown: parsed.data.customDigestMarkdown ?? null,
         targetDigestChars: parsed.data.targetDigestChars,
         shelveFromSearch: parsed.data.shelveFromSearch,

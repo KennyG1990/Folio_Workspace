@@ -4,6 +4,7 @@ import type {
   ClerkRetirementCandidate,
   ClerkRowFlag,
 } from '../types/notion';
+import { analyzePageCompactionStructure } from './contextCompactorEngine';
 
 export interface ClerkThreadInput {
   id: string;
@@ -58,6 +59,15 @@ export interface ClerkEvaluationPlan {
   flagsToAdd: Array<{ threadId: string; title: string; flag: ClerkRowFlag }>;
   heaviestPages: ClerkHeavyPageStat[];
   duplicateTitles: string[];
+  queueStats: {
+    pageId: string;
+    title: string;
+    totalChars: number;
+    stateAndListChars: number;
+    historyChars: number;
+    overQueueLimit: boolean;
+    needsOwnerCompact: boolean;
+  } | null;
 }
 
 export const DEFAULT_PROTECTED_PATTERNS = [
@@ -365,14 +375,41 @@ export function evaluateBoardClerkPlan(input: {
     }
   }
 
-  // 3. Measure 5 heaviest owner pages & detect duplicate "(1)" titles
-  const heaviestPages: ClerkHeavyPageStat[] = input.pages
-    .map((p) => ({
+  // 3. Measure 5 heaviest owner pages (with Strict Verbatim-State breakdown), THE QUEUE, & duplicate "(1)" titles
+  let queueStats: ClerkEvaluationPlan['queueStats'] = null;
+  const analyzedPages = input.pages.map((p) => {
+    const analysis = analyzePageCompactionStructure(p.title, p.markdown, {
+      protectedPatterns: policy.protectedPatterns,
+      ownerPageStateMaxChars: policy.ownerPageStateMaxChars,
+      queueMaxChars: policy.queueMaxChars,
+    });
+    if (analysis.isQueuePage && !queueStats) {
+      queueStats = {
+        pageId: p.id,
+        title: p.title,
+        totalChars: p.markdown.length,
+        stateAndListChars: analysis.stateChars,
+        historyChars: analysis.historyChars,
+        overQueueLimit: p.markdown.length > policy.queueMaxChars,
+        needsOwnerCompact: analysis.budgetWarning === 'QUEUE_NEEDS_OWNER_COMPACT',
+      };
+    }
+    const bodyLimit =
+      analysis.mode === 'strict_queue' ? policy.queueMaxChars : policy.ownerPageBodyMaxChars;
+    return {
       pageId: p.id,
       title: p.title,
       charCount: p.markdown.length,
-      overBodyLimit: p.markdown.length > policy.ownerPageBodyMaxChars,
-    }))
+      overBodyLimit: p.markdown.length > bodyLimit,
+      pageMode: analysis.mode,
+      stateChars: analysis.stateChars,
+      historyChars: analysis.historyChars,
+      budgetWarning: analysis.budgetWarning,
+      budgetWarningDetail: analysis.budgetWarningDetail,
+    } satisfies ClerkHeavyPageStat;
+  });
+
+  const heaviestPages: ClerkHeavyPageStat[] = analyzedPages
     .sort((a, b) => b.charCount - a.charCount)
     .slice(0, 5);
 
@@ -404,5 +441,6 @@ export function evaluateBoardClerkPlan(input: {
     flagsToAdd,
     heaviestPages,
     duplicateTitles,
+    queueStats,
   };
 }
