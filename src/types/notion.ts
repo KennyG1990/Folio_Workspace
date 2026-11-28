@@ -2097,3 +2097,109 @@ export interface ApplicationReceiptItem {
   createdAt: string;
 }
 
+// ---------------------------------------------------------------------------
+// Unified Agent Permissions Matrix, Per-Project Overrides & Delegation Receipts
+// ---------------------------------------------------------------------------
+
+export interface PermissionActorRecord {
+  id: string;
+  clientId: string;
+  name: string;
+  providerType: string;
+  isBuiltInCopilot: boolean;
+  scopes: string[];
+  effectiveCapabilities: string[];
+  presetId: 'read_only' | 'builder' | 'board_clerk' | 'full_delegate' | 'custom';
+  allowedPageIds: string[];
+  allowedChannels: string[];
+  maxWritesPerHour: number;
+  requireApprovalForDestructive: boolean;
+  enabled: boolean;
+  activeTokenCount: number;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+export interface ProjectPolicyOverrideRecord {
+  id: string;
+  projectId: string;
+  projectTitle: string;
+  autoEnabled: boolean | null;
+  maxPageChars: number | null;
+  targetDigestChars: number | null;
+  staleDays: number | null;
+  editCooldownMinutes: number | null;
+  retirementWaitHours: number | null;
+  activeCap: number | null;
+  maxDetailsChars: number | null;
+  ownerPageStateMaxChars: number | null;
+  ownerPageBodyMaxChars: number | null;
+  queueMaxChars: number | null;
+  requireApprovalForRetirement: boolean | null;
+  protectedPatterns: string[] | null;
+  overriddenFields: string[];
+  effective: {
+    autoEnabled: boolean;
+    maxPageChars: number;
+    targetDigestChars: number;
+    staleDays: number;
+    editCooldownMinutes: number;
+    retirementWaitHours: number;
+    activeCap: number;
+    maxDetailsChars: number;
+    ownerPageStateMaxChars: number;
+    ownerPageBodyMaxChars: number;
+    queueMaxChars: number;
+    requireApprovalForRetirement: boolean;
+    protectedPatterns: string[];
+  };
+  updatedAt: string;
+  createdAt: string;
+}
+
+export interface DelegationReceiptRecord {
+  id: string;
+  actorId: string;
+  actorName: string;
+  toolName: string;
+  requiredScope: string;
+  summary: string;
+  targetType:
+    | 'policy_update'
+    | 'project_policy_override'
+    | 'key_create'
+    | 'key_update'
+    | 'thread_create'
+    | 'thread_update'
+    | 'clerk_retire_batch'
+    | 'page_compact';
+  targetId: string;
+  beforeSnapshot: Record<string, unknown>;
+  afterSnapshot: Record<string, unknown>;
+  undoneAt: string | null;
+  undoneBy: string | null;
+  createdAt: string;
+  oneTimeAccessToken?: string | null;
+}
+
+export interface DelegationBlockedAction {
+  toolName: string;
+  requiredScope: string;
+  reason: string;
+}
+
+export interface DelegationRunResponse {
+  reply: string;
+  receipts: DelegationReceiptRecord[];
+  blockedActions: DelegationBlockedAction[];
+  actorCapabilities: string[];
+  toolCallsExecuted: Array<{
+    toolName: string;
+    ok: boolean;
+    summary: string;
+    receiptId?: string;
+    blockedReason?: string;
+    requiredScope?: string;
+  }>;
+  modelUsed: string;
+}

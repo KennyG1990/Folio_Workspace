@@ -40,6 +40,7 @@ import type {
   TriggerEventType,
 } from '../types/notion';
 import type { VaultClientState } from '../hooks/useWorkspaceEngine';
+import { UnifiedPermissionsMatrix } from './UnifiedPermissionsMatrix';
 
 export type SettingsModalTab = 'mcp' | 'routes' | 'ai' | 'automations' | 'vault';
 
@@ -713,7 +714,7 @@ export function SettingsModal({
             }`}
           >
             <Terminal className="h-4 w-4 shrink-0" />
-            MCP &amp; API OAuth
+            Permissions &amp; MCP
           </button>
 
           <button
@@ -808,9 +809,11 @@ export function SettingsModal({
           </div>
 
           <div ref={contentScrollRef} className="flex-1 space-y-6 overflow-y-auto p-6">
-            {/* TAB 1: MCP & OAUTH */}
+            {/* TAB 1: UNIFIED AGENT PERMISSIONS & MCP OAUTH */}
             {tab === 'mcp' && (
               <>
+                <UnifiedPermissionsMatrix onActorsChanged={loadBackendData} />
+
                 {/* Google Gemini Antigravity Direct Account OAuth 2.0 PKCE Card */}
                 <div
                   data-testid="antigravity-oauth-card"

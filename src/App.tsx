@@ -567,11 +567,13 @@ export default function App() {
 
   const [aiPanel, setAiPanel] = useState<{
     open: boolean;
+    mode?: 'delegate' | 'write';
     task: AiTaskType;
     targetBlockId: string | null;
     sourceText: string;
   }>({
     open: false,
+    mode: 'delegate',
     task: 'generate',
     targetBlockId: null,
     sourceText: '',
@@ -4497,6 +4499,16 @@ export default function App() {
           ) : activeView === 'context-compactor' ? (
             <ContextCompactorView
               wsEventTick={engine.agentBoardEventTick}
+              onOpenDelegate={() =>
+                setAiPanel({
+                  open: true,
+                  mode: 'delegate',
+                  task: 'generate',
+                  targetBlockId: null,
+                  sourceText: '',
+                })
+              }
+              onOpenPermissions={() => setSettingsModal({ open: true, tab: 'mcp' })}
               onOpenPage={(pageId) => {
                 if (engine.workspace.pages[pageId]) {
                   navigateToPage(pageId);
@@ -5099,6 +5111,7 @@ export default function App() {
         <Suspense fallback={null}>
           <AiAssistPanel
             isOpen={aiPanel.open}
+            initialMode={aiPanel.mode || 'delegate'}
             initialTask={aiPanel.task}
             sourceText={aiPanel.sourceText}
             pageTitle={activePage?.title}
@@ -5107,6 +5120,7 @@ export default function App() {
             onInsertBelow={handleInsertAiMarkdown}
             onReplaceBlock={handleReplaceAiBlock}
             onSendToAgentBoard={handleSendAiDraftToAgentBoard}
+            onOpenPermissions={() => setSettingsModal({ open: true, tab: 'mcp' })}
           />
         </Suspense>
       )}
