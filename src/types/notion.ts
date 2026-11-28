@@ -1249,6 +1249,11 @@ export interface ClerkHeavyPageStat {
   title: string;
   charCount: number;
   overBodyLimit: boolean;
+  pageMode?: 'protected_pattern' | 'strict_verbatim_state' | 'strict_queue' | 'regular_note';
+  stateChars?: number;
+  historyChars?: number;
+  budgetWarning?: 'OVER_STATE_BUDGET' | 'QUEUE_NEEDS_OWNER_COMPACT' | null;
+  budgetWarningDetail?: string | null;
 }
 
 export interface ClerkRunReport {
@@ -1268,6 +1273,15 @@ export interface ClerkRunReport {
   skippedCooldownIds: string[];
   heaviestPages: ClerkHeavyPageStat[];
   duplicateTitles: string[];
+  queueStats?: {
+    pageId: string;
+    title: string;
+    totalChars: number;
+    stateAndListChars: number;
+    historyChars: number;
+    overQueueLimit: boolean;
+    needsOwnerCompact: boolean;
+  } | null;
   summaryLine: string;
 }
 

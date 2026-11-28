@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  analyzePageCompactionStructure,
   buildSuccessorContinuationHeader,
   compileDeterministicDigest,
+  compileStrictVerbatimStateTrim,
   DEFAULT_COMPACTION_POLICY,
   evaluatePageCompactionCandidate,
   matchesFinishedSignal,
+  matchesProtectedTitlePattern,
   mergeRestoredVerbatimWithInterimEdits,
   sweepCompletedTodoLines,
 } from './contextCompactorEngine';
@@ -221,4 +224,177 @@ test('1-click restore returns exact verbatim original when untouched and preserv
   });
   assert.ok(linkHeader.includes('[[Session 14 — Finished]] (`thread_old_session`, 48,920 chars)'));
   assert.ok(linkHeader.includes('Verbatim Archive: `arch_chain_1`'));
+});
+
+test('Strict Verbatim-State owner page keeps STATE character-for-character verbatim, strips history below, and preserves child links', () => {
+  const exactStateBlock = [
+    '## STATE',
+    '- Next actor: Codex-Ops -> validate live migration build `e91a4bc`',
+    '- Build: dev-2026-10-28 (SHA e91a4bc)',
+    '- Proof vs Watch: Proof PASS on smoke suite; watching memory ceiling < 640MB',
+    '- Settings: retirementHoldHours=6, editCooldownMinutes=30',
+    '- Rollback: restore snapshot `snap_20261028`',
+  ].join('\n');
+
+  const historyChunk = 'Historical session transcript line with old logs and stack traces. '.repeat(520);
+  const ownerPage = [
+    exactStateBlock,
+    '',
+    '## History',
+    'Referenced child docs: [[Child Architecture Spec]] and [[Deploy Runbook]].',
+    historyChunk,
+  ].join('\n');
+
+  assert.ok(ownerPage.length > 30_000, `Expected >30k chars, got ${ownerPage.length}`);
+
+  const evalRes = evaluatePageCompactionCandidate(
+    {
+      id: 'page_owner_ken',
+      title: 'Ken — Owner Page',
+      markdown: ownerPage,
+      updatedAtMs: TWO_HOURS_AGO,
+    },
+    DEFAULT_COMPACTION_POLICY,
+    NOW
+  );
+
+  assert.equal(evalRes.pageMode, 'strict_verbatim_state');
+  assert.equal(evalRes.qualifies, true);
+  assert.equal(evalRes.triggerReason, 'strict_verbatim_state');
+  assert.equal(evalRes.budgetWarning, null);
+
+  const { trimmedMarkdown, analysis } = compileStrictVerbatimStateTrim('Ken — Owner Page', ownerPage, {
+    archiveId: 'arch_owner_verbatim_1',
+  });
+
+  // Top STATE block MUST be preserved 100% character-for-character verbatim with zero paraphrasing
+  assert.ok(trimmedMarkdown.startsWith(exactStateBlock));
+  assert.equal(analysis.stateBlockMarkdown, exactStateBlock);
+  assert.ok(trimmedMarkdown.includes('Verbatim Archive: `arch_owner_verbatim_1`'));
+  assert.ok(trimmedMarkdown.includes('[[Child Architecture Spec]]'));
+  assert.ok(trimmedMarkdown.includes('[[Deploy Runbook]]'));
+  assert.ok(!trimmedMarkdown.includes('Historical session transcript line'));
+  assert.ok(trimmedMarkdown.length < 2_500);
+});
+
+test('oversized STATE (>1,500 chars) without history emits OVER_STATE_BUDGET and refuses truncation', () => {
+  const oversizedState = [
+    '## STATE',
+    'Owner verbatim checkpoint detail that must never be rewritten or truncated by AI. '.repeat(26),
+  ].join('\n');
+
+  assert.ok(oversizedState.length > 1_500);
+
+  const analysis = analyzePageCompactionStructure('Codex — Owner Page', oversizedState);
+  assert.equal(analysis.mode, 'strict_verbatim_state');
+  assert.equal(analysis.budgetWarning, 'OVER_STATE_BUDGET');
+  assert.equal(analysis.historyChars, 0);
+
+  const evalRes = evaluatePageCompactionCandidate(
+    {
+      id: 'page_over_state',
+      title: 'Codex — Owner Page',
+      markdown: oversizedState,
+      updatedAtMs: TWO_HOURS_AGO,
+    },
+    DEFAULT_COMPACTION_POLICY,
+    NOW
+  );
+
+  assert.equal(evalRes.qualifies, false);
+  assert.equal(evalRes.skippedReason, 'owner_state_requires_manual_edit');
+  assert.equal(evalRes.budgetWarning, 'OVER_STATE_BUDGET');
+});
+
+test('THE QUEUE preserves ranked list verbatim, trims historical checkpoints, and flags QUEUE_NEEDS_OWNER_COMPACT when active list exceeds 6,000 chars', () => {
+  const activeRankedList = [
+    '## STATE',
+    'Ranked queue owned by Ken.',
+    '',
+    '1. [P0] Ship Strict Verbatim-State Compactor',
+    '2. [P1] Verify 6-hour Board Clerk approval batch',
+  ].join('\n');
+
+  const queueWithHistory = [
+    activeRankedList,
+    '',
+    '## Historical Checkpoints',
+    'Archive note pointing to [[Legacy Release Notes]].',
+    'Archived queue iteration snapshot. '.repeat(220),
+  ].join('\n');
+
+  assert.ok(queueWithHistory.length > 6_000);
+
+  const evalRes = evaluatePageCompactionCandidate(
+    {
+      id: 'page_the_queue',
+      title: 'THE QUEUE',
+      markdown: queueWithHistory,
+      updatedAtMs: TWO_HOURS_AGO,
+    },
+    DEFAULT_COMPACTION_POLICY,
+    NOW
+  );
+  assert.equal(evalRes.pageMode, 'strict_queue');
+  assert.equal(evalRes.qualifies, true);
+  assert.equal(evalRes.budgetWarning, null);
+
+  const { trimmedMarkdown } = compileStrictVerbatimStateTrim('THE QUEUE', queueWithHistory, {
+    archiveId: 'arch_queue_1',
+  });
+  assert.ok(trimmedMarkdown.startsWith(activeRankedList));
+  assert.ok(trimmedMarkdown.includes('[[Legacy Release Notes]]'));
+  assert.ok(!trimmedMarkdown.includes('Archived queue iteration snapshot'));
+
+  // Negative path: active ranked list itself > 6,000 chars with no history below
+  const bloatedActiveQueue = `## STATE\n${'1. Ranked active queue entry with owner-written details and verdict links.\n'.repeat(100)}`;
+  assert.ok(bloatedActiveQueue.length > 6_000);
+
+  const bloatedEval = evaluatePageCompactionCandidate(
+    {
+      id: 'page_the_queue_bloated',
+      title: 'THE QUEUE',
+      markdown: bloatedActiveQueue,
+      updatedAtMs: TWO_HOURS_AGO,
+    },
+    DEFAULT_COMPACTION_POLICY,
+    NOW
+  );
+  assert.equal(bloatedEval.qualifies, false);
+  assert.equal(bloatedEval.skippedReason, 'owner_state_requires_manual_edit');
+  assert.equal(bloatedEval.budgetWarning, 'QUEUE_NEEDS_OWNER_COMPACT');
+});
+
+test('Protected Title Patterns always block compaction regardless of page size or forceManual', () => {
+  const protectedTitles = [
+    'CONTRACT - READ FIRST',
+    'DEPLOY LOCK (Production)',
+    'Live JOBS Board',
+    'CLERK Log & Ledger',
+    'START HERE — Workspace Guide',
+    'PAPER-LITE-1 Protocol',
+  ];
+
+  const hugeBody = 'X'.repeat(45_000);
+
+  for (const title of protectedTitles) {
+    assert.ok(matchesProtectedTitlePattern(title), `Expected ${title} to match protected pattern`);
+
+    const evalRes = evaluatePageCompactionCandidate(
+      {
+        id: `page_prot_${title.slice(0, 8)}`,
+        title,
+        markdown: hugeBody,
+        updatedAtMs: TWENTY_DAYS_AGO,
+      },
+      DEFAULT_COMPACTION_POLICY,
+      NOW,
+      { forceManual: true, ignoreCooldown: true }
+    );
+
+    assert.equal(evalRes.pageMode, 'protected_pattern');
+    assert.equal(evalRes.qualifies, false);
+    assert.equal(evalRes.skippedReason, 'protected_pattern');
+    assert.ok(evalRes.matchedProtectedPattern);
+  }
 });
