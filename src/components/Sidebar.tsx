@@ -122,6 +122,7 @@ interface SidebarProps {
   onSelectDiscordBots: () => void;
   onSelectApiRegistry: () => void;
   onSelectContextCompactor?: () => void;
+  onSelectGuardrails?: () => void;
   onCreatePage: (parentId?: string | null, pageType?: 'page' | 'database') => void;
   onDuplicatePage: (id: string) => void;
   onToggleFavorite: (id: string, isFavorite: boolean) => void;
@@ -229,6 +230,7 @@ export function Sidebar({
   onSelectDiscordBots,
   onSelectApiRegistry,
   onSelectContextCompactor,
+  onSelectGuardrails,
   onCreatePage,
   onDuplicatePage,
   onToggleFavorite,
@@ -1358,6 +1360,21 @@ export function Sidebar({
                 <span>Context Compactor</span>
               </button>
             )}
+            {onSelectGuardrails && (
+              <button
+                type="button"
+                data-testid="sidebar-more-guardrails-btn"
+                onClick={() => {
+                  onSelectGuardrails();
+                  setMoreOpen(false);
+                  onCloseMobile();
+                }}
+                className="flex h-8.5 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] transition-colors hover:bg-black/[0.05] dark:text-[#EAE9E5] dark:hover:bg-white/[0.08]"
+              >
+                <ShieldCheck className="h-4 w-4 text-[#787774] dark:text-[#B4B3AE]" />
+                <span>Guardrails &amp; Enforcement</span>
+              </button>
+            )}
             <div className="my-1 border-t border-black/[0.06] dark:border-white/[0.08]" />
             <button
               type="button"
@@ -1454,6 +1471,21 @@ export function Sidebar({
               >
                 <Archive className="h-3.5 w-3.5 opacity-75" />
                 <span>Context Compactor &amp; Archive</span>
+              </button>
+            )}
+            {onSelectGuardrails && (
+              <button
+                type="button"
+                data-testid="sidebar-guardrails-btn"
+                onClick={() => {
+                  onSelectGuardrails();
+                  setHubsOpen(false);
+                  onCloseMobile();
+                }}
+                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 opacity-75" />
+                <span>Guardrails &amp; Enforcement</span>
               </button>
             )}
             <button

@@ -1,10 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  BookOpen,
   Bot,
   Check,
   CheckCircle2,
   CircleDot,
+  Clock,
   Copy,
   ExternalLink,
   GitBranch,
@@ -19,6 +21,7 @@ import {
   RefreshCw,
   Save,
   Shield,
+  Sparkles,
   Tag,
   Terminal,
   Trash2,
@@ -31,6 +34,7 @@ import type {
   FolioWorkflowRecord,
   FolioWorkflowRunRecord,
   GitHubConnectionStatus,
+  GitHubMirroredDocRecord,
   GitHubRemoteRepo,
   GitHubRepoConnectorRecord,
   GitHubTrackedItemRecord,
@@ -39,15 +43,592 @@ import type {
   WorkspaceSecretRecord,
 } from '../types/notion';
 import { parseUnifiedDiff } from '../lib/folioActions';
+import {
+  compileMarkdownToMindMapGraph,
+  computeHiddenByCollapsedBranches,
+  computeMindMapBranchPath,
+  extractWikiLinkTargets,
+  type MindMapDirection,
+} from '../lib/mindMapEngine';
+import type { SpatialBox } from '../types/notion';
+import { GitHubDevOpsView } from './GitHubDevOpsView';
 
 interface GitHubHubViewProps {
   pages: Record<string, NotionPage>;
   displayName: string;
   onHandOffItemToAgents: (item: GitHubTrackedItemRecord) => Promise<void>;
   onOpenAgentBoard?: () => void;
+  onOpenDelegate?: () => void;
+  onOpenLinkedPage?: (pageId: string) => void;
+  onPromoteMirroredDocToEdgelessPage?: (
+    doc: GitHubMirroredDocRecord,
+    direction: MindMapDirection
+  ) => void;
 }
 
-type HubTab = 'connectors' | 'actions' | 'prs' | 'releases' | 'secrets';
+type HubTab = 'devops' | 'connectors' | 'docs' | 'actions' | 'prs' | 'releases' | 'secrets';
+
+/** Safe React Notion-style Markdown renderer (zero raw HTML injection). */
+function NotionMirroredMarkdown({ markdown }: { markdown: string }) {
+  const blocks = useMemo(() => {
+    const lines = markdown.split('\n');
+    const out: Array<
+      | { kind: 'h1' | 'h2' | 'h3'; text: string }
+      | { kind: 'quote'; lines: string[] }
+      | { kind: 'code'; lang: string; code: string }
+      | { kind: 'hr' }
+      | { kind: 'todo'; checked: boolean; text: string }
+      | { kind: 'bullet'; text: string }
+      | { kind: 'p'; text: string }
+    > = [];
+
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (!trimmed) {
+        i += 1;
+        continue;
+      }
+      if (trimmed.startsWith('```')) {
+        const lang = trimmed.slice(3).trim();
+        const codeLines: string[] = [];
+        i += 1;
+        while (i < lines.length && !lines[i].trim().startsWith('```')) {
+          codeLines.push(lines[i]);
+          i += 1;
+        }
+        i += 1;
+        out.push({ kind: 'code', lang, code: codeLines.join('\n') });
+        continue;
+      }
+      if (/^---+$/.test(trimmed)) {
+        out.push({ kind: 'hr' });
+        i += 1;
+        continue;
+      }
+      if (trimmed.startsWith('### ')) {
+        out.push({ kind: 'h3', text: trimmed.slice(4) });
+        i += 1;
+        continue;
+      }
+      if (trimmed.startsWith('## ')) {
+        out.push({ kind: 'h2', text: trimmed.slice(3) });
+        i += 1;
+        continue;
+      }
+      if (trimmed.startsWith('# ')) {
+        out.push({ kind: 'h1', text: trimmed.slice(2) });
+        i += 1;
+        continue;
+      }
+      if (trimmed.startsWith('>')) {
+        const qLines: string[] = [];
+        while (i < lines.length && lines[i].trim().startsWith('>')) {
+          qLines.push(lines[i].trim().replace(/^>\s?/, ''));
+          i += 1;
+        }
+        out.push({ kind: 'quote', lines: qLines });
+        continue;
+      }
+      const todoMatch = trimmed.match(/^[-*]\s+\[([ xX])\]\s+(.+)$/);
+      if (todoMatch) {
+        out.push({ kind: 'todo', checked: todoMatch[1].toLowerCase() === 'x', text: todoMatch[2] });
+        i += 1;
+        continue;
+      }
+      if (/^[-*]\s+/.test(trimmed)) {
+        out.push({ kind: 'bullet', text: trimmed.replace(/^[-*]\s+/, '') });
+        i += 1;
+        continue;
+      }
+      out.push({ kind: 'p', text: trimmed });
+      i += 1;
+    }
+    return out;
+  }, [markdown]);
+
+  const renderInline = (text: string) => {
+    const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*|(?<!\w)_[^_]+_(?!\w)|\[[^\]]+\]\(https?:\/\/[^)]+\))/g);
+    return parts.map((part, idx) => {
+      if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+        return (
+          <code
+            key={idx}
+            className="rounded bg-black/[0.06] px-1 py-0.5 font-mono text-[12px] text-[#B83227] dark:bg-white/[0.09] dark:text-[#F5B0A8]"
+          >
+            {part.slice(1, -1)}
+          </code>
+        );
+      }
+      if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+        return (
+          <strong key={idx} className="font-semibold text-[#1F1E1C] dark:text-[#F5F4F0]">
+            {part.slice(2, -2)}
+          </strong>
+        );
+      }
+      if (part.startsWith('_') && part.endsWith('_') && part.length > 2) {
+        return (
+          <em key={idx} className="italic text-[#787774] dark:text-[#9B9A97]">
+            {part.slice(1, -1)}
+          </em>
+        );
+      }
+      const linkMatch = part.match(/^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/);
+      if (linkMatch) {
+        return (
+          <a
+            key={idx}
+            href={linkMatch[2]}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline decoration-[#2383E2]/50 underline-offset-2 text-[#1A6FC4] hover:decoration-[#2383E2] dark:text-[#6CB2F7]"
+          >
+            {linkMatch[1]}
+          </a>
+        );
+      }
+      return <React.Fragment key={idx}>{part}</React.Fragment>;
+    });
+  };
+
+  return (
+    <article className="space-y-2.5 text-[13.5px] leading-relaxed text-[#37352F] dark:text-[#DFDDD8]">
+      {blocks.map((b, idx) => {
+        if (b.kind === 'h1') {
+          return (
+            <h1 key={idx} className="pt-2 text-[22px] font-bold tracking-[-0.02em] text-[#1F1E1C] dark:text-white">
+              {renderInline(b.text)}
+            </h1>
+          );
+        }
+        if (b.kind === 'h2') {
+          return (
+            <h2 key={idx} className="mt-5 border-b border-black/[0.06] pb-1 text-[16px] font-semibold tracking-[-0.01em] text-[#1F1E1C] dark:border-white/[0.08] dark:text-[#F5F4F0]">
+              {renderInline(b.text)}
+            </h2>
+          );
+        }
+        if (b.kind === 'h3') {
+          return (
+            <h3 key={idx} className="mt-3 text-[14px] font-semibold text-[#2F2E2B] dark:text-[#EBEAE6]">
+              {renderInline(b.text)}
+            </h3>
+          );
+        }
+        if (b.kind === 'hr') {
+          return <hr key={idx} className="my-3 border-black/[0.08] dark:border-white/[0.09]" />;
+        }
+        if (b.kind === 'quote') {
+          return (
+            <div
+              key={idx}
+              className="rounded-lg border border-black/[0.08] bg-[#F7F6F3] px-3.5 py-2.5 text-[12.5px] text-[#5C5B57] dark:border-white/[0.09] dark:bg-[#252524] dark:text-[#B8B7B2]"
+            >
+              {b.lines.map((ql, qi) => (
+                <div key={qi}>{renderInline(ql)}</div>
+              ))}
+            </div>
+          );
+        }
+        if (b.kind === 'code') {
+          return (
+            <pre
+              key={idx}
+              className="overflow-x-auto rounded-lg border border-black/[0.08] bg-[#1D1D1C] p-3.5 font-mono text-[12px] leading-5 text-[#E8E7E3] dark:border-white/[0.1]"
+            >
+              <code>{b.code}</code>
+            </pre>
+          );
+        }
+        if (b.kind === 'todo') {
+          return (
+            <div key={idx} className="flex items-start gap-2 pl-1">
+              <span
+                className={`mt-1 inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border text-[10px] ${
+                  b.checked
+                    ? 'border-emerald-600 bg-emerald-600 text-white'
+                    : 'border-black/[0.25] dark:border-white/[0.3]'
+                }`}
+              >
+                {b.checked ? '✓' : ''}
+              </span>
+              <span className={b.checked ? 'line-through opacity-65' : ''}>{renderInline(b.text)}</span>
+            </div>
+          );
+        }
+        if (b.kind === 'bullet') {
+          return (
+            <div key={idx} className="flex items-start gap-2 pl-1">
+              <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[#787774]" />
+              <span>{renderInline(b.text)}</span>
+            </div>
+          );
+        }
+        return <p key={idx}>{renderInline(b.text)}</p>;
+      })}
+    </article>
+  );
+}
+
+const MINDMAP_ACCENT_STYLES: Record<string, { border: string; dot: string; bg: string }> = {
+  blue: {
+    border: 'border-[#2383E2]/35 dark:border-[#529CCA]/45',
+    dot: 'bg-[#2383E2]',
+    bg: 'bg-[#F3F8FD] dark:bg-[#192530]',
+  },
+  green: {
+    border: 'border-emerald-600/35 dark:border-emerald-500/40',
+    dot: 'bg-emerald-600',
+    bg: 'bg-emerald-50/70 dark:bg-[#172821]',
+  },
+  amber: {
+    border: 'border-amber-600/35 dark:border-amber-500/40',
+    dot: 'bg-amber-600',
+    bg: 'bg-amber-50/70 dark:bg-[#292216]',
+  },
+  rose: {
+    border: 'border-rose-600/35 dark:border-rose-500/40',
+    dot: 'bg-rose-600',
+    bg: 'bg-rose-50/70 dark:bg-[#2A1A1E]',
+  },
+  gray: {
+    border: 'border-black/[0.14] dark:border-white/[0.16]',
+    dot: 'bg-[#787774]',
+    bg: 'bg-[#F7F6F3] dark:bg-[#252524]',
+  },
+};
+
+function MirroredDocMindMapCanvas({
+  doc,
+  direction,
+  onChangeDirection,
+  pages,
+  onOpenLinkedPage,
+}: {
+  doc: GitHubMirroredDocRecord;
+  direction: MindMapDirection;
+  onChangeDirection: (next: MindMapDirection) => void;
+  pages: Record<string, NotionPage>;
+  onOpenLinkedPage?: (pageId: string) => void;
+}) {
+  const [collapsedIds, setCollapsedIds] = useState<Record<string, boolean>>({});
+  const [zoom, setZoom] = useState<number>(0.82);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const compiled = useMemo(
+    () =>
+      compileMarkdownToMindMapGraph(doc.rawMarkdown || doc.formattedMarkdown, {
+        direction,
+        fallbackTitle: doc.title,
+        idPrefix: `gh_${doc.id.slice(-8)}`,
+      }),
+    [doc.id, doc.rawMarkdown, doc.formattedMarkdown, doc.title, direction]
+  );
+
+  const fitAndCenterRoot = (targetZoom?: number) => {
+    const el = scrollContainerRef.current;
+    if (!el || !compiled.ok || compiled.nodes.length === 0) return;
+    const containerW = el.clientWidth || 760;
+    const containerH = el.clientHeight || 460;
+    const computedZoom =
+      targetZoom ??
+      (direction === 'TB'
+        ? Math.max(0.58, Math.min(0.88, Number((containerW / Math.max(containerW, compiled.bounds.width * 0.68)).toFixed(2))))
+        : Math.max(0.68, Math.min(0.92, Number((containerH / Math.max(containerH, compiled.bounds.height * 0.72)).toFixed(2)))));
+
+    setZoom(computedZoom);
+    requestAnimationFrame(() => {
+      const container = scrollContainerRef.current;
+      if (!container || !compiled.ok || compiled.nodes.length === 0) return;
+      const rootBox = compiled.nodes[0].box;
+      if (direction === 'TB') {
+        const rootCenterX = (rootBox.x + rootBox.width / 2) * computedZoom;
+        container.scrollLeft = Math.max(0, Math.round(rootCenterX - container.clientWidth / 2));
+        container.scrollTop = 0;
+      } else {
+        const rootCenterY = (rootBox.y + rootBox.height / 2) * computedZoom;
+        container.scrollLeft = 0;
+        container.scrollTop = Math.max(0, Math.round(rootCenterY - container.clientHeight / 2));
+      }
+    });
+  };
+
+  useEffect(() => {
+    setCollapsedIds({});
+    fitAndCenterRoot();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doc.id, direction]);
+
+  const pageByTitleLower = useMemo(() => {
+    const map = new Map<string, NotionPage>();
+    for (const p of Object.values(pages)) {
+      if (!p.isTrashed && p.title.trim()) {
+        map.set(p.title.trim().toLowerCase(), p);
+      }
+    }
+    return map;
+  }, [pages]);
+
+  if (!compiled.ok) {
+    return (
+      <div className="rounded-lg border border-black/[0.08] bg-[#FBFBFA] p-6 text-center text-xs text-[#787774] dark:border-white/[0.08] dark:bg-[#191919]">
+        {compiled.error}
+      </div>
+    );
+  }
+
+  const boxesById: Record<string, SpatialBox> = {};
+  for (const node of compiled.nodes) {
+    boxesById[node.id] = {
+      ...node.box,
+      collapsedBranch: Boolean(collapsedIds[node.id]),
+    };
+  }
+
+  const orderedIds = compiled.nodes.map((n) => n.id);
+  const { hiddenNodeIds, descendantCountByNode } = computeHiddenByCollapsedBranches(
+    orderedIds,
+    compiled.edges,
+    boxesById
+  );
+
+  const visibleNodes = compiled.nodes.filter((n) => !hiddenNodeIds.has(n.id));
+  const visibleSet = new Set(visibleNodes.map((n) => n.id));
+  const visibleEdges = compiled.edges.filter(
+    (e) => visibleSet.has(e.fromId) && visibleSet.has(e.toId)
+  );
+
+  let dynamicMaxX = 480;
+  let dynamicMaxY = 320;
+  for (const node of visibleNodes) {
+    const b = boxesById[node.id];
+    if (b) {
+      dynamicMaxX = Math.max(dynamicMaxX, b.x + b.width + 72);
+      dynamicMaxY = Math.max(dynamicMaxY, b.y + b.height + 72);
+    }
+  }
+
+  return (
+    <div data-testid="mirrored-doc-mindmap-view" className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-black/[0.07] bg-[#FBFBFA] px-3 py-2 text-xs dark:border-white/[0.08] dark:bg-[#191919]">
+        <div className="flex flex-wrap items-center gap-2 text-[#5C5A54] dark:text-[#B4B3AF]">
+          <span className="font-semibold text-[#1F1E1C] dark:text-white">
+            Deterministic Mind Map
+          </span>
+          <span aria-hidden="true">·</span>
+          <span className="font-mono text-[11px] tabular-nums">
+            {visibleNodes.length}/{compiled.nodes.length} nodes · {visibleEdges.length} branches · $0.00 tokens
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <div className="inline-flex items-center rounded-md border border-black/[0.1] bg-white p-0.5 dark:border-white/[0.12] dark:bg-[#242424]">
+            <button
+              type="button"
+              data-testid="mirrored-mindmap-dir-lr"
+              onClick={() => onChangeDirection('LR')}
+              className={`rounded px-2 py-1 text-[11px] font-medium whitespace-nowrap transition-colors ${
+                direction === 'LR'
+                  ? 'bg-[#37352F] text-white dark:bg-[#E6E5E1] dark:text-[#191919]'
+                  : 'text-[#787774] hover:text-[#1F1E1C] dark:hover:text-white'
+              }`}
+            >
+              Horizontal
+            </button>
+            <button
+              type="button"
+              data-testid="mirrored-mindmap-dir-tb"
+              onClick={() => onChangeDirection('TB')}
+              className={`rounded px-2 py-1 text-[11px] font-medium whitespace-nowrap transition-colors ${
+                direction === 'TB'
+                  ? 'bg-[#37352F] text-white dark:bg-[#E6E5E1] dark:text-[#191919]'
+                  : 'text-[#787774] hover:text-[#1F1E1C] dark:hover:text-white'
+              }`}
+            >
+              Top-Down
+            </button>
+          </div>
+
+          <div className="inline-flex items-center gap-1 rounded-md border border-black/[0.1] bg-white px-1.5 py-0.5 font-mono text-[11px] tabular-nums dark:border-white/[0.12] dark:bg-[#242424]">
+            <button
+              type="button"
+              aria-label="Zoom out mind map"
+              onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.12).toFixed(2))))}
+              className="px-1 text-[#5C5A54] hover:text-[#1F1E1C] dark:text-[#B4B3AF] dark:hover:text-white"
+            >
+              −
+            </button>
+            <button
+              type="button"
+              onClick={() => fitAndCenterRoot()}
+              title="Center root node and fit branches"
+              className="px-1 text-[#37352F] hover:underline dark:text-[#E6E5E1]"
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              aria-label="Zoom in mind map"
+              onClick={() => setZoom((z) => Math.min(1.3, Number((z + 0.12).toFixed(2))))}
+              className="px-1 text-[#5C5A54] hover:text-[#1F1E1C] dark:text-[#B4B3AF] dark:hover:text-white"
+            >
+              +
+            </button>
+            <button
+              type="button"
+              data-testid="mirrored-mindmap-fit-btn"
+              onClick={() => fitAndCenterRoot()}
+              className="ml-0.5 border-l border-black/[0.08] pl-1.5 font-sans text-[11px] font-medium text-[#5C5A54] hover:text-[#1F1E1C] dark:border-white/[0.1] dark:text-[#B4B3AF] dark:hover:text-white"
+            >
+              Center
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div
+        ref={scrollContainerRef}
+        className="relative max-h-[540px] min-h-[420px] overflow-auto rounded-xl border border-black/[0.08] bg-[#FBFBFA] dark:border-white/[0.09] dark:bg-[#181818]"
+        style={{
+          backgroundImage:
+            'radial-gradient(circle, rgba(120,119,116,0.2) 1px, transparent 1px)',
+          backgroundSize: '20px 20px',
+        }}
+      >
+        <div
+          style={{
+            width: Math.round(dynamicMaxX * zoom),
+            height: Math.round(dynamicMaxY * zoom),
+          }}
+        >
+          <div
+            className="relative origin-top-left"
+            style={{
+              width: dynamicMaxX,
+              height: dynamicMaxY,
+              transform: `scale(${zoom})`,
+            }}
+          >
+            <svg
+              width={dynamicMaxX}
+              height={dynamicMaxY}
+              className="pointer-events-none absolute inset-0"
+            >
+              {visibleEdges.map((edge) => {
+                const fromBox = boxesById[edge.fromId];
+                const toBox = boxesById[edge.toId];
+                if (!fromBox || !toBox) return null;
+                const { pathD } = computeMindMapBranchPath(fromBox, toBox, direction);
+                return (
+                  <path
+                    key={edge.id}
+                    d={pathD}
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth={2}
+                    className="text-[#9B9A97]/70 dark:text-[#6E6D69]"
+                  />
+                );
+              })}
+            </svg>
+
+            {visibleNodes.map((node) => {
+              const box = boxesById[node.id];
+              const accent =
+                MINDMAP_ACCENT_STYLES[box.color || 'blue'] ?? MINDMAP_ACCENT_STYLES.gray;
+              const descCount = descendantCountByNode[node.id] ?? 0;
+              const isCollapsed = Boolean(collapsedIds[node.id]);
+              const wikiTargets = extractWikiLinkTargets(node.text);
+
+              return (
+                <div
+                  key={node.id}
+                  data-testid={`mirrored-mindmap-node-${node.depth === 0 ? 'root' : node.id}`}
+                  style={{
+                    left: box.x,
+                    top: box.y,
+                    width: box.width,
+                    minHeight: box.height,
+                  }}
+                  className={`absolute flex flex-col justify-center rounded-2xl border px-3.5 py-2.5 shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition-colors ${accent.border} ${accent.bg}`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex min-w-0 items-start gap-2">
+                      {node.blockType === 'todo' ? (
+                        <span
+                          className={`mt-0.5 inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border text-[9px] ${
+                            node.checked
+                              ? 'border-emerald-600 bg-emerald-600 text-white'
+                              : 'border-black/[0.25] dark:border-white/[0.3]'
+                          }`}
+                        >
+                          {node.checked ? '✓' : ''}
+                        </span>
+                      ) : (
+                        <span className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${accent.dot}`} />
+                      )}
+                      <span
+                        className={`line-clamp-2 text-[12.5px] leading-snug ${
+                          node.depth === 0
+                            ? 'font-bold text-[#1F1E1C] dark:text-white'
+                            : node.depth === 1
+                              ? 'font-semibold text-[#2B2A27] dark:text-[#F2F1ED]'
+                              : 'font-medium text-[#37352F] dark:text-[#DFDDD8]'
+                        }`}
+                      >
+                        {node.text}
+                      </span>
+                    </div>
+
+                    {descCount > 0 && (
+                      <button
+                        type="button"
+                        data-testid={`mirrored-mindmap-collapse-${node.id}`}
+                        aria-label={
+                          isCollapsed
+                            ? `Expand ${descCount} hidden branch nodes`
+                            : `Collapse ${descCount} branch nodes`
+                        }
+                        onClick={() =>
+                          setCollapsedIds((cur) => ({ ...cur, [node.id]: !cur[node.id] }))
+                        }
+                        className="shrink-0 rounded-full border border-black/[0.14] bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-[#37352F] hover:bg-black/[0.04] dark:border-white/[0.18] dark:bg-[#262626] dark:text-[#E6E5E1]"
+                      >
+                        {isCollapsed ? `+${descCount}` : '−'}
+                      </button>
+                    )}
+                  </div>
+
+                  {wikiTargets.length > 0 && onOpenLinkedPage && (
+                    <div className="mt-1.5 flex flex-wrap gap-1 pl-4">
+                      {wikiTargets.map((targetTitle) => {
+                        const matchedPage = pageByTitleLower.get(targetTitle.toLowerCase());
+                        if (!matchedPage) return null;
+                        return (
+                          <button
+                            key={targetTitle}
+                            type="button"
+                            onClick={() => onOpenLinkedPage(matchedPage.id)}
+                            className="inline-flex items-center gap-1 rounded border border-[#2383E2]/30 bg-white/80 px-1.5 py-0.5 text-[10.5px] font-medium text-[#2383E2] hover:bg-[#2383E2]/10 dark:bg-[#1E1E1E]"
+                          >
+                            <Link2 className="h-2.5 w-2.5" />
+                            <span className="truncate max-w-[180px]">{matchedPage.title}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 const DEFAULT_NEW_WORKFLOW_YAML = `name: Custom GitHub-Folio Sync Action
 on: [push, pull_request, workflow_dispatch]
@@ -69,8 +650,11 @@ export function GitHubHubView({
   displayName,
   onHandOffItemToAgents,
   onOpenAgentBoard,
+  onOpenDelegate,
+  onOpenLinkedPage,
+  onPromoteMirroredDocToEdgelessPage,
 }: GitHubHubViewProps) {
-  const [activeTab, setActiveTab] = useState<HubTab>('connectors');
+  const [activeTab, setActiveTab] = useState<HubTab>('devops');
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
@@ -78,18 +662,30 @@ export function GitHubHubView({
   const [ghStatus, setGhStatus] = useState<GitHubConnectionStatus | null>(null);
   const [remoteRepos, setRemoteRepos] = useState<GitHubRemoteRepo[]>([]);
   const [connectors, setConnectors] = useState<GitHubRepoConnectorRecord[]>([]);
+  const [mirroredDocs, setMirroredDocs] = useState<GitHubMirroredDocRecord[]>([]);
+  const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
+  const [docViewMode, setDocViewMode] = useState<'document' | 'mindmap'>('document');
+  const [docMindMapDirection, setDocMindMapDirection] = useState<MindMapDirection>('LR');
+  const [docRepoFilter, setDocRepoFilter] = useState<string>('all');
+  const [docSearch, setDocSearch] = useState('');
   const [workflows, setWorkflows] = useState<FolioWorkflowRecord[]>([]);
   const [runs, setRuns] = useState<FolioWorkflowRunRecord[]>([]);
   const [items, setItems] = useState<GitHubTrackedItemRecord[]>([]);
   const [releases, setReleases] = useState<FolioReleaseRecord[]>([]);
   const [secrets, setSecrets] = useState<WorkspaceSecretRecord[]>([]);
 
+  // Quick Token Connect state
+  const [patInput, setPatInput] = useState('');
+  const [connectingPat, setConnectingPat] = useState(false);
+
   // Connector Form
   const [connOwner, setConnOwner] = useState('');
   const [connRepo, setConnRepo] = useState('');
   const [connBranch, setConnBranch] = useState('main');
-  const [connDirection, setConnDirection] = useState<ConnectorSyncDirection>('bidirectional');
-  const [connDocsPath, setConnDocsPath] = useState('docs/folio');
+  const [connDirection, setConnDirection] = useState<ConnectorSyncDirection>('github_to_folio');
+  const [connDocsPath, setConnDocsPath] = useState('docs');
+  const [connAutoSyncInterval, setConnAutoSyncInterval] = useState<number>(5);
+  const [connMirrorToNotion, setConnMirrorToNotion] = useState<boolean>(true);
   const [connChannel, setConnChannel] = useState('backend-architecture');
   const [connTargetPageId, setConnTargetPageId] = useState('');
   const [webhookSecretOnce, setWebhookSecretOnce] = useState<string | null>(null);
@@ -148,9 +744,10 @@ export function GitHubHubView({
 
   const loadAll = useCallback(async () => {
     try {
-      const [sRes, cRes, wRes, rRes, iRes, relRes, secRes] = await Promise.all([
+      const [sRes, cRes, dRes, wRes, rRes, iRes, relRes, secRes] = await Promise.all([
         fetch('/api/github/status'),
         fetch('/api/github/connectors'),
+        fetch('/api/github/mirrored-docs'),
         fetch('/api/workflows'),
         fetch('/api/workflows/runs'),
         fetch('/api/github/items'),
@@ -175,6 +772,15 @@ export function GitHubHubView({
       if (cRes.ok) {
         const d = await cRes.json();
         setConnectors(d.connectors ?? []);
+      }
+      if (dRes.ok) {
+        const d = await dRes.json();
+        const docsList: GitHubMirroredDocRecord[] = d.docs ?? [];
+        setMirroredDocs(docsList);
+        setSelectedDocId((cur) => {
+          if (cur && docsList.some((doc) => doc.id === cur)) return cur;
+          return docsList[0]?.id ?? null;
+        });
       }
       if (wRes.ok) {
         const d = await wRes.json();
@@ -276,9 +882,32 @@ export function GitHubHubView({
     }
   };
 
+  const handleConnectGitHubToken = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!patInput.trim()) return;
+    setConnectingPat(true);
+    try {
+      const res = await fetch('/api/github/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: patInput.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        flash('err', data.error || 'GitHub rejected this token.');
+        return;
+      }
+      setPatInput('');
+      flash('ok', `Connected GitHub as @${data.account?.login || 'user'} (encrypted at rest).`);
+      await loadAll();
+    } finally {
+      setConnectingPat(false);
+    }
+  };
+
   const handleDisconnectGitHub = async () => {
     await fetch('/api/github/connection', { method: 'DELETE' });
-    flash('ok', 'Disconnected GitHub OAuth account.');
+    flash('ok', 'Disconnected GitHub account.');
     await loadAll();
   };
 
@@ -293,12 +922,16 @@ export function GitHubHubView({
         repo: connRepo.trim(),
         branch: connBranch.trim() || 'main',
         direction: connDirection,
-        docsPath: connDocsPath.trim() || 'docs/folio',
+        docsPath: connDocsPath.trim() || 'docs',
         targetChannelSlug: connChannel,
         targetPageId: connTargetPageId || null,
         syncIssues: true,
         syncPullRequests: true,
         syncMarkdownDocs: true,
+        syncReleases: true,
+        mirrorToNotionPages: connMirrorToNotion,
+        autoSyncEnabled: connAutoSyncInterval > 0,
+        autoSyncIntervalMinutes: Math.max(1, connAutoSyncInterval || 5),
       }),
     });
     const data = await res.json();
@@ -309,8 +942,26 @@ export function GitHubHubView({
     setWebhookSecretOnce(data.webhookSecretOnce || null);
     setConnOwner('');
     setConnRepo('');
-    flash('ok', `Added repository connector ${data.connector.owner}/${data.connector.repo}.`);
+    flash('ok', `Added auto-mirror connector for ${data.connector.owner}/${data.connector.repo}. Syncing now...`);
     await loadAll();
+    void handleSyncConnector(data.connector.id);
+  };
+
+  const handleToggleAutoSync = async (c: GitHubRepoConnectorRecord) => {
+    const res = await fetch(`/api/github/connectors/${c.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ autoSyncEnabled: !c.autoSyncEnabled }),
+    });
+    if (res.ok) {
+      flash(
+        'ok',
+        `${!c.autoSyncEnabled ? 'Enabled' : 'Paused'} background auto-mirror for ${c.owner}/${c.repo}.`
+      );
+      await loadAll();
+    } else {
+      flash('err', 'Unable to update auto-sync setting.');
+    }
   };
 
   const handleSyncConnector = async (id: string) => {
@@ -557,11 +1208,36 @@ export function GitHubHubView({
       : 'http://localhost:3000/api/github/webhook';
   }, [ghStatus?.callbackUrl]);
 
+  const mirroredRepoNames = useMemo(
+    () => Array.from(new Set(mirroredDocs.map((d) => d.repoFullName))),
+    [mirroredDocs]
+  );
+
+  const filteredMirroredDocs = useMemo(() => {
+    const q = docSearch.trim().toLowerCase();
+    return mirroredDocs.filter((d) => {
+      if (docRepoFilter !== 'all' && d.repoFullName !== docRepoFilter) return false;
+      if (!q) return true;
+      return (
+        d.title.toLowerCase().includes(q) ||
+        d.filePath.toLowerCase().includes(q) ||
+        d.repoFullName.toLowerCase().includes(q)
+      );
+    });
+  }, [mirroredDocs, docRepoFilter, docSearch]);
+
+  const selectedMirroredDoc = useMemo(
+    () => filteredMirroredDocs.find((d) => d.id === selectedDocId) ?? filteredMirroredDocs[0] ?? null,
+    [filteredMirroredDocs, selectedDocId]
+  );
+
   const tabs: Array<{ id: HubTab; label: string; icon: React.ReactNode; count?: number }> = [
-    { id: 'connectors', label: 'GitHub OAuth & Connectors', icon: <Link2 className="h-3.5 w-3.5" />, count: connectors.length },
-    { id: 'actions', label: 'Actions & Workflows', icon: <Workflow className="h-3.5 w-3.5" />, count: workflows.length },
+    { id: 'devops', label: 'Operations & Runners', icon: <Shield className="h-3.5 w-3.5" /> },
+    { id: 'connectors', label: 'GitHub Auto-Mirror & Setup', icon: <Link2 className="h-3.5 w-3.5" />, count: connectors.length },
+    { id: 'docs', label: 'Mirrored Docs (Notion View)', icon: <BookOpen className="h-3.5 w-3.5" />, count: mirroredDocs.length },
     { id: 'prs', label: 'Issues & Pull Requests', icon: <GitPullRequest className="h-3.5 w-3.5" />, count: items.filter((i) => i.state === 'open').length },
     { id: 'releases', label: 'Releases & Tags', icon: <Tag className="h-3.5 w-3.5" />, count: releases.length },
+    { id: 'actions', label: 'Actions & Workflows', icon: <Workflow className="h-3.5 w-3.5" />, count: workflows.length },
     { id: 'secrets', label: 'Encrypted Secrets', icon: <KeyRound className="h-3.5 w-3.5" />, count: secrets.length },
   ];
 
@@ -576,15 +1252,25 @@ export function GitHubHubView({
           <div className="flex items-center gap-2">
             <GitBranch className="h-5 w-5 shrink-0 text-[#37352F] dark:text-[#E6E5E1]" />
             <h1 className="truncate text-lg font-bold tracking-[-0.02em] text-[#37352F] dark:text-white">
-              GitHub, Actions &amp; Encrypted Secrets
+              GitHub Auto-Mirror &amp; Agent Control
             </h1>
           </div>
           <p className="mt-0.5 truncate text-xs text-[#787774] dark:text-[#9B9A97]">
-            Direct GitHub OAuth sync, Folio Actions workflows, PR code reviews &amp; diffs, semantic releases, and AES-256-GCM workspace secrets.
+            Automatically mirror GitHub repos, Markdown docs, issues, and releases into clean Notion-style pages — manageable by Folio Delegate.
           </p>
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
+          {onOpenDelegate && (
+            <button
+              type="button"
+              onClick={onOpenDelegate}
+              className="flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-black/[0.1] px-2.5 text-xs font-medium whitespace-nowrap text-[#37352F] hover:bg-black/[0.04] dark:border-white/[0.12] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Delegate to Agent
+            </button>
+          )}
           {ghStatus?.connected && ghStatus.account ? (
             <span className="font-mono text-xs text-emerald-700 dark:text-emerald-400">
               Connected @{ghStatus.account.login}
@@ -594,7 +1280,7 @@ export function GitHubHubView({
               type="button"
               data-testid="github-oauth-connect-btn"
               onClick={handleConnectGitHubOAuth}
-              className="flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-[#37352F] px-3 text-xs font-medium whitespace-nowrap text-white hover:bg-[#23221E] dark:bg-[#E6E5E1] dark:text-[#191919]"
+              className="flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-[#37352F] px-3 text-xs font-medium whitespace-nowrap text-white hover:bg-[#23221E] dark:bg-[#E6E5E1] dark:text-[#191919] dark:hover:bg-white"
             >
               <GitBranch className="h-3.5 w-3.5" />
               Connect GitHub OAuth
@@ -663,13 +1349,18 @@ export function GitHubHubView({
       )}
 
       {/* Body */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+      <div className="min-h-0 flex-1 overflow-y-auto px-6 pt-5 pb-28">
         {loading ? (
           <div className="flex items-center gap-2 py-8 text-xs text-[#787774]">
             <Loader2 className="h-4 w-4 animate-spin" /> Loading GitHub &amp; Actions hub...
           </div>
         ) : (
           <>
+            {/* TAB 0: PHASE 1 & PHASE 2 DEVELOPMENT OPERATIONS & SELF-HOSTED RUNNERS */}
+            {activeTab === 'devops' && (
+              <GitHubDevOpsView onOpenAutoMirrorSetup={() => setActiveTab('connectors')} />
+            )}
+
             {/* TAB 1: GITHUB OAUTH & REPOSITORY CONNECTORS */}
             {activeTab === 'connectors' && (
               <div className="mx-auto max-w-5xl space-y-6">
@@ -739,10 +1430,35 @@ export function GitHubHubView({
                       </span>
                     </div>
                   ) : (
-                    <div className="mt-4 grid grid-cols-1 gap-3 rounded-md border border-black/[0.07] bg-[#FBFBFA] p-3.5 text-xs md:grid-cols-2 dark:border-white/[0.08] dark:bg-[#191919]">
+                    <div className="mt-4 grid grid-cols-1 gap-4 rounded-md border border-black/[0.07] bg-[#FBFBFA] p-4 text-xs md:grid-cols-2 dark:border-white/[0.08] dark:bg-[#191919]">
                       <div>
                         <div className="font-semibold text-[#37352F] dark:text-white">
-                          OAuth Authorization Callback URL
+                          Quick-Connect with GitHub Personal Access Token (Fastest Self-Hosted Setup)
+                        </div>
+                        <p className="mt-1 text-[11px] leading-relaxed text-[#787774] dark:text-[#9B9A97]">
+                          Paste a GitHub Fine-Grained Token (read Contents/Issues/PRs; optional write Issues). Encrypted with AES-256-GCM at rest — lets Folio auto-mirror private repos and lets Folio Delegate read/write GitHub APIs immediately.
+                        </p>
+                        <form onSubmit={handleConnectGitHubToken} className="mt-2.5 flex items-center gap-2">
+                          <input
+                            type="password"
+                            value={patInput}
+                            onChange={(e) => setPatInput(e.target.value)}
+                            placeholder="github_pat_... or ghp_..."
+                            aria-label="GitHub Personal Access Token"
+                            className="h-8 flex-1 rounded-md border border-black/[0.12] bg-white px-2.5 font-mono text-xs outline-none focus:border-[#2383E2] dark:border-white/[0.14] dark:bg-[#222222]"
+                          />
+                          <button
+                            type="submit"
+                            disabled={connectingPat || !patInput.trim()}
+                            className="h-8 shrink-0 rounded-md bg-[#37352F] px-3 text-xs font-medium text-white hover:bg-[#23221E] disabled:opacity-50 dark:bg-[#E6E5E1] dark:text-[#191919] dark:hover:bg-white"
+                          >
+                            {connectingPat ? 'Verifying...' : 'Connect Token'}
+                          </button>
+                        </form>
+                      </div>
+                      <div>
+                        <div className="font-semibold text-[#37352F] dark:text-white">
+                          Or Use GitHub OAuth App (Optional)
                         </div>
                         <div className="mt-1 flex items-center gap-2">
                           <code className="flex-1 truncate rounded bg-black/[0.05] px-2 py-1 font-mono text-[11px] dark:bg-white/[0.08]">
@@ -759,15 +1475,8 @@ export function GitHubHubView({
                             {copiedKey === 'cb' ? 'Copied' : 'Copy'}
                           </button>
                         </div>
-                      </div>
-                      <div>
-                        <div className="font-semibold text-[#37352F] dark:text-white">
-                          Server Configuration Status
-                        </div>
-                        <p className="mt-1 text-[11px] leading-relaxed text-[#787774] dark:text-[#9B9A97]">
-                          {ghStatus?.configured
-                            ? 'GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are configured. Click "Authorize GitHub" to connect.'
-                            : 'Register a GitHub OAuth App with the callback URL on the left, then set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET in your environment secrets.'}
+                        <p className="mt-1.5 text-[11px] leading-relaxed text-[#787774] dark:text-[#9B9A97]">
+                          Public repositories can already be auto-mirrored without a token. Connect a token above for private repos, 5,000 req/hr rate limits, and Delegate issue creation.
                         </p>
                       </div>
                     </div>
@@ -868,32 +1577,42 @@ export function GitHubHubView({
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block text-[11px] text-[#787774]">Target Folio Page (optional)</label>
+                      <label className="mb-1 block text-[11px] text-[#787774]">Background Auto-Sync</label>
                       <select
-                        value={connTargetPageId}
-                        onChange={(e) => setConnTargetPageId(e.target.value)}
+                        value={connAutoSyncInterval}
+                        onChange={(e) => setConnAutoSyncInterval(Number(e.target.value))}
                         className="h-8 w-full rounded-md border border-black/[0.12] bg-transparent px-2 text-xs outline-none dark:border-white/[0.14]"
                       >
-                        <option value="" className="bg-white dark:bg-[#252525]">All Opt-In Agent Docs</option>
-                        {nonTrashedPages.map((p) => (
-                          <option key={p.id} value={p.id} className="bg-white dark:bg-[#252525]">
-                            {p.icon} {p.title}
-                          </option>
-                        ))}
+                        <option value={5} className="bg-white dark:bg-[#252525]">Every 5 minutes (Auto-Poll + Webhook)</option>
+                        <option value={15} className="bg-white dark:bg-[#252525]">Every 15 minutes</option>
+                        <option value={30} className="bg-white dark:bg-[#252525]">Every 30 minutes</option>
+                        <option value={60} className="bg-white dark:bg-[#252525]">Every 60 minutes</option>
+                        <option value={0} className="bg-white dark:bg-[#252525]">Webhook / Manual only</option>
                       </select>
                     </div>
-                    <div className="sm:col-span-2 lg:col-span-3 flex items-center justify-between pt-1">
-                      <span className="font-mono text-[11px] text-[#787774]">
-                        Webhook URL: {webhookEndpoint}
-                      </span>
-                      <button
-                        type="submit"
-                        data-testid="add-connector-btn"
-                        className="flex h-8 items-center gap-1.5 rounded-md bg-[#2383E2] px-3.5 text-xs font-medium text-white hover:bg-[#1A73CC]"
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                        Add Connector
-                      </button>
+                    <div className="sm:col-span-2 lg:col-span-3 flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <label className="inline-flex items-center gap-2 text-xs text-[#37352F] dark:text-[#E6E5E1]">
+                        <input
+                          type="checkbox"
+                          checked={connMirrorToNotion}
+                          onChange={(e) => setConnMirrorToNotion(e.target.checked)}
+                          className="h-3.5 w-3.5 rounded"
+                        />
+                        <span>Auto-format repo README, docs &amp; overview as Notion-style pages ($0 LLM tokens)</span>
+                      </label>
+                      <div className="flex items-center gap-3">
+                        <span className="hidden font-mono text-[11px] text-[#787774] xl:inline">
+                          Webhook: {webhookEndpoint}
+                        </span>
+                        <button
+                          type="submit"
+                          data-testid="add-connector-btn"
+                          className="flex h-8 items-center gap-1.5 rounded-md bg-[#2383E2] px-3.5 text-xs font-medium text-white hover:bg-[#1A73CC]"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          Add Auto-Mirror
+                        </button>
+                      </div>
                     </div>
                   </form>
 
@@ -920,12 +1639,12 @@ export function GitHubHubView({
                 <section className="rounded-lg border border-black/[0.08] bg-white dark:border-white/[0.09] dark:bg-[#202020]">
                   <div className="border-b border-black/[0.07] px-5 py-3 dark:border-white/[0.08]">
                     <h3 className="text-xs font-semibold text-[#37352F] dark:text-white">
-                      Active Repository Connectors ({connectors.length})
+                      Active Repository Auto-Mirrors ({connectors.length})
                     </h3>
                   </div>
                   {connectors.length === 0 ? (
                     <div className="px-5 py-8 text-center text-xs text-[#787774]">
-                      No repository connectors linked yet. Add an owner/repo above to enable bidirectional GitHub sync.
+                      No repository connectors linked yet. Add an owner/repo above—or tell Folio Delegate &ldquo;connect and auto-mirror owner/repo&rdquo;.
                     </div>
                   ) : (
                     <div className="divide-y divide-black/[0.06] dark:divide-white/[0.07]">
@@ -941,15 +1660,34 @@ export function GitHubHubView({
                               </span>
                               <span className="font-mono text-[11px] text-[#787774]">@{c.branch}</span>
                               <span className="text-[#787774]">· {c.direction.replace(/_/g, ' ')}</span>
-                              <span className="font-mono text-[11px] text-[#787774]">
-                                · webhook {c.webhookHint}
+                              <span className="font-mono text-[11px] text-emerald-700 dark:text-emerald-400">
+                                · {c.autoSyncEnabled ? `auto-poll ${c.autoSyncIntervalMinutes}m` : 'auto-poll paused'}
                               </span>
                             </div>
                             <div className="mt-1 text-[11px] text-[#787774] dark:text-[#9B9A97]">
-                              {c.lastSyncSummary || `Docs path: ${c.docsPath} · Ready to sync`}
+                              {c.lastSyncSummary || `Docs path: ${c.docsPath} · Ready to mirror`}
                             </div>
                           </div>
                           <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleAutoSync(c)}
+                              className="flex h-7.5 items-center gap-1 rounded-md border border-black/[0.12] px-2.5 text-xs font-medium text-[#5C5B57] hover:bg-black/[0.04] dark:border-white/[0.14] dark:text-[#C5C4BF]"
+                            >
+                              <Clock className="h-3 w-3" />
+                              {c.autoSyncEnabled ? 'Pause Auto' : 'Enable Auto'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDocRepoFilter(`${c.owner}/${c.repo}`);
+                                setActiveTab('docs');
+                              }}
+                              className="flex h-7.5 items-center gap-1 rounded-md border border-black/[0.12] px-2.5 text-xs font-medium text-[#37352F] hover:bg-black/[0.04] dark:border-white/[0.14] dark:text-white"
+                            >
+                              <BookOpen className="h-3 w-3" />
+                              View Docs
+                            </button>
                             <button
                               type="button"
                               disabled={syncingId === c.id}
@@ -980,7 +1718,185 @@ export function GitHubHubView({
               </div>
             )}
 
-            {/* TAB 2: FOLIO ACTIONS (GITHUB-STYLE WORKFLOWS) */}
+            {/* TAB 2: MIRRORED DOCS (NOTION-STYLE READ-ONLY PROJECTION) */}
+            {activeTab === 'docs' && (
+              <div className="mx-auto grid max-w-6xl grid-cols-1 gap-5 pb-20 lg:grid-cols-12">
+                <aside className="space-y-3 lg:col-span-4">
+                  <div className="flex flex-col gap-2 rounded-lg border border-black/[0.08] bg-[#FBFBFA] p-3 dark:border-white/[0.09] dark:bg-[#202020]">
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={docRepoFilter}
+                        onChange={(e) => setDocRepoFilter(e.target.value)}
+                        aria-label="Filter mirrored docs by repository"
+                        className="h-8 flex-1 rounded-md border border-black/[0.12] bg-white px-2 text-xs outline-none dark:border-white/[0.14] dark:bg-[#191919]"
+                      >
+                        <option value="all">All Mirrored Repos ({mirroredRepoNames.length})</option>
+                        {mirroredRepoNames.map((r) => (
+                          <option key={r} value={r}>
+                            {r}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <input
+                      type="search"
+                      value={docSearch}
+                      onChange={(e) => setDocSearch(e.target.value)}
+                      placeholder="Filter mirrored docs..."
+                      className="h-8 w-full rounded-md border border-black/[0.12] bg-white px-2.5 text-xs outline-none focus:border-[#2383E2] dark:border-white/[0.14] dark:bg-[#191919]"
+                    />
+                  </div>
+
+                  <div className="divide-y divide-black/[0.06] overflow-hidden rounded-lg border border-black/[0.08] bg-white dark:divide-white/[0.07] dark:border-white/[0.09] dark:bg-[#202020]">
+                    {filteredMirroredDocs.length === 0 ? (
+                      <div className="p-6 text-center text-xs text-[#787774]">
+                        No mirrored docs yet. Connect a GitHub repo and click Sync Now (or ask Folio Delegate to mirror a repo).
+                      </div>
+                    ) : (
+                      filteredMirroredDocs.map((doc) => {
+                        const active = selectedMirroredDoc?.id === doc.id;
+                        return (
+                          <button
+                            key={doc.id}
+                            type="button"
+                            onClick={() => setSelectedDocId(doc.id)}
+                            className={`flex w-full flex-col gap-0.5 px-3.5 py-2.5 text-left transition-colors ${
+                              active
+                                ? 'bg-[#37352F]/[0.07] dark:bg-white/[0.08]'
+                                : 'hover:bg-black/[0.025] dark:hover:bg-white/[0.03]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate text-xs font-semibold text-[#1F1E1C] dark:text-[#F5F4F0]">
+                                {doc.docKind === 'overview' ? '📦 ' : '📘 '}
+                                {doc.title}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between font-mono text-[10.5px] text-[#787774]">
+                              <span className="truncate">{doc.repoFullName}</span>
+                              <span>{doc.docKind === 'overview' ? 'Overview' : doc.filePath}</span>
+                            </div>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </aside>
+
+                <section className="rounded-xl border border-black/[0.08] bg-white p-6 dark:border-white/[0.09] dark:bg-[#202020] lg:col-span-8">
+                  {selectedMirroredDoc ? (
+                    <div>
+                      <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-black/[0.07] pb-3 dark:border-white/[0.08]">
+                        <div className="min-w-0">
+                          <div className="font-mono text-[11.5px] text-[#787774]">
+                            {selectedMirroredDoc.repoFullName} · {selectedMirroredDoc.branch} ·{' '}
+                            {selectedMirroredDoc.docKind === 'overview' ? 'Live Repo Overview' : selectedMirroredDoc.filePath}
+                          </div>
+                          <h2 className="mt-1 text-xl font-bold tracking-[-0.02em] text-[#1F1E1C] dark:text-white">
+                            {selectedMirroredDoc.title}
+                          </h2>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <div
+                            role="group"
+                            aria-label="Mirrored document view mode"
+                            className="inline-flex h-8 items-center rounded-md border border-black/[0.12] bg-[#F7F6F3] p-0.5 dark:border-white/[0.14] dark:bg-[#262626]"
+                          >
+                            <button
+                              type="button"
+                              data-testid="mirrored-doc-mode-document"
+                              onClick={() => setDocViewMode('document')}
+                              className={`h-full rounded px-2.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                                docViewMode === 'document'
+                                  ? 'bg-white text-[#1F1E1C] shadow-xs dark:bg-[#191919] dark:text-white'
+                                  : 'text-[#787774] hover:text-[#1F1E1C] dark:hover:text-white'
+                              }`}
+                            >
+                              Document
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="mirrored-doc-mode-mindmap"
+                              onClick={() => setDocViewMode('mindmap')}
+                              className={`h-full rounded px-2.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                                docViewMode === 'mindmap'
+                                  ? 'bg-white text-[#1F1E1C] shadow-xs dark:bg-[#191919] dark:text-white'
+                                  : 'text-[#787774] hover:text-[#1F1E1C] dark:hover:text-white'
+                              }`}
+                            >
+                              Mind Map
+                            </button>
+                          </div>
+
+                          {onPromoteMirroredDocToEdgelessPage && (
+                            <button
+                              type="button"
+                              data-testid="promote-mirrored-doc-edgeless"
+                              onClick={() =>
+                                onPromoteMirroredDocToEdgelessPage(
+                                  selectedMirroredDoc,
+                                  docMindMapDirection
+                                )
+                              }
+                              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#2383E2]/35 bg-[#2383E2]/[0.08] px-2.5 text-xs font-semibold text-[#1A6FC4] whitespace-nowrap hover:bg-[#2383E2]/[0.15] dark:border-[#529CCA]/40 dark:text-[#6CB2F7]"
+                            >
+                              <GitBranch className="h-3.5 w-3.5" />
+                              Open in Edgeless
+                            </button>
+                          )}
+
+                          {selectedMirroredDoc.htmlUrl && (
+                            <a
+                              href={selectedMirroredDoc.htmlUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-black/[0.12] px-2.5 text-xs font-medium text-[#37352F] whitespace-nowrap hover:bg-black/[0.04] dark:border-white/[0.14] dark:text-white"
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                              Open on GitHub
+                            </a>
+                          )}
+                          {selectedMirroredDoc.connectorId !== 'conn_portfolio_seed' && (
+                            <button
+                              type="button"
+                              disabled={syncingId === selectedMirroredDoc.connectorId}
+                              onClick={() => void handleSyncConnector(selectedMirroredDoc.connectorId)}
+                              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#37352F] px-3 text-xs font-medium text-white whitespace-nowrap hover:bg-[#23221E] disabled:opacity-50 dark:bg-[#E6E5E1] dark:text-[#191919] dark:hover:bg-white"
+                            >
+                              <RefreshCw className={`h-3.5 w-3.5 ${syncingId === selectedMirroredDoc.connectorId ? 'animate-spin' : ''}`} />
+                              Re-Sync
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {docViewMode === 'mindmap' ? (
+                        <MirroredDocMindMapCanvas
+                          doc={selectedMirroredDoc}
+                          direction={docMindMapDirection}
+                          onChangeDirection={setDocMindMapDirection}
+                          pages={pages}
+                          onOpenLinkedPage={onOpenLinkedPage}
+                        />
+                      ) : (
+                        <NotionMirroredMarkdown markdown={selectedMirroredDoc.formattedMarkdown} />
+                      )}
+                    </div>
+                  ) : (
+                    <div className="py-12 text-center">
+                      <BookOpen className="mx-auto h-7 w-7 text-[#9B9A97]" />
+                      <h3 className="mt-2 text-sm font-semibold text-[#37352F] dark:text-white">
+                        GitHub Auto-Mirror Reader
+                      </h3>
+                      <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-[#787774]">
+                        Connect any GitHub repository in the Setup tab (or ask Folio Delegate to connect it). Folio automatically pulls README, docs, releases, issues, and PRs into clean Notion-style pages with zero manual upkeep.
+                      </p>
+                    </div>
+                  )}
+                </section>
+              </div>
+            )}
+
+            {/* TAB 3: FOLIO ACTIONS (GITHUB-STYLE WORKFLOWS) */}
             {activeTab === 'actions' && (
               <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
                 {/* Left: Workflow List */}

@@ -85,7 +85,8 @@ export interface JarvisClientAction {
     | 'dispatch_agent_handoff'
     | 'undo_redo_workspace'
     | 'schedule_today_block'
-    | 'complete_today_block';
+    | 'complete_today_block'
+    | 'build_mind_map';
   agentName?: string;
   userName?: string;
   voiceName?: JarvisVoiceName;
@@ -147,6 +148,9 @@ export interface JarvisClientAction {
   handoffBody?: string;
   priority?: 'low' | 'medium' | 'high';
   direction?: 'undo' | 'redo';
+  pageQuery?: string;
+  outlineMarkdown?: string;
+  mindMapDirection?: 'LR' | 'TB';
 }
 
 export interface JarvisTurnRecord {
@@ -1309,6 +1313,42 @@ export function validateJarvisClientAction(
           type: 'complete_today_block',
           title: rawQuery.slice(0, 180),
           checked,
+        },
+      };
+    }
+    case 'build_mind_map': {
+      const pageId = typeof raw.pageId === 'string' && raw.pageId.trim() ? raw.pageId.trim() : undefined;
+      if (pageId && !/^[a-zA-Z0-9_-]{2,80}$/.test(pageId)) {
+        return { ok: false, error: 'Invalid pageId for build_mind_map.' };
+      }
+      const pageQuery =
+        typeof raw.pageQuery === 'string' && raw.pageQuery.trim()
+          ? raw.pageQuery.trim().slice(0, 140)
+          : undefined;
+      const title =
+        typeof raw.title === 'string' && raw.title.trim()
+          ? raw.title.trim().slice(0, 160)
+          : undefined;
+      const outlineMarkdown =
+        typeof raw.outlineMarkdown === 'string' && raw.outlineMarkdown.trim()
+          ? raw.outlineMarkdown.trim().slice(0, 12000)
+          : undefined;
+      if (!pageId && !pageQuery && !title && !outlineMarkdown) {
+        return {
+          ok: false,
+          error: 'build_mind_map requires pageId, pageQuery, title, or outlineMarkdown.',
+        };
+      }
+      const mindMapDirection: 'LR' | 'TB' = raw.mindMapDirection === 'TB' ? 'TB' : 'LR';
+      return {
+        ok: true,
+        action: {
+          type: 'build_mind_map',
+          ...(pageId ? { pageId } : {}),
+          ...(pageQuery ? { pageQuery } : {}),
+          ...(title ? { title } : {}),
+          ...(outlineMarkdown ? { outlineMarkdown } : {}),
+          mindMapDirection,
         },
       };
     }

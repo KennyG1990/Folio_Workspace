@@ -1,5 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUpLeft, ChevronRight, FolderKanban, Home, MoreHorizontal } from 'lucide-react';
+import {
+  ArrowUpLeft,
+  ChevronRight,
+  FileText,
+  FolderKanban,
+  Home,
+  MoreHorizontal,
+  Network,
+  Table2,
+} from 'lucide-react';
 import type { NotionPage } from '../types/notion';
 import {
   buildPageBreadcrumbHierarchy,
@@ -13,12 +22,13 @@ interface PageBreadcrumbBarProps {
   onSelectHome: () => void;
   onSelectProjects: () => void;
   onSelectPage: (pageId: string) => void;
+  onSetCanvasMode?: (mode: 'document' | 'canvas') => void;
 }
 
 /**
  * Subtle macOS Finder-inspired Path Bar rendered directly below TopBar when
  * viewing any page or database, showing the live page hierarchy and enabling
- * 1-click jumps to any parent page, Projects directory, or Workspace Home.
+ * 1-click jumps to any parent page plus instant Document <-> Edgeless Mind Map switching.
  */
 export function PageBreadcrumbBar({
   page,
@@ -26,6 +36,7 @@ export function PageBreadcrumbBar({
   onSelectHome,
   onSelectProjects,
   onSelectPage,
+  onSetCanvasMode,
 }: PageBreadcrumbBarProps) {
   const [overflowOpen, setOverflowOpen] = useState(false);
   const overflowRef = useRef<HTMLLIElement | null>(null);
@@ -206,18 +217,64 @@ export function PageBreadcrumbBar({
         ))}
       </ol>
 
-      {hierarchy.parentPageSegment?.pageId && (
-        <button
-          type="button"
-          data-testid="breadcrumb-up-parent-btn"
-          onClick={() => onSelectPage(hierarchy.parentPageSegment!.pageId!)}
-          title={`Up to ${hierarchy.parentPageSegment.title}`}
-          className="hidden sm:inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] font-medium text-[#757470] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-[#F1F1EF]"
-        >
-          <ArrowUpLeft className="h-3 w-3 shrink-0 opacity-80" />
-          <span className="max-w-[150px] truncate">Up to {hierarchy.parentPageSegment.title}</span>
-        </button>
-      )}
+      <div className="flex shrink-0 items-center gap-2">
+        {hierarchy.parentPageSegment?.pageId && (
+          <button
+            type="button"
+            data-testid="breadcrumb-up-parent-btn"
+            onClick={() => onSelectPage(hierarchy.parentPageSegment!.pageId!)}
+            title={`Up to ${hierarchy.parentPageSegment.title}`}
+            className="hidden md:inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] font-medium text-[#757470] whitespace-nowrap shrink-0 transition-colors hover:bg-black/[0.05] hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.07] dark:hover:text-[#F1F1EF]"
+          >
+            <ArrowUpLeft className="h-3 w-3 shrink-0 opacity-80" />
+            <span className="max-w-[140px] truncate">Up to {hierarchy.parentPageSegment.title}</span>
+          </button>
+        )}
+
+        {onSetCanvasMode && (
+          <div
+            role="tablist"
+            aria-label="Page modality"
+            data-testid="breadcrumb-modality-switch"
+            className="flex items-center rounded-lg bg-black/[0.05] p-0.5 dark:bg-white/[0.08]"
+          >
+            <button
+              type="button"
+              role="tab"
+              data-testid="breadcrumb-mode-doc"
+              aria-selected={page.canvasMode !== 'canvas'}
+              onClick={() => onSetCanvasMode('document')}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+                page.canvasMode !== 'canvas'
+                  ? 'bg-white text-[#2F2E2B] shadow-2xs dark:bg-[#2E2E2C] dark:text-white'
+                  : 'text-[#757470] hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:text-white'
+              }`}
+            >
+              {page.database ? (
+                <Table2 className="h-3 w-3 shrink-0" />
+              ) : (
+                <FileText className="h-3 w-3 shrink-0" />
+              )}
+              <span>{page.database ? 'Table' : 'Document'}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              data-testid="breadcrumb-mode-edgeless"
+              aria-selected={page.canvasMode === 'canvas'}
+              onClick={() => onSetCanvasMode('canvas')}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+                page.canvasMode === 'canvas'
+                  ? 'bg-white text-[#2383E2] shadow-2xs dark:bg-[#2E2E2C] dark:text-[#7EB9F0]'
+                  : 'text-[#757470] hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:text-white'
+              }`}
+            >
+              <Network className="h-3 w-3 shrink-0" />
+              <span>Edgeless</span>
+            </button>
+          </div>
+        )}
+      </div>
     </nav>
   );
 }

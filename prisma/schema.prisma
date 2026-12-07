@@ -267,20 +267,24 @@ model GitHubRepoConnector {
   direction              String   @default("bidirectional") // bidirectional | github_to_folio | folio_to_github
   targetPageId           String?
   targetChannelSlug      String   @default("backend-architecture")
-  syncIssues             Boolean  @default(true)
-  syncPullRequests       Boolean  @default(true)
-  syncMarkdownDocs       Boolean  @default(true)
-  docsPath               String   @default("docs/folio")
-  webhookSecretEncrypted String?
-  webhookIv              String?
-  webhookAuthTag         String?
-  webhookHint            String   @default("")
-  lastSyncedAt           DateTime?
-  lastSyncStatus         String   @default("idle")
-  lastSyncSummary        String   @default("")
-  enabled                Boolean  @default(true)
-  createdAt              DateTime @default(now())
-  updatedAt              DateTime @updatedAt
+  syncIssues              Boolean   @default(true)
+  syncPullRequests        Boolean   @default(true)
+  syncMarkdownDocs        Boolean   @default(true)
+  syncReleases            Boolean   @default(true)
+  mirrorToNotionPages     Boolean   @default(true)
+  autoSyncEnabled         Boolean   @default(true)
+  autoSyncIntervalMinutes Int       @default(5)
+  docsPath                String    @default("docs")
+  webhookSecretEncrypted  String?
+  webhookIv               String?
+  webhookAuthTag          String?
+  webhookHint             String    @default("")
+  lastSyncedAt            DateTime?
+  lastSyncStatus          String    @default("idle")
+  lastSyncSummary         String    @default("")
+  enabled                 Boolean   @default(true)
+  createdAt               DateTime  @default(now())
+  updatedAt               DateTime  @updatedAt
 
   @@unique([owner, repo])
 }
@@ -372,6 +376,28 @@ model FolioRelease {
   connectorId  String?
   externalUrl  String?
   publishedAt  DateTime @default(now())
+}
+
+model GitHubMirroredDoc {
+  id                String   @id @default(cuid())
+  connectorId       String
+  repoFullName      String
+  branch            String   @default("main")
+  filePath          String
+  title             String
+  docKind           String   @default("markdown") // markdown | overview
+  sha               String   @default("")
+  rawMarkdown       String   @default("")
+  formattedMarkdown String   @default("")
+  htmlUrl           String   @default("")
+  agentDocId        String?
+  lastSyncedAt      DateTime @default(now())
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@unique([repoFullName, filePath])
+  @@index([connectorId, updatedAt])
+  @@index([repoFullName, docKind])
 }
 
 // ---------------------------------------------------------------------------
@@ -1438,3 +1464,191 @@ model DelegationReceipt {
   @@index([actorId, createdAt])
   @@index([targetType, targetId])
 }
+
+// ---------------------------------------------------------------------------
+// Universal Agent Guardrails, Drift Incidents, Atomic Locks & Gate Proofs
+// (Strictly additive tables — preserves zero-downtime SQLite compatibility)
+// ---------------------------------------------------------------------------
+
+model EnforcementRule {
+  id               String    @id @default(cuid())
+  workspaceId      String    @default("default")
+  projectId        String    @default("global") // 'global' or specific project ID/slug
+  name             String
+  description      String    @default("")
+  ruleType         String    // wip_cap | require_lock | require_proof | optimistic_concurrency | require_fields | brief_invariant
+  enforcementPlane String    @default("both") // folio_mcp | external_hook | both | brief_only
+  targetActionsJson String   @default("[]")
+  configJson       String    @default("{}")
+  severity         String    @default("block") // block | warn
+  enabled          Boolean   @default(true)
+  createdBy        String    @default("Workspace Owner")
+  hitCount         Int       @default(0)
+  blockCount       Int       @default(0)
+  lastEvaluatedAt  DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@index([workspaceId, projectId, enabled])
+  @@index([ruleType, enabled])
+}
+
+model GuardrailIncident {
+  id                   String   @id @default(cuid())
+  workspaceId          String   @default("default")
+  code                 String   @unique // GR-1, GR-2, ...
+  projectId            String   @default("global")
+  title                String
+  summary              String   @default("")
+  causedBy             String   @default("Process")
+  raisedBy             String   @default("Workspace Owner")
+  evidence             String   @default("")
+  impact               String   @default("")
+  counterpartyResponse String   @default("")
+  agreedRule           String   @default("")
+  enforcementMode      String   @default("unassigned") // unassigned | folio_mcp_gate | external_hook | brief_invariant
+  linkedRuleId         String?
+  status               String   @default("open") // open | agreed | enforced | wont_fix
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  @@index([workspaceId, projectId, status])
+  @@index([linkedRuleId])
+}
+
+model ResourceLock {
+  id          String   @id @default(cuid())
+  workspaceId String   @default("default")
+  projectId   String   @default("global")
+  lockKey     String
+  holderActor String
+  purpose     String   @default("")
+  leaseToken  String
+  acquiredAt  DateTime @default(now())
+  expiresAt   DateTime
+  updatedAt   DateTime @updatedAt
+
+  @@unique([workspaceId, projectId, lockKey])
+  @@index([expiresAt])
+}
+
+model GateProofReceipt {
+  id          String   @id @default(cuid())
+  workspaceId String   @default("default")
+  projectId   String   @default("global")
+  proofKind   String   // e.g. full_test_suite | ci_build | lint_check | custom
+  subjectRef  String   // e.g. git commit SHA, PR number, release tag, or thread ID
+  status      String   @default("passed") // passed | failed
+  source      String   @default("hook")
+  summary     String   @default("")
+  metricsJson String   @default("{}")
+  recordedBy  String   @default("hook")
+  createdAt   DateTime @default(now())
+
+  @@index([workspaceId, projectId, proofKind, subjectRef, createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1 & Phase 2: GitHub Development Operations & Self-Hosted Runner Pilot
+// (Strictly additive tables — preserves zero-downtime SQLite rollout compatibility)
+// ---------------------------------------------------------------------------
+
+model GitHubWorkflowCatalogueItem {
+  id                     String    @id @default(cuid())
+  workspaceId            String    @default("default")
+  connectorId            String?
+  repoFullName           String
+  repoVisibility         String    @default("private") // public | private | unknown
+  workflowPath           String
+  workflowName           String
+  branch                 String    @default("main")
+  sourceSha              String    @default("")
+  htmlUrl                String    @default("")
+  triggersJson           String    @default("[]")
+  runnerLabelsJson       String    @default("[]")
+  jobsJson               String    @default("[]")
+  externalDestsJson      String    @default("[]")
+  hasUntrustedPrTrigger  Boolean   @default(false)
+  criticality            String    @default("important") // critical | important | informational
+  affectedCapability     String    @default("")
+  billingTier            String    @default("metered_private") // free_public | self_hosted | metered_private | external_api | unknown
+  plainPurpose           String    @default("")
+  purposeIsInferred      Boolean   @default(true)
+  displayedGrossUsd      Float?
+  proposedTarget         String    @default("mini_pc_isolated")
+  migrationStatus        String    @default("candidate") // keep_github_free | candidate | pilot_ready | migrated
+  lastSyncedAt           DateTime  @default(now())
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  @@unique([repoFullName, workflowPath])
+  @@index([workspaceId, repoFullName])
+}
+
+model GitHubWorkflowRunRecord {
+  id              String   @id @default(cuid())
+  workspaceId     String   @default("default")
+  externalRunId   String
+  repoFullName    String
+  repoVisibility  String   @default("private")
+  workflowPath    String
+  workflowName    String
+  jobName         String   @default("default")
+  runNumber       Int      @default(1)
+  status          String   @default("completed") // completed | in_progress | queued | waiting
+  conclusion      String?  // success | failure | cancelled | skipped | timed_out | startup_failure
+  runnerLabelsJson String  @default("[]")
+  durationSeconds Int?
+  logsAvailable   Boolean  @default(true)
+  annotationText  String   @default("")
+  headSha         String   @default("")
+  htmlUrl         String   @default("")
+  isFixtureSample Boolean  @default(false)
+  runCreatedAt    DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@unique([repoFullName, externalRunId])
+  @@index([workspaceId, repoFullName, runCreatedAt])
+}
+
+model SelfHostedRunnerProfile {
+  id                      String   @id @default(cuid())
+  workspaceId             String   @default("default")
+  name                    String
+  hostKind                String   @default("mini_pc") // mini_pc | desktop | hetzner_vps | other
+  os                      String   @default("linux") // linux | windows | macos
+  arch                    String   @default("x64") // x64 | arm64
+  ramGb                   Int      @default(16)
+  cpuCores                Int      @default(4)
+  hasGpu                  Boolean  @default(false)
+  sharedWithProductionApp Boolean  @default(false)
+  isolationMode           String   @default("dedicated_host") // dedicated_host | isolated_vm | isolated_container | shared_host
+  repoAllowlistJson       String   @default("[\"*\"]")
+  labelsJson              String   @default("[\"self-hosted\",\"linux\",\"x64\",\"folio-mini-pc\"]")
+  status                  String   @default("online") // online | offline | busy | paused
+  maxConcurrentJobs       Int      @default(1)
+  notes                   String   @default("")
+  createdAt               DateTime @default(now())
+  updatedAt               DateTime @updatedAt
+
+  @@index([workspaceId, status])
+}
+
+model GitHubBillingPolicyState {
+  id                        String   @id @default("default")
+  workspaceId               String   @default("default")
+  planName                  String   @default("GitHub Pro ($48/yr)")
+  monthlyIncludedUsd        Float    @default(18.0)
+  confirmedGrossUsd         Float    @default(34.64)
+  confirmedDiscountsUsd     Float    @default(34.64)
+  confirmedBillableUsd      Float    @default(0.0)
+  actionsStorageUsedGb      Float    @default(0.2)
+  actionsStorageIncludedGb  Float    @default(2.0)
+  statementMonth            String   @default("2026-11")
+  resetDateIso              String   @default("2026-12-01")
+  zeroExtraHostedSpend      Boolean  @default(true)
+  sourceNote                String   @default("November 2026 GitHub Pro billing snapshot (included $18/mo compute consumed; $0 extra owed)")
+  updatedAt                 DateTime @updatedAt
+}
+
+

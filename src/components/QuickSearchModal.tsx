@@ -542,7 +542,7 @@ export function QuickSearchModal({
                     openHelpMode();
                   }
                 }}
-                placeholder="Search pages, #tags, or type /move, /convert, /split, /publish..."
+                placeholder="Search pages, #tags, or type /mindmap, /edgeless, /move, /split..."
                 className="flex-1 bg-transparent text-sm text-[#37352F] outline-none placeholder:text-[#9B9A97] dark:text-[#E6E5E1]"
               />
               {isCommandMode ? (
@@ -854,6 +854,19 @@ export function QuickSearchModal({
                       >
                         <Columns2 className="h-3.5 w-3.5 text-[#787774]" /> Toggle Side-by-Side Split
                       </button>
+                      {activePage && (
+                        <button
+                          type="button"
+                          data-testid="quick-action-mindmap"
+                          onClick={() => {
+                            onExecuteCommand?.('mindmap');
+                            onClose();
+                          }}
+                          className="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-[#37352F] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+                        >
+                          <GitBranch className="h-3.5 w-3.5 text-[#2383E2]" /> Auto-Arrange Edgeless Mind Map
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {

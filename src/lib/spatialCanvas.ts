@@ -18,14 +18,19 @@ export function snapCoordinate(value: number, enabled: boolean, gridSize = CANVA
   return Math.round(value / gridSize) * gridSize;
 }
 
+export const CANVAS_PILL_MIN_HEIGHT = 64;
+export const CANVAS_PILL_MIN_WIDTH = 180;
+
 export function clampSpatialBox(box: SpatialBox, snap = false): SpatialBox {
+  const minW = box.nodeStyle === 'pill' ? CANVAS_PILL_MIN_WIDTH : CANVAS_MIN_WIDTH;
+  const minH = box.nodeStyle === 'pill' ? CANVAS_PILL_MIN_HEIGHT : CANVAS_MIN_HEIGHT;
   const width = Math.min(
     CANVAS_MAX_WIDTH,
-    Math.max(CANVAS_MIN_WIDTH, snapCoordinate(box.width, snap))
+    Math.max(minW, snapCoordinate(box.width, snap))
   );
   const height = Math.min(
     CANVAS_MAX_HEIGHT,
-    Math.max(CANVAS_MIN_HEIGHT, snapCoordinate(box.height, snap))
+    Math.max(minH, snapCoordinate(box.height, snap))
   );
   const x = Math.max(0, snapCoordinate(box.x, snap));
   const y = Math.max(0, snapCoordinate(box.y, snap));

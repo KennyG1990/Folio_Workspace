@@ -212,6 +212,9 @@ const WebClipperModal = React.lazy(() =>
 const ContextCompactorView = React.lazy(() =>
   import('./components/ContextCompactorView').then((m) => ({ default: m.ContextCompactorView }))
 );
+const GuardrailsView = React.lazy(() =>
+  import('./components/GuardrailsView').then((m) => ({ default: m.GuardrailsView }))
+);
 import { ColdArchiveInspectorDrawer } from './components/ColdArchiveInspectorDrawer';
 
 function ViewLoadingFallback() {
@@ -227,7 +230,14 @@ function ViewLoadingFallback() {
   );
 }
 import { ChevronsRight, Maximize2, Share2, Star } from 'lucide-react';
-import { getOrderedBlocks } from './lib/crdt';
+import { getOrderedBlocks, getOrderedRows } from './lib/crdt';
+import {
+  compileMarkdownToMindMapGraph,
+  computeMindMapTreeLayout,
+  inferBlockMindMapEdges,
+  inferDatabaseMindMapEdges,
+  type MindMapDirection,
+} from './lib/mindMapEngine';
 import { markdownToBlocks, pageToMarkdown } from './lib/markdown';
 import { parsePublicSnapshotFragment } from './lib/notionFeatures';
 import { syncAllPendingAttachments } from './lib/attachmentStore';
@@ -257,10 +267,12 @@ import type {
   ChangeProposalItem,
   DatabaseProperty,
   DatabaseViewType,
+  GitHubMirroredDocRecord,
   GitHubTrackedItemRecord,
   NotionPage,
   PageCommentThreadRecord,
   PropertyValue,
+  SpatialBox,
   WorkspaceNotificationRecord,
 } from './types/notion';
 
@@ -2088,6 +2100,95 @@ export default function App() {
     }
   };
 
+  const arrangePageAsEdgelessMindMap = (
+    targetPage: NotionPage,
+    direction: MindMapDirection = 'LR'
+  ) => {
+    if (targetPage.isReadOnly) {
+      showCommandToast(`"${targetPage.title}" is locked in read-only mode`);
+      return;
+    }
+
+    if (targetPage.pageType === 'database' && targetPage.database) {
+      const orderedRows = getOrderedRows(targetPage.database);
+      const currentBoxes: Record<string, SpatialBox> = {};
+      for (const row of orderedRows) {
+        if (row.canvas) currentBoxes[row.id] = row.canvas;
+      }
+      const edges = inferDatabaseMindMapEdges(
+        orderedRows,
+        targetPage.database.properties,
+        targetPage.canvasEdges ?? []
+      );
+      const boxes = computeMindMapTreeLayout(
+        orderedRows.map((r) => r.id),
+        edges,
+        currentBoxes,
+        { direction, applyPillStyle: true }
+      );
+      engine.batchUpdateRowsSpatial(targetPage.id, boxes);
+      engine.setCanvasEdges(targetPage.id, edges);
+      engine.setPageCanvasMode(targetPage.id, 'canvas');
+      navigateToPage(targetPage.id);
+      showCommandToast(
+        `Arranged "${targetPage.title}" as ${direction === 'TB' ? 'Top-Down' : 'Horizontal'} Edgeless Mind Map`
+      );
+      return;
+    }
+
+    const orderedBlocks = getOrderedBlocks(targetPage).filter(
+      (b) => !b.deleted && b.type !== 'divider'
+    );
+    const currentBoxes: Record<string, SpatialBox> = {};
+    for (const blk of orderedBlocks) {
+      if (blk.canvas) currentBoxes[blk.id] = blk.canvas;
+    }
+    const edges = inferBlockMindMapEdges(orderedBlocks, targetPage.canvasEdges ?? []);
+    const boxes = computeMindMapTreeLayout(
+      orderedBlocks.map((b) => b.id),
+      edges,
+      currentBoxes,
+      { direction, applyPillStyle: true }
+    );
+    engine.batchUpdateBlocksSpatial(targetPage.id, boxes);
+    engine.setCanvasEdges(targetPage.id, edges);
+    engine.setPageCanvasMode(targetPage.id, 'canvas');
+    navigateToPage(targetPage.id);
+    showCommandToast(
+      `Arranged "${targetPage.title}" as ${direction === 'TB' ? 'Top-Down' : 'Horizontal'} Edgeless Mind Map`
+    );
+  };
+
+  const handlePromoteMirroredDocToEdgelessPage = (
+    doc: GitHubMirroredDocRecord,
+    direction: MindMapDirection = 'LR'
+  ) => {
+    const compiled = compileMarkdownToMindMapGraph(
+      doc.rawMarkdown || doc.formattedMarkdown,
+      {
+        direction,
+        fallbackTitle: doc.title,
+        idPrefix: `gh_edgeless_${Date.now().toString(36)}`,
+      }
+    );
+    if (!compiled.ok) {
+      showCommandToast(compiled.error);
+      return;
+    }
+
+    const createdId = engine.createPage({
+      title: `${doc.title}`,
+      icon: doc.docKind === 'overview' ? '📦' : '🧠',
+      pageType: 'page',
+      tags: ['github-mirror', 'mindmap', doc.repoFullName.replace('/', '-').toLowerCase()],
+      canvasMode: 'canvas',
+      canvasEdges: compiled.edges,
+      blocks: compiled.blocks,
+    });
+    navigateToPage(createdId);
+    showCommandToast(`Opened "${doc.title}" in Edgeless Mind Map (${compiled.nodes.length} nodes)`);
+  };
+
   const handleExecuteCommandAction = (
     actionId: CommandActionId,
     payload?: { targetParentId?: string | null }
@@ -2159,6 +2260,23 @@ export default function App() {
         handleToggleSplitPane();
         return;
       }
+      case 'edgeless': {
+        if (!activePage) return;
+        const nextMode = activePage.canvasMode === 'canvas' ? 'document' : 'canvas';
+        engine.setPageCanvasMode(activePage.id, nextMode);
+        setActiveView('page');
+        showCommandToast(
+          nextMode === 'canvas'
+            ? `Switched "${activePage.title}" to Edgeless Canvas`
+            : `Switched "${activePage.title}" to Document view`
+        );
+        return;
+      }
+      case 'mindmap': {
+        if (!activePage) return;
+        arrangePageAsEdgelessMindMap(activePage, 'LR');
+        return;
+      }
       case 'capture': {
         setCaptureOpen(true);
         return;
@@ -2168,7 +2286,11 @@ export default function App() {
         return;
       }
       case 'graph': {
-        setActiveView('knowledge-graph');
+        navigateToView('knowledge-graph');
+        return;
+      }
+      case 'github': {
+        navigateToView('github-hub');
         return;
       }
       case 'publish': {
@@ -3080,6 +3202,77 @@ export default function App() {
           }
           break;
         }
+        case 'build_mind_map': {
+          const dir: MindMapDirection = action.mindMapDirection === 'TB' ? 'TB' : 'LR';
+          if (action.outlineMarkdown && action.outlineMarkdown.trim()) {
+            const compiled = compileMarkdownToMindMapGraph(action.outlineMarkdown, {
+              direction: dir,
+              fallbackTitle: action.title,
+              idPrefix: `jarvis_mm_${Date.now().toString(36)}`,
+            });
+            if (compiled.ok) {
+              const newTitle =
+                action.title?.trim() ||
+                compiled.nodes[0]?.text ||
+                'Edgeless Architecture Mind Map';
+              const createdId = engine.createPage({
+                title: newTitle,
+                icon: '🧠',
+                pageType: 'page',
+                mcpExposed: true,
+                tags: ['mindmap'],
+                canvasMode: 'canvas',
+                canvasEdges: compiled.edges,
+                blocks: compiled.blocks,
+              });
+              navigateToPage(createdId);
+              showCommandToast(`Built ${compiled.nodes.length}-node Edgeless Mind Map "${newTitle}"`);
+              break;
+            }
+          }
+
+          const queryLower = (action.pageQuery || action.title || '').trim().toLowerCase();
+          const targetPage =
+            (action.pageId &&
+            engine.workspace.pages[action.pageId] &&
+            engine.workspace.pages[action.pageId].mcpExposed !== false
+              ? engine.workspace.pages[action.pageId]
+              : queryLower && queryLower !== 'active'
+                ? Object.values(engine.workspace.pages).find(
+                    (p) =>
+                      !p.isTrashed &&
+                      p.mcpExposed !== false &&
+                      p.title.toLowerCase().includes(queryLower)
+                  )
+                : activePage && activePage.mcpExposed !== false
+                  ? activePage
+                  : null) ?? null;
+
+          if (targetPage) {
+            arrangePageAsEdgelessMindMap(targetPage, dir);
+          } else if (action.title) {
+            const fallbackOutline = `# ${action.title}\n## Scope & Architecture\n- Core components\n## Next Actions\n- [ ] Verify end-to-end state`;
+            const compiled = compileMarkdownToMindMapGraph(fallbackOutline, {
+              direction: dir,
+              idPrefix: `jarvis_mm_${Date.now().toString(36)}`,
+            });
+            if (compiled.ok) {
+              const createdId = engine.createPage({
+                title: action.title,
+                icon: '🧠',
+                pageType: 'page',
+                mcpExposed: true,
+                tags: ['mindmap'],
+                canvasMode: 'canvas',
+                canvasEdges: compiled.edges,
+                blocks: compiled.blocks,
+              });
+              navigateToPage(createdId);
+              showCommandToast(`Created Edgeless Mind Map "${action.title}"`);
+            }
+          }
+          break;
+        }
       }
     }
   };
@@ -3919,6 +4112,7 @@ export default function App() {
         onSelectDiscordBots={() => navigateToView('discord-bots')}
         onSelectApiRegistry={() => navigateToView('api-registry')}
         onSelectContextCompactor={() => navigateToView('context-compactor')}
+        onSelectGuardrails={() => navigateToView('guardrails')}
         onCreatePage={(parentId, pageType) => {
           const id = engine.createPage({ parentId: parentId ?? null, pageType: pageType ?? 'page' });
           navigateToPage(id);
@@ -4165,6 +4359,7 @@ export default function App() {
             onSelectHome={() => navigateToView('home')}
             onSelectProjects={() => navigateToView('projects')}
             onSelectPage={(id) => navigateToPage(id)}
+            onSetCanvasMode={(mode) => engine.setPageCanvasMode(activePage.id, mode)}
           />
         )}
 
@@ -4334,6 +4529,17 @@ export default function App() {
               displayName={engine.displayName}
               onHandOffItemToAgents={handleHandOffGitHubItemToAgents}
               onOpenAgentBoard={() => setActiveView('agent-board')}
+              onOpenLinkedPage={(pageId) => navigateToPage(pageId)}
+              onPromoteMirroredDocToEdgelessPage={handlePromoteMirroredDocToEdgelessPage}
+              onOpenDelegate={() =>
+                setAiPanel({
+                  open: true,
+                  mode: 'delegate',
+                  task: 'generate',
+                  targetBlockId: null,
+                  sourceText: '',
+                })
+              }
             />
           ) : activeView === 'enterprise-hub' ? (
             <EnterpriseHubView
@@ -4496,6 +4702,20 @@ export default function App() {
               onForceSyncNow={engine.forceSyncNow}
               onOpenImportModal={() => setImportOpen(true)}
             />
+          ) : activeView === 'guardrails' ? (
+            <GuardrailsView
+              wsEventTick={engine.agentBoardEventTick}
+              onOpenDelegate={() =>
+                setAiPanel({
+                  open: true,
+                  mode: 'delegate',
+                  task: 'generate',
+                  targetBlockId: null,
+                  sourceText: '',
+                })
+              }
+              onOpenPermissions={() => setSettingsModal({ open: true, tab: 'mcp' })}
+            />
           ) : activeView === 'context-compactor' ? (
             <ContextCompactorView
               wsEventTick={engine.agentBoardEventTick}
@@ -4554,8 +4774,10 @@ export default function App() {
               {activePage.canvasMode === 'canvas' ? (
                 <CanvasView
                   page={activePage}
+                  allPages={engine.workspace.pages}
                   readOnly={Boolean(activePage.isReadOnly)}
                   onExitCanvas={() => engine.setPageCanvasMode(activePage.id, 'document')}
+                  onOpenLinkedPage={(targetPageId) => navigateToPage(targetPageId)}
                   onAddBlock={(afterId, initial) => engine.addBlock(activePage.id, afterId, initial)}
                   onUpdateBlock={(blockId, patch) => engine.updateBlock(activePage.id, blockId, patch)}
                   onDeleteBlock={(blockId) => engine.deleteBlock(activePage.id, blockId)}
@@ -4595,8 +4817,12 @@ export default function App() {
                   onUpdateCanvasStrokes={(strokes) =>
                     engine.updatePageCanvasStrokes(activePage.id, strokes)
                   }
-                  onAddEdge={(fromId, toId, label) =>
-                    engine.addCanvasEdge(activePage.id, fromId, toId, label)
+                  onAddEdge={(fromId, toId, label, kind) =>
+                    engine.addCanvasEdge(activePage.id, fromId, toId, label, kind)
+                  }
+                  onSetEdges={(nextEdges) => engine.setCanvasEdges(activePage.id, nextEdges)}
+                  onUpdateEdgeLabel={(edgeId, label) =>
+                    engine.updateCanvasEdgeLabel(activePage.id, edgeId, label)
                   }
                   onRemoveEdge={(edgeId) => engine.removeCanvasEdge(activePage.id, edgeId)}
                 />

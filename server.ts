@@ -30,6 +30,21 @@ import {
   type DelegationActorContext,
 } from './src/server/delegationService';
 import {
+  acquireResourceLock,
+  deleteEnforcementRule,
+  evaluateLiveGate,
+  getCompiledBriefInvariants,
+  getGuardrailsOverview,
+  listActiveResourceLocks,
+  listEnforcementRules,
+  listGateProofReceipts,
+  listGuardrailIncidents,
+  recordGateProofReceipt,
+  releaseResourceLock,
+  upsertEnforcementRule,
+  upsertGuardrailIncident,
+} from './src/server/guardrailService';
+import {
   ensureDefaultAiRouteRules,
   getAiProviderStatuses,
   isSafeAiEndpointUrl,
@@ -44,6 +59,7 @@ import {
 } from './src/server/agentBoard';
 import {
   completeGitHubOAuthCallback,
+  connectGitHubWithToken,
   consumeGitHubOAuthState,
   createGitHubAuthorizeUrl,
   executeWorkflowRun,
@@ -52,12 +68,23 @@ import {
   listFolioReleases,
   listFolioWorkflows,
   listGitHubConnectors,
+  listMirroredGitHubDocs,
   listTrackedItems,
   listWorkflowRuns,
+  runDueAutoSyncConnectors,
   seedDefaultGitHubHub,
   syncGitHubConnector,
   verifyGitHubWebhookSignature,
 } from './src/server/githubHub';
+import {
+  deleteSelfHostedRunnerProfile,
+  evaluatePilotRoutingPlan,
+  getGitHubDevOpsOverview,
+  syncAllConnectedActionsOperations,
+  syncConnectorActionsOperations,
+  updateGitHubBillingPolicy,
+  upsertSelfHostedRunnerProfile,
+} from './src/server/githubDevOpsService';
 import {
   decryptSecretValue,
   encryptSecretValue,
@@ -4207,6 +4234,141 @@ async function bootstrapServer() {
         required: ['targetId'],
       },
     },
+    {
+      name: 'check_enforcement_gate',
+      description:
+        'Check whether an action (e.g. deploy, git_push, create_handoff_thread) passes all active deterministic Guardrail Enforcement Rules. Returns allowed=true or blocking violations with remediation.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          plane: { type: 'string', enum: ['folio_mcp', 'external_hook'] },
+          projectId: { type: 'string', description: 'Project ID/slug or "global"' },
+          action: { type: 'string', description: 'Action or tool name to verify' },
+          actor: { type: 'string' },
+          subjectRef: { type: 'string', description: 'Commit SHA, PR number, or target ref' },
+          payload: { type: 'object' },
+        },
+        required: ['action'],
+      },
+    },
+    {
+      name: 'get_active_invariants',
+      description:
+        'Fetch the strictly bounded list of Tier 3 Behavioral Invariants active for a project (hard-capped to prevent prompt bloat).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+        },
+      },
+    },
+    {
+      name: 'list_guardrail_rules',
+      description: 'List active and paused Enforcement Rules configured in Folio Guardrails. Requires policy:read.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+        },
+      },
+    },
+    {
+      name: 'upsert_guardrail_rule',
+      description:
+        'Create or update a deterministic Enforcement Rule (wip_cap, require_lock, require_proof, optimistic_concurrency, require_fields, brief_invariant). Requires policy:write. Emits a Change Receipt with 1-click Undo.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          projectId: { type: 'string' },
+          name: { type: 'string' },
+          description: { type: 'string' },
+          ruleType: {
+            type: 'string',
+            enum: ['wip_cap', 'require_lock', 'require_proof', 'optimistic_concurrency', 'require_fields', 'brief_invariant'],
+          },
+          enforcementPlane: { type: 'string', enum: ['folio_mcp', 'external_hook', 'both', 'brief_only'] },
+          targetActions: { type: 'array', items: { type: 'string' } },
+          config: { type: 'object' },
+          severity: { type: 'string', enum: ['block', 'warn'] },
+          enabled: { type: 'boolean' },
+        },
+        required: ['name', 'ruleType'],
+      },
+    },
+    {
+      name: 'log_guardrail_incident',
+      description:
+        'Log a Drift Incident (GR-#) with evidence, impact, and proposed rule so it can be promoted into deterministic code enforcement. Requires board:write.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+          title: { type: 'string' },
+          summary: { type: 'string' },
+          causedBy: { type: 'string' },
+          evidence: { type: 'string' },
+          impact: { type: 'string' },
+          agreedRule: { type: 'string' },
+        },
+        required: ['title'],
+      },
+    },
+    {
+      name: 'acquire_resource_lock',
+      description:
+        'Acquire or renew an atomic TTL resource lease (e.g. deploy-lock, schema-migration). Returns 409 Conflict if held by another active actor. Requires board:write.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+          lockKey: { type: 'string' },
+          purpose: { type: 'string' },
+          ttlMinutes: { type: 'number' },
+        },
+        required: ['lockKey'],
+      },
+    },
+    {
+      name: 'release_resource_lock',
+      description: 'Release an atomic TTL resource lock held by this actor. Requires board:write.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+          lockKey: { type: 'string' },
+        },
+        required: ['lockKey'],
+      },
+    },
+    {
+      name: 'list_resource_locks',
+      description: 'List currently active (unexpired) atomic resource locks across projects. Requires policy:read.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+        },
+      },
+    },
+    {
+      name: 'record_gate_proof',
+      description:
+        'Record a verified execution proof (e.g. full_test_suite, ci_build, lint_check) bound to a commit SHA or subjectRef to satisfy require_proof rules. Requires board:write.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+          proofKind: { type: 'string' },
+          subjectRef: { type: 'string' },
+          status: { type: 'string', enum: ['passed', 'failed'] },
+          source: { type: 'string' },
+          summary: { type: 'string' },
+          metrics: { type: 'object' },
+        },
+        required: ['proofKind', 'subjectRef'],
+      },
+    },
   ];
 
   app.get('/api/mcp/manifest', (_req, res) => {
@@ -4287,7 +4449,7 @@ async function bootstrapServer() {
       const assembleScopedMcpProjectBrief = async (projectId: string) => {
         const doc = await prisma.agentDocumentIndex.findUnique({ where: { id: projectId } });
         if (!doc) return null;
-        const [proposals, openThreads] = await Promise.all([
+        const [proposals, openThreads, briefInvariants] = await Promise.all([
           prisma.changeProposalRecord.findMany({
             where: {
               workspaceId: 'default',
@@ -4301,6 +4463,7 @@ async function bootstrapServer() {
             include: { messages: { orderBy: { createdAt: 'asc' } } },
             orderBy: { updatedAt: 'desc' },
           }),
+          getCompiledBriefInvariants(prisma, projectId),
         ]);
         const scopedProposals = proposals.filter((p) =>
           isPageAllowed(auth.allowedPageIds, p.targetPageId)
@@ -4311,6 +4474,7 @@ async function bootstrapServer() {
           `Indexed Updated At: ${doc.updatedAt.toISOString()}`,
           `Access Scope: ${auth.allowedPageIds === null ? 'Full workspace consent' : `Scoped allowlist (${auth.allowedPageIds.length} page(s))`}`,
           '',
+          ...(briefInvariants.markdownBlock ? [briefInvariants.markdownBlock, ''] : []),
           '## Canonical Project State (Agent-Exposed Markdown)',
           doc.markdown || '_No agent-indexed body._',
           '',
@@ -4523,6 +4687,58 @@ async function bootstrapServer() {
               error: guard.approvalId
                 ? undefined
                 : { code: -32005, message: guard.message || 'Blocked by MCP guardrail policy.' },
+            });
+            return;
+          }
+        }
+
+        // Tier 1 Deterministic Enforcement Gate: evaluate active Guardrail EnforcementRules on governed MCP writes
+        const governedMcpWriteTools = new Set([
+          'create_handoff_thread',
+          'update_handoff_thread',
+          'claim_handoff_thread',
+          'post_agent_message',
+          'create_page',
+          'append_markdown',
+          'propose_project_change',
+          'run_board_clerk',
+          'approve_clerk_retirement_batch',
+          'compact_page_to_digest',
+        ]);
+        if (governedMcpWriteTools.has(toolName)) {
+          const gateResult = await evaluateLiveGate(prisma, {
+            plane: 'folio_mcp',
+            projectId: String(args.projectId || args.pageId || 'global'),
+            action: toolName,
+            actor: auth.clientName || auth.providerType,
+            subjectRef: String(args.lastCommitSha || args.commitSha || args.subjectRef || ''),
+            payload: args,
+            recordMetrics: true,
+          });
+          if (!gateResult.allowed) {
+            const detail = gateResult.blockingViolations
+              .map((v) => `[${v.code}] ${v.ruleName}: ${v.message} Remediation: ${v.remediation}`)
+              .join(' | ');
+            await recordAudit(
+              auth.providerType,
+              'POST',
+              '/api/mcp',
+              409,
+              startMs,
+              `MCP Tier 1 guardrail blocked ${toolName}: ${gateResult.blockingViolations.map((v) => v.code).join(',')}`
+            );
+            res.status(409).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: {
+                code: -32009,
+                message: `Blocked by Folio Guardrail Enforcement: ${detail}`,
+                data: {
+                  allowed: false,
+                  blockingViolations: gateResult.blockingViolations,
+                  warnings: gateResult.warnings,
+                },
+              },
             });
             return;
           }
@@ -6316,6 +6532,209 @@ async function bootstrapServer() {
           return;
         }
 
+        if (toolName === 'check_enforcement_gate') {
+          const plane =
+            String(args.plane || 'external_hook') === 'folio_mcp' ? 'folio_mcp' : 'external_hook';
+          const result = await evaluateLiveGate(prisma, {
+            plane,
+            projectId: typeof args.projectId === 'string' ? args.projectId : 'global',
+            action: String(args.action || '').trim(),
+            actor: String(args.actor || auth.clientName || auth.providerType),
+            subjectRef: typeof args.subjectRef === 'string' ? args.subjectRef : null,
+            payload:
+              args.payload && typeof args.payload === 'object' && !Array.isArray(args.payload)
+                ? (args.payload as Record<string, unknown>)
+                : {},
+            recordMetrics: true,
+          });
+          await recordAudit(
+            auth.providerType,
+            'POST',
+            '/api/mcp',
+            result.statusCode,
+            startMs,
+            `MCP check_enforcement_gate (${result.action}) -> ${result.allowed ? 'ALLOWED' : 'BLOCKED'}`
+          );
+          res.status(result.statusCode).json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'get_active_invariants') {
+          const projectId = typeof args.projectId === 'string' ? args.projectId : 'global';
+          const compiled = await getCompiledBriefInvariants(prisma, projectId);
+          await recordAudit(
+            auth.providerType,
+            'POST',
+            '/api/mcp',
+            200,
+            startMs,
+            `MCP get_active_invariants (${projectId}) -> ${compiled.invariants.length}`
+          );
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(compiled, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'list_resource_locks') {
+          const locks = await listActiveResourceLocks(prisma, {
+            projectId: typeof args.projectId === 'string' ? args.projectId : undefined,
+          });
+          await recordAudit(auth.providerType, 'POST', '/api/mcp', 200, startMs, `MCP list_resource_locks (${locks.length})`);
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify({ locks }, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'acquire_resource_lock') {
+          const lockRes = await acquireResourceLock(prisma, {
+            projectId: typeof args.projectId === 'string' ? args.projectId : 'global',
+            lockKey: String(args.lockKey || ''),
+            holderActor: auth.clientName || auth.providerType,
+            purpose: typeof args.purpose === 'string' ? args.purpose : '',
+            ttlMinutes: typeof args.ttlMinutes === 'number' ? args.ttlMinutes : 30,
+            force: false,
+            isDirectHumanAdmin: false,
+          });
+          await recordAudit(
+            auth.providerType,
+            'POST',
+            '/api/mcp',
+            lockRes.ok ? 200 : lockRes.statusCode,
+            startMs,
+            `MCP acquire_resource_lock (${String(args.lockKey || '')})`
+          );
+          if (!lockRes.ok) {
+            res.status(lockRes.statusCode).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32009, message: lockRes.error, data: { currentLock: lockRes.currentLock } },
+            });
+            return;
+          }
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, lock: lockRes.lock, renewed: lockRes.renewed }, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'release_resource_lock') {
+          const relRes = await releaseResourceLock(prisma, {
+            projectId: typeof args.projectId === 'string' ? args.projectId : 'global',
+            lockKey: String(args.lockKey || ''),
+            actor: auth.clientName || auth.providerType,
+            force: false,
+            isDirectHumanAdmin: false,
+          });
+          await recordAudit(
+            auth.providerType,
+            'POST',
+            '/api/mcp',
+            relRes.ok ? 200 : relRes.statusCode,
+            startMs,
+            `MCP release_resource_lock (${String(args.lockKey || '')})`
+          );
+          if (!relRes.ok) {
+            res.status(relRes.statusCode).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: relRes.error },
+            });
+            return;
+          }
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, released: relRes.released }, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'record_gate_proof') {
+          const proofRes = await recordGateProofReceipt(prisma, {
+            projectId: typeof args.projectId === 'string' ? args.projectId : 'global',
+            proofKind: String(args.proofKind || ''),
+            subjectRef: String(args.subjectRef || ''),
+            status: typeof args.status === 'string' ? args.status : 'passed',
+            source: typeof args.source === 'string' ? args.source : 'mcp',
+            summary: typeof args.summary === 'string' ? args.summary : '',
+            metrics:
+              args.metrics && typeof args.metrics === 'object' && !Array.isArray(args.metrics)
+                ? (args.metrics as Record<string, unknown>)
+                : {},
+            recordedBy: auth.clientName || auth.providerType,
+          });
+          await recordAudit(
+            auth.providerType,
+            'POST',
+            '/api/mcp',
+            proofRes.ok ? 201 : proofRes.statusCode,
+            startMs,
+            `MCP record_gate_proof (${String(args.proofKind || '')})`
+          );
+          if (!proofRes.ok) {
+            res.status(proofRes.statusCode).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32602, message: proofRes.error },
+            });
+            return;
+          }
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, proof: proofRes.proof }, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'log_guardrail_incident') {
+          const incRes = await upsertGuardrailIncident(prisma, {
+            projectId: typeof args.projectId === 'string' ? args.projectId : 'global',
+            title: String(args.title || ''),
+            summary: typeof args.summary === 'string' ? args.summary : '',
+            causedBy: typeof args.causedBy === 'string' ? args.causedBy : 'Process',
+            raisedBy: auth.clientName || auth.providerType,
+            evidence: typeof args.evidence === 'string' ? args.evidence : '',
+            impact: typeof args.impact === 'string' ? args.impact : '',
+            agreedRule: typeof args.agreedRule === 'string' ? args.agreedRule : '',
+            status: 'open',
+          });
+          await recordAudit(
+            auth.providerType,
+            'POST',
+            '/api/mcp',
+            incRes.ok ? 201 : incRes.statusCode,
+            startMs,
+            `MCP log_guardrail_incident`
+          );
+          if (!incRes.ok) {
+            res.status(incRes.statusCode).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32602, message: incRes.error },
+            });
+            return;
+          }
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, incident: incRes.incident }, null, 2) }] },
+          });
+          return;
+        }
+
         const delegatedPolicyAndKeyTools = new Set([
           'get_workspace_policies',
           'update_workspace_policy',
@@ -6327,6 +6746,11 @@ async function bootstrapServer() {
           'update_mcp_client_permissions',
           'manage_mcp_client_permissions',
           'revoke_mcp_client_tokens',
+          'list_guardrail_rules',
+          'upsert_guardrail_rule',
+          'delete_guardrail_rule',
+          'list_guardrail_incidents',
+          'upsert_guardrail_incident',
         ]);
         if (delegatedPolicyAndKeyTools.has(toolName)) {
           const actorCtx: DelegationActorContext = {
@@ -6889,9 +7313,37 @@ async function bootstrapServer() {
     }
   });
 
+  // Quick-Connect GitHub Personal Access Token (Encrypted at Rest)
+  app.post('/api/github/token', adminLockGuard, async (req, res) => {
+    const startMs = Date.now();
+    const token = typeof req.body?.token === 'string' ? req.body.token : '';
+    if (!token.trim()) {
+      res.status(400).json({ error: 'GitHub token is required.' });
+      return;
+    }
+    try {
+      const account = await connectGitHubWithToken(prisma, token);
+      await recordAudit('github', 'POST', '/api/github/token', 200, startMs, `Connected GitHub token as @${account.login}`);
+      const status = await getGitHubConnectionStatus(prisma, req);
+      res.json({ connected: true, account, status });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to connect GitHub token.' });
+    }
+  });
+
   app.get('/api/github/repos', async (_req, res) => {
     const repos = await fetchGitHubUserRepos(prisma);
     res.json({ repos });
+  });
+
+  // Auto-Mirrored Notion-Style GitHub Docs
+  app.get('/api/github/mirrored-docs', async (req, res) => {
+    const docs = await listMirroredGitHubDocs(prisma, {
+      repoFullName: typeof req.query.repo === 'string' ? req.query.repo : undefined,
+      connectorId: typeof req.query.connectorId === 'string' ? req.query.connectorId : undefined,
+      q: typeof req.query.q === 'string' ? req.query.q : undefined,
+    });
+    res.json({ docs });
   });
 
   // Repository Connectors
@@ -6904,13 +7356,17 @@ async function bootstrapServer() {
     owner: z.string().min(1).max(80).regex(/^[a-zA-Z0-9_.-]+$/),
     repo: z.string().min(1).max(120).regex(/^[a-zA-Z0-9_.-]+$/),
     branch: z.string().min(1).max(100).default('main'),
-    direction: z.enum(['bidirectional', 'github_to_folio', 'folio_to_github']).default('bidirectional'),
+    direction: z.enum(['bidirectional', 'github_to_folio', 'folio_to_github']).default('github_to_folio'),
     targetPageId: z.string().nullable().optional(),
     targetChannelSlug: z.string().min(1).max(60).default('backend-architecture'),
     syncIssues: z.boolean().default(true),
     syncPullRequests: z.boolean().default(true),
     syncMarkdownDocs: z.boolean().default(true),
-    docsPath: z.string().min(1).max(160).default('docs/folio'),
+    syncReleases: z.boolean().default(true),
+    mirrorToNotionPages: z.boolean().default(true),
+    autoSyncEnabled: z.boolean().default(true),
+    autoSyncIntervalMinutes: z.number().int().min(1).max(1440).default(5),
+    docsPath: z.string().min(1).max(160).default('docs'),
   });
 
   app.post('/api/github/connectors', async (req, res) => {
@@ -6936,7 +7392,11 @@ async function bootstrapServer() {
           syncIssues: d.syncIssues,
           syncPullRequests: d.syncPullRequests,
           syncMarkdownDocs: d.syncMarkdownDocs,
-          docsPath: d.docsPath.replace(/^\/+|\/+$/g, '') || 'docs/folio',
+          syncReleases: d.syncReleases,
+          mirrorToNotionPages: d.mirrorToNotionPages,
+          autoSyncEnabled: d.autoSyncEnabled,
+          autoSyncIntervalMinutes: d.autoSyncIntervalMinutes,
+          docsPath: d.docsPath.replace(/^\/+|\/+$/g, '') || 'docs',
           webhookSecretEncrypted: encWebhook.encryptedValue,
           webhookIv: encWebhook.iv,
           webhookAuthTag: encWebhook.authTag,
@@ -6957,10 +7417,62 @@ async function bootstrapServer() {
     }
   });
 
+  const patchConnectorSchema = z.object({
+    branch: z.string().min(1).max(100).optional(),
+    direction: z.enum(['bidirectional', 'github_to_folio', 'folio_to_github']).optional(),
+    docsPath: z.string().min(1).max(160).optional(),
+    syncIssues: z.boolean().optional(),
+    syncPullRequests: z.boolean().optional(),
+    syncMarkdownDocs: z.boolean().optional(),
+    syncReleases: z.boolean().optional(),
+    mirrorToNotionPages: z.boolean().optional(),
+    autoSyncEnabled: z.boolean().optional(),
+    autoSyncIntervalMinutes: z.number().int().min(1).max(1440).optional(),
+    enabled: z.boolean().optional(),
+  });
+
+  app.patch('/api/github/connectors/:id', adminLockGuard, async (req, res) => {
+    const parsed = patchConnectorSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid connector update payload', details: parsed.error.flatten() });
+      return;
+    }
+    const existing = await prisma.gitHubRepoConnector.findUnique({ where: { id: req.params.id } });
+    if (!existing) {
+      res.status(404).json({ error: 'Connector not found' });
+      return;
+    }
+    const updated = await prisma.gitHubRepoConnector.update({
+      where: { id: existing.id },
+      data: {
+        ...(parsed.data.branch !== undefined ? { branch: parsed.data.branch.trim() } : {}),
+        ...(parsed.data.direction !== undefined ? { direction: parsed.data.direction } : {}),
+        ...(parsed.data.docsPath !== undefined ? { docsPath: parsed.data.docsPath.replace(/^\/+|\/+$/g, '') || 'docs' } : {}),
+        ...(parsed.data.syncIssues !== undefined ? { syncIssues: parsed.data.syncIssues } : {}),
+        ...(parsed.data.syncPullRequests !== undefined ? { syncPullRequests: parsed.data.syncPullRequests } : {}),
+        ...(parsed.data.syncMarkdownDocs !== undefined ? { syncMarkdownDocs: parsed.data.syncMarkdownDocs } : {}),
+        ...(parsed.data.syncReleases !== undefined ? { syncReleases: parsed.data.syncReleases } : {}),
+        ...(parsed.data.mirrorToNotionPages !== undefined ? { mirrorToNotionPages: parsed.data.mirrorToNotionPages } : {}),
+        ...(parsed.data.autoSyncEnabled !== undefined ? { autoSyncEnabled: parsed.data.autoSyncEnabled } : {}),
+        ...(parsed.data.autoSyncIntervalMinutes !== undefined ? { autoSyncIntervalMinutes: parsed.data.autoSyncIntervalMinutes } : {}),
+        ...(parsed.data.enabled !== undefined ? { enabled: parsed.data.enabled } : {}),
+      },
+    });
+    res.json({
+      connector: {
+        ...updated,
+        lastSyncedAt: updated.lastSyncedAt ? updated.lastSyncedAt.toISOString() : null,
+        createdAt: updated.createdAt.toISOString(),
+        updatedAt: updated.updatedAt.toISOString(),
+      },
+    });
+  });
+
   app.post('/api/github/connectors/:id/sync', async (req, res) => {
     const startMs = Date.now();
     try {
       const result = await syncGitHubConnector(prisma, req.params.id);
+      await syncConnectorActionsOperations(prisma, req.params.id).catch(() => null);
       await recordAudit('github', 'POST', `/api/github/connectors/${req.params.id}/sync`, 200, startMs, result.summary);
       res.json({ result });
     } catch (err) {
@@ -6969,11 +7481,125 @@ async function bootstrapServer() {
   });
 
   app.delete('/api/github/connectors/:id', async (req, res) => {
+    await prisma.gitHubMirroredDoc.deleteMany({ where: { connectorId: req.params.id } }).catch(() => null);
     await prisma.gitHubRepoConnector.delete({ where: { id: req.params.id } }).catch(() => null);
     res.json({ deleted: true });
   });
 
-  // Verified GitHub Webhook Receiver -> Triggers Matching Folio Actions
+  // Phase 1 & Phase 2: GitHub Development Operations & Self-Hosted Runner Pilot ($0 LLM Token Sync)
+  app.get('/api/github/devops/overview', async (_req, res) => {
+    const overview = await getGitHubDevOpsOverview(prisma);
+    res.json(overview);
+  });
+
+  app.post('/api/github/devops/sync', async (_req, res) => {
+    const startMs = Date.now();
+    const result = await syncAllConnectedActionsOperations(prisma);
+    await recordAudit('github', 'POST', '/api/github/devops/sync', 200, startMs, result.summary);
+    const overview = await getGitHubDevOpsOverview(prisma);
+    res.json({ result, overview });
+  });
+
+  const runnerProfileSchema = z.object({
+    id: z.string().max(120).optional(),
+    name: z.string().min(1).max(120),
+    hostKind: z.enum(['mini_pc', 'desktop', 'hetzner_vps', 'other']).optional(),
+    os: z.enum(['linux', 'windows', 'macos']).optional(),
+    arch: z.enum(['x64', 'arm64']).optional(),
+    ramGb: z.number().min(1).max(1024).optional(),
+    cpuCores: z.number().min(1).max(256).optional(),
+    hasGpu: z.boolean().optional(),
+    sharedWithProductionApp: z.boolean().optional(),
+    isolationMode: z.enum(['dedicated_host', 'isolated_vm', 'isolated_container', 'shared_host']).optional(),
+    repoAllowlist: z.array(z.string().min(1).max(180)).optional(),
+    labels: z.array(z.string().min(1).max(80)).optional(),
+    status: z.enum(['online', 'offline', 'busy', 'paused']).optional(),
+    maxConcurrentJobs: z.number().min(1).max(16).optional(),
+    notes: z.string().max(400).optional(),
+  });
+
+  app.post('/api/github/devops/runners', adminLockGuard, async (req, res) => {
+    const parsed = runnerProfileSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid runner profile payload' });
+      return;
+    }
+    const startMs = Date.now();
+    const runner = await upsertSelfHostedRunnerProfile(prisma, parsed.data);
+    await recordAudit(
+      'github',
+      'POST',
+      '/api/github/devops/runners',
+      200,
+      startMs,
+      `Saved runner profile "${runner.name}" (${runner.status})`
+    );
+    res.json({ runner });
+  });
+
+  app.delete('/api/github/devops/runners/:id', adminLockGuard, async (req, res) => {
+    const startMs = Date.now();
+    const deleted = await deleteSelfHostedRunnerProfile(prisma, req.params.id);
+    await recordAudit(
+      'github',
+      'DELETE',
+      `/api/github/devops/runners/${req.params.id}`,
+      deleted ? 200 : 404,
+      startMs,
+      deleted ? `Removed runner profile ${req.params.id}` : `Runner profile ${req.params.id} not found`
+    );
+    res.status(deleted ? 200 : 404).json({ deleted });
+  });
+
+  const pilotPlanSchema = z.object({
+    workflowCatalogueId: z.string().min(1).max(160),
+    runnerId: z.string().min(1).max(160),
+  });
+
+  app.post('/api/github/devops/plan-pilot', async (req, res) => {
+    const parsed = pilotPlanSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide both workflowCatalogueId and runnerId.' });
+      return;
+    }
+    try {
+      const evaluated = await evaluatePilotRoutingPlan(prisma, parsed.data);
+      res.json(evaluated);
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Pilot plan evaluation failed' });
+    }
+  });
+
+  const billingPolicyPatchSchema = z.object({
+    monthlyIncludedUsd: z.number().min(0).max(10_000).optional(),
+    confirmedGrossUsd: z.number().min(0).max(100_000).optional(),
+    confirmedDiscountsUsd: z.number().min(0).max(100_000).optional(),
+    confirmedBillableUsd: z.number().min(0).max(100_000).optional(),
+    zeroExtraHostedSpend: z.boolean().optional(),
+    resetDateIso: z.string().min(4).max(32).optional(),
+    sourceNote: z.string().max(280).optional(),
+  });
+
+  app.patch('/api/github/devops/billing-policy', adminLockGuard, async (req, res) => {
+    const parsed = billingPolicyPatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid billing policy payload' });
+      return;
+    }
+    const startMs = Date.now();
+    const statement = await updateGitHubBillingPolicy(prisma, parsed.data);
+    await recordAudit(
+      'github',
+      'PATCH',
+      '/api/github/devops/billing-policy',
+      200,
+      startMs,
+      `Updated GitHub billing policy (zeroExtraHostedSpend=${statement.zeroExtraHostedSpend})`
+    );
+    res.json({ statement });
+  });
+
+  // Verified GitHub Webhook Receiver -> Instant Auto-Mirror + Actions Operations Refresh + Folio Actions
   app.post('/api/github/webhook', async (req, res) => {
     const eventName = String(req.headers['x-github-event'] || 'push');
     const sigHeader = typeof req.headers['x-hub-signature-256'] === 'string'
@@ -7006,6 +7632,26 @@ async function bootstrapServer() {
       return;
     }
 
+    // Instant auto-mirror on push/issues/pull_request/release (just like Nexus Mods auto-update)
+    let autoMirrorSummary: string | null = null;
+    if (
+      connector.enabled &&
+      connector.direction !== 'folio_to_github' &&
+      ['push', 'issues', 'pull_request', 'release'].includes(eventName)
+    ) {
+      const mirrorRes = await syncGitHubConnector(prisma, connector.id).catch((err) => ({
+        summary: err instanceof Error ? err.message : 'Auto-mirror failed',
+      }));
+      autoMirrorSummary = mirrorRes.summary;
+    }
+
+    if (
+      connector.enabled &&
+      ['push', 'workflow_run', 'check_run', 'release'].includes(eventName)
+    ) {
+      await syncConnectorActionsOperations(prisma, connector.id).catch(() => null);
+    }
+
     const allWorkflows = await prisma.folioWorkflow.findMany({ where: { enabled: true } });
     const triggeredRuns: string[] = [];
     for (const wf of allWorkflows) {
@@ -7020,7 +7666,7 @@ async function bootstrapServer() {
       }
     }
 
-    res.json({ received: true, event: eventName, triggeredRuns });
+    res.json({ received: true, event: eventName, autoMirrorSummary, triggeredRuns });
   });
 
   // Encrypted Workspace & Database Secrets (Write-Only API)
@@ -7879,6 +8525,346 @@ async function bootstrapServer() {
     }
     await recordAudit('folio-delegate', 'POST', `/api/delegation/receipts/${req.params.id}/undo`, 200, startMs, result.restoredSummary);
     res.json(result);
+  });
+
+  // ---------------------------------------------------------------------------
+  // 9D-2. UNIVERSAL GUARDRAILS, DRIFT INCIDENTS, ATOMIC LOCKS & EXTERNAL GATES
+  // ---------------------------------------------------------------------------
+  app.get('/api/guardrails/overview', async (_req, res) => {
+    const overview = await getGuardrailsOverview(prisma);
+    res.json(overview);
+  });
+
+  app.get('/api/guardrails/rules', async (req, res) => {
+    const projectId = typeof req.query.projectId === 'string' ? req.query.projectId : undefined;
+    const rules = await listEnforcementRules(prisma, { projectId });
+    res.json({ rules });
+  });
+
+  app.post('/api/guardrails/rules', adminLockGuard, async (req, res) => {
+    const startMs = Date.now();
+    const body = (req.body || {}) as Record<string, unknown>;
+    const result = await upsertEnforcementRule(prisma, {
+      projectId: typeof body.projectId === 'string' ? body.projectId : 'global',
+      name: String(body.name || ''),
+      description: typeof body.description === 'string' ? body.description : '',
+      ruleType: String(body.ruleType || ''),
+      enforcementPlane: typeof body.enforcementPlane === 'string' ? body.enforcementPlane : undefined,
+      targetActions:
+        Array.isArray(body.targetActions) || typeof body.targetActions === 'string'
+          ? (body.targetActions as string[] | string)
+          : undefined,
+      config:
+        body.config && typeof body.config === 'object' && !Array.isArray(body.config)
+          ? (body.config as Record<string, unknown>)
+          : {},
+      severity: typeof body.severity === 'string' ? body.severity : 'block',
+      enabled: typeof body.enabled === 'boolean' ? body.enabled : true,
+      createdBy: 'Workspace Owner',
+    });
+    if (!result.ok) {
+      res.status(result.statusCode).json({ error: result.error });
+      return;
+    }
+    // Optional: promote & link an incident atomically when created from an incident
+    if (typeof body.linkIncidentId === 'string' && body.linkIncidentId.trim()) {
+      await upsertGuardrailIncident(prisma, {
+        id: body.linkIncidentId.trim(),
+        linkedRuleId: result.rule.id,
+        status: result.rule.enabled ? 'enforced' : 'agreed',
+      });
+    }
+    await recordAudit('guardrails', 'POST', '/api/guardrails/rules', 201, startMs, `Created rule ${result.rule.name}`);
+    res.status(201).json({ rule: result.rule });
+  });
+
+  app.patch('/api/guardrails/rules/:id', adminLockGuard, async (req, res) => {
+    const startMs = Date.now();
+    const body = (req.body || {}) as Record<string, unknown>;
+    const result = await upsertEnforcementRule(prisma, {
+      id: req.params.id,
+      projectId: typeof body.projectId === 'string' ? body.projectId : undefined,
+      name: typeof body.name === 'string' ? body.name : '',
+      description: typeof body.description === 'string' ? body.description : undefined,
+      ruleType: typeof body.ruleType === 'string' ? body.ruleType : '',
+      enforcementPlane: typeof body.enforcementPlane === 'string' ? body.enforcementPlane : undefined,
+      targetActions:
+        Array.isArray(body.targetActions) || typeof body.targetActions === 'string'
+          ? (body.targetActions as string[] | string)
+          : undefined,
+      config:
+        body.config && typeof body.config === 'object' && !Array.isArray(body.config)
+          ? (body.config as Record<string, unknown>)
+          : undefined,
+      severity: typeof body.severity === 'string' ? body.severity : undefined,
+      enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+    });
+    if (!result.ok) {
+      res.status(result.statusCode).json({ error: result.error });
+      return;
+    }
+    await recordAudit('guardrails', 'PATCH', `/api/guardrails/rules/${req.params.id}`, 200, startMs, `Updated rule ${result.rule.name}`);
+    res.json({ rule: result.rule });
+  });
+
+  app.delete('/api/guardrails/rules/:id', adminLockGuard, async (req, res) => {
+    const startMs = Date.now();
+    const result = await deleteEnforcementRule(prisma, req.params.id);
+    if (!result.ok) {
+      res.status(result.statusCode).json({ error: result.error });
+      return;
+    }
+    await recordAudit('guardrails', 'DELETE', `/api/guardrails/rules/${req.params.id}`, 200, startMs, `Deleted rule ${result.deleted.name}`);
+    res.json(result);
+  });
+
+  app.get('/api/guardrails/incidents', async (req, res) => {
+    const projectId = typeof req.query.projectId === 'string' ? req.query.projectId : undefined;
+    const incidents = await listGuardrailIncidents(prisma, projectId);
+    res.json({ incidents });
+  });
+
+  app.post('/api/guardrails/incidents', adminLockGuard, async (req, res) => {
+    const startMs = Date.now();
+    const body = (req.body || {}) as Record<string, unknown>;
+    const result = await upsertGuardrailIncident(prisma, {
+      projectId: typeof body.projectId === 'string' ? body.projectId : 'global',
+      title: typeof body.title === 'string' ? body.title : '',
+      summary: typeof body.summary === 'string' ? body.summary : '',
+      causedBy: typeof body.causedBy === 'string' ? body.causedBy : 'Process',
+      raisedBy: typeof body.raisedBy === 'string' ? body.raisedBy : 'Workspace Owner',
+      evidence: typeof body.evidence === 'string' ? body.evidence : '',
+      impact: typeof body.impact === 'string' ? body.impact : '',
+      counterpartyResponse:
+        typeof body.counterpartyResponse === 'string' ? body.counterpartyResponse : '',
+      agreedRule: typeof body.agreedRule === 'string' ? body.agreedRule : '',
+      enforcementMode: typeof body.enforcementMode === 'string' ? body.enforcementMode : undefined,
+      linkedRuleId: typeof body.linkedRuleId === 'string' ? body.linkedRuleId : null,
+      status: typeof body.status === 'string' ? body.status : 'open',
+    });
+    if (!result.ok) {
+      res.status(result.statusCode).json({ error: result.error });
+      return;
+    }
+    await recordAudit('guardrails', 'POST', '/api/guardrails/incidents', 201, startMs, `Logged ${result.incident.code}`);
+    res.status(201).json({ incident: result.incident });
+  });
+
+  app.patch('/api/guardrails/incidents/:id', adminLockGuard, async (req, res) => {
+    const startMs = Date.now();
+    const body = (req.body || {}) as Record<string, unknown>;
+    const result = await upsertGuardrailIncident(prisma, {
+      id: req.params.id,
+      projectId: typeof body.projectId === 'string' ? body.projectId : undefined,
+      title: typeof body.title === 'string' ? body.title : undefined,
+      summary: typeof body.summary === 'string' ? body.summary : undefined,
+      causedBy: typeof body.causedBy === 'string' ? body.causedBy : undefined,
+      raisedBy: typeof body.raisedBy === 'string' ? body.raisedBy : undefined,
+      evidence: typeof body.evidence === 'string' ? body.evidence : undefined,
+      impact: typeof body.impact === 'string' ? body.impact : undefined,
+      counterpartyResponse:
+        typeof body.counterpartyResponse === 'string' ? body.counterpartyResponse : undefined,
+      agreedRule: typeof body.agreedRule === 'string' ? body.agreedRule : undefined,
+      enforcementMode: typeof body.enforcementMode === 'string' ? body.enforcementMode : undefined,
+      linkedRuleId:
+        body.linkedRuleId === null || typeof body.linkedRuleId === 'string'
+          ? (body.linkedRuleId as string | null)
+          : undefined,
+      status: typeof body.status === 'string' ? body.status : undefined,
+    });
+    if (!result.ok) {
+      res.status(result.statusCode).json({ error: result.error });
+      return;
+    }
+    await recordAudit('guardrails', 'PATCH', `/api/guardrails/incidents/${req.params.id}`, 200, startMs, `Updated ${result.incident.code} -> ${result.incident.status}`);
+    res.json({ incident: result.incident });
+  });
+
+  // Helper that allows either an authenticated Bearer agent key (with required capabilities) OR Workspace Admin UI
+  const authorizeHookOrAdmin = async (
+    req: Request,
+    res: Response,
+    requiredCaps: Array<'policy:read' | 'board:write' | 'pages:write' | 'policy:write'>
+  ): Promise<{ authorized: true; actorName: string; isDirectHumanAdmin: boolean } | { authorized: false }> => {
+    const authHeader = req.get('authorization') || '';
+    if (authHeader.toLowerCase().startsWith('bearer ')) {
+      const tokenAuth = await verifyBearerToken(req);
+      if (!tokenAuth) {
+        res.status(401).json({ error: 'Unauthorized: invalid or expired Bearer token.' });
+        return { authorized: false };
+      }
+      const allowed = requiredCaps.some((cap) => hasCapability(tokenAuth.scopes, cap));
+      if (!allowed) {
+        res.status(403).json({
+          error: `Forbidden: token requires one of [${requiredCaps.join(', ')}].`,
+        });
+        return { authorized: false };
+      }
+      return {
+        authorized: true,
+        actorName: tokenAuth.clientName || tokenAuth.providerType,
+        isDirectHumanAdmin: false,
+      };
+    }
+
+    // No Bearer token: delegate directly to existing adminLockGuard middleware
+    let passedAdmin = false;
+    await adminLockGuard(req, res, () => {
+      passedAdmin = true;
+    });
+    if (!passedAdmin) {
+      return { authorized: false };
+    }
+    return { authorized: true, actorName: 'Workspace Owner', isDirectHumanAdmin: true };
+  };
+
+  app.get('/api/guardrails/locks', async (req, res) => {
+    const projectId = typeof req.query.projectId === 'string' ? req.query.projectId : undefined;
+    const locks = await listActiveResourceLocks(prisma, { projectId });
+    res.json({ locks });
+  });
+
+  app.post('/api/guardrails/locks/acquire', async (req, res) => {
+    const startMs = Date.now();
+    const caller = await authorizeHookOrAdmin(req, res, ['board:write', 'policy:write']);
+    if (!caller.authorized) return;
+    const body = (req.body || {}) as Record<string, unknown>;
+    const result = await acquireResourceLock(prisma, {
+      projectId: typeof body.projectId === 'string' ? body.projectId : 'global',
+      lockKey: String(body.lockKey || ''),
+      holderActor:
+        caller.isDirectHumanAdmin && typeof body.holderActor === 'string' && body.holderActor.trim()
+          ? body.holderActor.trim()
+          : caller.actorName,
+      purpose: typeof body.purpose === 'string' ? body.purpose : '',
+      ttlMinutes: typeof body.ttlMinutes === 'number' ? body.ttlMinutes : 30,
+      force: Boolean(body.force),
+      isDirectHumanAdmin: caller.isDirectHumanAdmin,
+    });
+    await recordAudit(
+      caller.actorName,
+      'POST',
+      '/api/guardrails/locks/acquire',
+      result.ok ? 200 : result.statusCode,
+      startMs,
+      `Acquire lock ${String(body.lockKey || '')}`
+    );
+    if (!result.ok) {
+      res.status(result.statusCode).json({ error: result.error, currentLock: result.currentLock });
+      return;
+    }
+    res.json({ ok: true, lock: result.lock, renewed: result.renewed });
+  });
+
+  app.post('/api/guardrails/locks/release', async (req, res) => {
+    const startMs = Date.now();
+    const caller = await authorizeHookOrAdmin(req, res, ['board:write', 'policy:write']);
+    if (!caller.authorized) return;
+    const body = (req.body || {}) as Record<string, unknown>;
+    const result = await releaseResourceLock(prisma, {
+      id: typeof body.id === 'string' ? body.id : undefined,
+      projectId: typeof body.projectId === 'string' ? body.projectId : 'global',
+      lockKey: typeof body.lockKey === 'string' ? body.lockKey : undefined,
+      actor:
+        caller.isDirectHumanAdmin && typeof body.actor === 'string' && body.actor.trim()
+          ? body.actor.trim()
+          : caller.actorName,
+      force: Boolean(body.force),
+      isDirectHumanAdmin: caller.isDirectHumanAdmin,
+    });
+    await recordAudit(
+      caller.actorName,
+      'POST',
+      '/api/guardrails/locks/release',
+      result.ok ? 200 : result.statusCode,
+      startMs,
+      `Release lock ${String(body.lockKey || body.id || '')}`
+    );
+    if (!result.ok) {
+      res.status(result.statusCode).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, released: result.released });
+  });
+
+  app.get('/api/gates/proofs', async (req, res) => {
+    const projectId = typeof req.query.projectId === 'string' ? req.query.projectId : undefined;
+    const limit = Number(req.query.limit) || 40;
+    const proofs = await listGateProofReceipts(prisma, { projectId, limit });
+    res.json({ proofs });
+  });
+
+  app.post('/api/gates/proofs', async (req, res) => {
+    const startMs = Date.now();
+    const caller = await authorizeHookOrAdmin(req, res, ['board:write', 'pages:write', 'policy:write']);
+    if (!caller.authorized) return;
+    const body = (req.body || {}) as Record<string, unknown>;
+    const result = await recordGateProofReceipt(prisma, {
+      projectId: typeof body.projectId === 'string' ? body.projectId : 'global',
+      proofKind: String(body.proofKind || ''),
+      subjectRef: String(body.subjectRef || ''),
+      status: typeof body.status === 'string' ? body.status : 'passed',
+      source: typeof body.source === 'string' ? body.source : 'hook',
+      summary: typeof body.summary === 'string' ? body.summary : '',
+      metrics:
+        body.metrics && typeof body.metrics === 'object' && !Array.isArray(body.metrics)
+          ? (body.metrics as Record<string, unknown>)
+          : {},
+      recordedBy:
+        caller.isDirectHumanAdmin && typeof body.recordedBy === 'string' && body.recordedBy.trim()
+          ? body.recordedBy.trim()
+          : caller.actorName,
+    });
+    await recordAudit(
+      caller.actorName,
+      'POST',
+      '/api/gates/proofs',
+      result.ok ? 201 : result.statusCode,
+      startMs,
+      `Proof ${String(body.proofKind || '')} (${String(body.status || 'passed')})`
+    );
+    if (!result.ok) {
+      res.status(result.statusCode).json({ error: result.error });
+      return;
+    }
+    res.status(201).json({ ok: true, proof: result.proof });
+  });
+
+  app.post('/api/gates/check', async (req, res) => {
+    const startMs = Date.now();
+    const caller = await authorizeHookOrAdmin(req, res, ['policy:read', 'board:write', 'policy:write']);
+    if (!caller.authorized) return;
+    const body = (req.body || {}) as Record<string, unknown>;
+    const action = String(body.action || '').trim();
+    if (!action) {
+      res.status(400).json({ error: 'action is required (e.g. "deploy", "git_push", "create_handoff_thread").' });
+      return;
+    }
+    const plane = String(body.plane || 'external_hook') === 'folio_mcp' ? 'folio_mcp' : 'external_hook';
+    const result = await evaluateLiveGate(prisma, {
+      plane,
+      projectId: typeof body.projectId === 'string' ? body.projectId : 'global',
+      action,
+      actor:
+        typeof body.actor === 'string' && body.actor.trim()
+          ? body.actor.trim()
+          : caller.actorName,
+      subjectRef: typeof body.subjectRef === 'string' ? body.subjectRef : null,
+      payload:
+        body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
+          ? (body.payload as Record<string, unknown>)
+          : {},
+      recordMetrics: body.dryRun === true ? false : true,
+    });
+    await recordAudit(
+      result.actor,
+      'POST',
+      '/api/gates/check',
+      result.statusCode,
+      startMs,
+      `Gate check ${plane}:${action} -> ${result.allowed ? 'ALLOWED' : 'BLOCKED'}`
+    );
+    res.status(result.statusCode).json(result);
   });
 
   // Periodic background auto-compaction check (respects 30m active-edit cooldown and Keep Full immunity)
@@ -13392,6 +14378,19 @@ self.addEventListener('activate', (event) => {
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Folio server (HTTP + WebSocket /ws/collab) running at http://localhost:${PORT}`);
   });
+
+  // Background GitHub Auto-Mirror & Actions Operations poller ($0 LLM tokens; runs every 60s when due)
+  const githubAutoSyncTimer = setInterval(() => {
+    void runDueAutoSyncConnectors(prisma)
+      .then((res) => {
+        if (res.synced > 0) {
+          return syncAllConnectedActionsOperations(prisma);
+        }
+        return null;
+      })
+      .catch(() => null);
+  }, 60_000);
+  githubAutoSyncTimer.unref();
 }
 
 function safeJsonParse<T>(raw: string, fallback: T): T {

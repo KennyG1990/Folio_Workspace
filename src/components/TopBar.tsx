@@ -322,6 +322,11 @@ export function TopBar({
             <Archive className="h-3.5 w-3.5 opacity-75" />
             <span>Context Compactor</span>
           </div>
+        ) : activeView === 'guardrails' ? (
+          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
+            <Shield className="h-3.5 w-3.5 opacity-75" />
+            <span>Guardrails &amp; Enforcement</span>
+          </div>
         ) : page ? (
           <div
             data-testid="topbar-page-title"
