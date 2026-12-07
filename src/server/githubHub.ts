@@ -7,6 +7,7 @@ import type {
   FolioWorkflowRecord,
   FolioWorkflowRunRecord,
   GitHubConnectionStatus,
+  GitHubMirroredDocRecord,
   GitHubRemoteRepo,
   GitHubRepoConnectorRecord,
   GitHubTrackedItemRecord,
@@ -18,6 +19,13 @@ import {
   parseWorkflowYaml,
   redactSecrets,
 } from '../lib/folioActions';
+import {
+  formatMirroredDocPage,
+  formatMirroredRepoOverviewPage,
+  isConnectorDueForAutoSync,
+  isMirrorableMarkdownPath,
+  normalizeGitHubRepoInput,
+} from '../lib/githubMirrorEngine';
 import {
   decryptSecretValue,
   encryptSecretValue,
@@ -204,6 +212,73 @@ export async function getGitHubConnectionStatus(
           connectedAt: conn.connectedAt.toISOString(),
         }
       : null,
+  };
+}
+
+export async function connectGitHubWithToken(
+  prisma: PrismaClient,
+  rawToken: string
+): Promise<{ login: string; name: string; scopes: string[] }> {
+  const token = String(rawToken || '').trim();
+  if (token.length < 16 || token.length > 400 || /\s/.test(token)) {
+    throw new Error('GitHub token format is invalid.');
+  }
+
+  const userRes = await fetch('https://api.github.com/user', {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'Folio-Workspace',
+    },
+    signal: AbortSignal.timeout(10_000),
+  });
+
+  if (!userRes.ok) {
+    throw new Error(`GitHub rejected this token (HTTP ${userRes.status}). Check that it is active and has repo read permissions.`);
+  }
+
+  const profile = (await userRes.json()) as {
+    id: number;
+    login: string;
+    name?: string | null;
+    avatar_url?: string | null;
+  };
+  const scopeHeader = userRes.headers.get('x-oauth-scopes') || 'fine-grained-token';
+  const encrypted = encryptSecretValue(token);
+
+  await prisma.gitHubConnection.upsert({
+    where: { id: 'default' },
+    update: {
+      githubUserId: String(profile.id),
+      login: profile.login,
+      name: profile.name || profile.login,
+      avatarUrl: profile.avatar_url || '',
+      scopes: scopeHeader,
+      encryptedAccessToken: encrypted.encryptedValue,
+      iv: encrypted.iv,
+      authTag: encrypted.authTag,
+      connectedAt: new Date(),
+    },
+    create: {
+      id: 'default',
+      githubUserId: String(profile.id),
+      login: profile.login,
+      name: profile.name || profile.login,
+      avatarUrl: profile.avatar_url || '',
+      scopes: scopeHeader,
+      encryptedAccessToken: encrypted.encryptedValue,
+      iv: encrypted.iv,
+      authTag: encrypted.authTag,
+    },
+  });
+
+  return {
+    login: profile.login,
+    name: profile.name || profile.login,
+    scopes: scopeHeader
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean),
   };
 }
 
@@ -436,6 +511,147 @@ index 82a91c1..c4d19f2 100644
       },
     });
   }
+
+  const mirroredDocCount = await prisma.gitHubMirroredDoc.count();
+  if (mirroredDocCount === 0) {
+    const nowIso = new Date().toISOString();
+    const x4Raw = `# X4_Forge — Modding & Fleet Telemetry Architecture
+
+Deterministic XML diff compiler, Nexus Mods packager, and savegame fleet analyzer for X4: Foundations.
+
+## XML Diff & Schema Engine
+- Zero-allocation parser for \`libraries/wares.xml\` and ship macros
+  - [x] Validate XPath selectors against X4 7.0 schema
+  - [x] Deterministic cat/dat archive builder
+  - [ ] Automated Nexus Mods release artifact upload
+
+## Fleet Combat Balance Suite
+- Turret tracking & shield regeneration curves
+- Faction shipyard economy saturation probes
+- Linked workspace spec: [[Folio Live Rollout & Runtime Gate]]
+
+## CI & Runner Policy
+- Public repository — runs on GitHub Cloud Actions ($0/min included)
+- Never routed to private home runners (T10 untrusted PR isolation)`;
+
+    const deckwrightRaw = `# Deckwright — Local-First Production Architecture
+
+Private customer-facing application co-hosted alongside Folio with strict memory & zero-downtime release gates.
+
+## Runtime & Storage Topology
+- SQLite WAL storage with additive-only rollout checks
+- Strict 640 MB Node heap ceiling on shared 4 GB VPS
+
+## Self-Hosted Runner Routing
+- Routed to dedicated College 3x3 Mini-PC Linux runner ($0/min)
+  - [x] Outbound-only HTTPS job polling
+  - [x] Zero paid GitHub Actions overage fallback
+  - [ ] Nightly Playwright visual regression archive`;
+
+    const x4Formatted = formatMirroredDocPage({
+      owner: 'KennyG1990',
+      repo: 'X4_Forge',
+      branch: 'main',
+      filePath: 'README.md',
+      sha: 'seed-x4-readme-v1',
+      rawMarkdown: x4Raw,
+      syncedAtIso: nowIso,
+    });
+
+    const deckwrightFormatted = formatMirroredDocPage({
+      owner: 'KennyG1990',
+      repo: 'Deckwright',
+      branch: 'main',
+      filePath: 'docs/ARCHITECTURE.md',
+      sha: 'seed-deckwright-arch-v1',
+      rawMarkdown: deckwrightRaw,
+      syncedAtIso: nowIso,
+    });
+
+    const folioOverview = formatMirroredRepoOverviewPage({
+      owner: 'KennyG1990',
+      repo: 'Folio_Workspace',
+      branch: 'main',
+      issues: [
+        {
+          number: 41,
+          title: 'Add automated CSV telemetry export & 30-day trend window for Agent Operations',
+          state: 'open',
+          author: 'claude-architect',
+          labels: ['analytics', 'github-sync'],
+          externalUrl: null,
+        },
+      ],
+      pullRequests: [
+        {
+          number: 42,
+          title: 'feat(sync): idempotent opId deduplication on WebSocket CRDT hub',
+          state: 'open',
+          author: 'codex-swe',
+          labels: ['sync', 'crdt'],
+          externalUrl: null,
+        },
+      ],
+      releases: [
+        {
+          tagName: 'v1.0.0',
+          title: 'Folio v1.0 — Local-First E2EE Workspace & Agent Handoff Board',
+          isPrerelease: false,
+          publishedAt: nowIso,
+          externalUrl: null,
+        },
+      ],
+      docs: [
+        { filePath: 'README.md', title: 'X4_Forge — Modding & Fleet Telemetry Architecture', htmlUrl: x4Formatted.htmlUrl },
+        { filePath: 'docs/ARCHITECTURE.md', title: 'Deckwright — Local-First Production Architecture', htmlUrl: deckwrightFormatted.htmlUrl },
+      ],
+      syncedAtIso: nowIso,
+    });
+
+    await prisma.gitHubMirroredDoc.createMany({
+      data: [
+        {
+          id: 'gh_doc_seed_x4_readme',
+          connectorId: 'conn_portfolio_seed',
+          repoFullName: 'KennyG1990/X4_Forge',
+          branch: 'main',
+          filePath: 'README.md',
+          title: x4Formatted.title,
+          docKind: 'markdown',
+          sha: 'seed-x4-7f2a9b',
+          rawMarkdown: x4Raw,
+          formattedMarkdown: x4Formatted.formattedMarkdown,
+          htmlUrl: x4Formatted.htmlUrl,
+        },
+        {
+          id: 'gh_doc_seed_deckwright_arch',
+          connectorId: 'conn_portfolio_seed',
+          repoFullName: 'KennyG1990/Deckwright',
+          branch: 'main',
+          filePath: 'docs/ARCHITECTURE.md',
+          title: deckwrightFormatted.title,
+          docKind: 'markdown',
+          sha: 'seed-dw-4c8e1d',
+          rawMarkdown: deckwrightRaw,
+          formattedMarkdown: deckwrightFormatted.formattedMarkdown,
+          htmlUrl: deckwrightFormatted.htmlUrl,
+        },
+        {
+          id: 'gh_doc_seed_folio_overview',
+          connectorId: 'conn_portfolio_seed',
+          repoFullName: 'KennyG1990/Folio_Workspace',
+          branch: 'main',
+          filePath: '__OVERVIEW__.md',
+          title: folioOverview.title,
+          docKind: 'overview',
+          sha: 'seed-folio-overview',
+          rawMarkdown: folioOverview.formattedMarkdown,
+          formattedMarkdown: folioOverview.formattedMarkdown,
+          htmlUrl: folioOverview.htmlUrl,
+        },
+      ],
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -458,6 +674,10 @@ export async function listGitHubConnectors(
     syncIssues: r.syncIssues,
     syncPullRequests: r.syncPullRequests,
     syncMarkdownDocs: r.syncMarkdownDocs,
+    syncReleases: r.syncReleases,
+    mirrorToNotionPages: r.mirrorToNotionPages,
+    autoSyncEnabled: r.autoSyncEnabled,
+    autoSyncIntervalMinutes: r.autoSyncIntervalMinutes,
     docsPath: r.docsPath,
     webhookHint: r.webhookHint,
     lastSyncedAt: r.lastSyncedAt ? r.lastSyncedAt.toISOString() : null,
@@ -469,6 +689,23 @@ export async function listGitHubConnectors(
   }));
 }
 
+function buildGitHubHeaders(token: string | null): Record<string, string> {
+  return {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'Folio-Workspace',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+}
+
+function stableMirrorAgentDocId(repoFullName: string, filePath: string): string {
+  const digest = crypto
+    .createHash('sha1')
+    .update(`${repoFullName.toLowerCase()}::${filePath}`)
+    .digest('hex')
+    .slice(0, 14);
+  return `gh_mirror_${digest}`;
+}
+
 export async function syncGitHubConnector(
   prisma: PrismaClient,
   connectorId: string
@@ -476,6 +713,8 @@ export async function syncGitHubConnector(
   status: 'synced' | 'local_only' | 'error';
   summary: string;
   pulledItems: number;
+  pulledReleases: number;
+  mirroredDocs: number;
   pushedDocs: number;
 }> {
   const connector = await prisma.gitHubRepoConnector.findUnique({
@@ -487,25 +726,12 @@ export async function syncGitHubConnector(
 
   const token = await getDecryptedGitHubToken(prisma);
   const fullName = `${connector.owner}/${connector.repo}`;
-
-  if (!token) {
-    const [trackedCount, indexedDocs] = await Promise.all([
-      prisma.gitHubTrackedItem.count({ where: { repoFullName: fullName } }),
-      prisma.agentDocumentIndex.count({ where: { workspaceId: 'default' } }),
-    ]);
-    const summary = `Local reconciliation complete (${trackedCount} tracked items, ${indexedDocs} Markdown docs queued). Connect GitHub OAuth to sync live with ${fullName}.`;
-    await prisma.gitHubRepoConnector.update({
-      where: { id: connector.id },
-      data: {
-        lastSyncedAt: new Date(),
-        lastSyncStatus: 'local_only',
-        lastSyncSummary: summary,
-      },
-    });
-    return { status: 'local_only', summary, pulledItems: 0, pushedDocs: 0 };
-  }
+  const headers = buildGitHubHeaders(token);
+  const nowIso = new Date().toISOString();
 
   let pulledItems = 0;
+  let pulledReleases = 0;
+  let mirroredDocs = 0;
   let pushedDocs = 0;
   const errors: string[] = [];
 
@@ -516,18 +742,16 @@ export async function syncGitHubConnector(
   ) {
     try {
       const ghRes = await fetch(
-        `https://api.github.com/repos/${encodeURIComponent(connector.owner)}/${encodeURIComponent(connector.repo)}/issues?state=all&per_page=20`,
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            Accept: 'application/vnd.github+json',
-            'User-Agent': 'Folio-Workspace',
-          },
-        }
+        `https://api.github.com/repos/${encodeURIComponent(connector.owner)}/${encodeURIComponent(connector.repo)}/issues?state=all&per_page=30`,
+        { headers, signal: AbortSignal.timeout(10_000) }
       );
 
       if (!ghRes.ok) {
-        errors.push(`GitHub Issues API HTTP ${ghRes.status}`);
+        errors.push(
+          ghRes.status === 404 && !token
+            ? `Repo ${fullName} requires a GitHub Token or OAuth (private repo or not found)`
+            : `GitHub Issues API HTTP ${ghRes.status}`
+        );
       } else {
         const items = (await ghRes.json()) as Array<{
           number: number;
@@ -597,12 +821,308 @@ export async function syncGitHubConnector(
     }
   }
 
-  // 2. Push Opt-In Folio Markdown Docs -> GitHub Repo Contents API
-  if (connector.direction !== 'github_to_folio' && connector.syncMarkdownDocs) {
+  // 2. Pull GitHub Releases -> FolioRelease (ideal for mod releases & version history)
+  if (connector.direction !== 'folio_to_github' && connector.syncReleases) {
+    try {
+      const relRes = await fetch(
+        `https://api.github.com/repos/${encodeURIComponent(connector.owner)}/${encodeURIComponent(connector.repo)}/releases?per_page=15`,
+        { headers, signal: AbortSignal.timeout(10_000) }
+      );
+      if (relRes.ok) {
+        const rels = (await relRes.json()) as Array<{
+          tag_name?: string;
+          name?: string | null;
+          body?: string | null;
+          target_commitish?: string;
+          prerelease?: boolean;
+          html_url?: string;
+          published_at?: string | null;
+          created_at?: string | null;
+        }>;
+        for (const r of rels) {
+          if (!r.tag_name) continue;
+          const scopedTag = `${connector.repo}@${r.tag_name}`.slice(0, 120);
+          const published = r.published_at || r.created_at;
+          await prisma.folioRelease.upsert({
+            where: { tagName: scopedTag },
+            update: {
+              title: (r.name || r.tag_name).slice(0, 180),
+              bodyMarkdown: (r.body || '').slice(0, 40_000),
+              targetBranch: (r.target_commitish || connector.branch).slice(0, 80),
+              isPrerelease: Boolean(r.prerelease),
+              connectorId: connector.id,
+              externalUrl: r.html_url || null,
+              ...(published ? { publishedAt: new Date(published) } : {}),
+            },
+            create: {
+              tagName: scopedTag,
+              title: (r.name || r.tag_name).slice(0, 180),
+              bodyMarkdown: (r.body || '').slice(0, 40_000),
+              targetBranch: (r.target_commitish || connector.branch).slice(0, 80),
+              commitSha: '',
+              isPrerelease: Boolean(r.prerelease),
+              connectorId: connector.id,
+              externalUrl: r.html_url || null,
+              ...(published ? { publishedAt: new Date(published) } : {}),
+            },
+          });
+          pulledReleases += 1;
+        }
+      }
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : 'Release sync failed');
+    }
+  }
+
+  // 3. Auto-Mirror GitHub Repo Markdown Docs -> Notion-style GitHubMirroredDoc + AgentDocumentIndex
+  if (
+    connector.direction !== 'folio_to_github' &&
+    connector.syncMarkdownDocs &&
+    connector.mirrorToNotionPages
+  ) {
+    try {
+      const treeRes = await fetch(
+        `https://api.github.com/repos/${encodeURIComponent(connector.owner)}/${encodeURIComponent(connector.repo)}/git/trees/${encodeURIComponent(connector.branch)}?recursive=1`,
+        { headers, signal: AbortSignal.timeout(10_000) }
+      );
+
+      if (treeRes.ok) {
+        const treeData = (await treeRes.json()) as {
+          tree?: Array<{ path?: string; type?: string; sha?: string; size?: number }>;
+        };
+        const candidateFiles = (treeData.tree || [])
+          .filter(
+            (entry) =>
+              entry.type === 'blob' &&
+              entry.path &&
+              (entry.size ?? 0) <= 220_000 &&
+              isMirrorableMarkdownPath(entry.path, connector.docsPath)
+          )
+          .slice(0, 25);
+
+        const existingMirrors = await prisma.gitHubMirroredDoc.findMany({
+          where: { repoFullName: fullName, docKind: 'markdown' },
+        });
+        const existingByPath = new Map(existingMirrors.map((d) => [d.filePath, d]));
+
+        for (const entry of candidateFiles) {
+          const filePath = entry.path!;
+          const existing = existingByPath.get(filePath);
+          // Skip unchanged SHAs to save GitHub API quota & bandwidth
+          if (existing && entry.sha && existing.sha === entry.sha && existing.formattedMarkdown) {
+            await prisma.gitHubMirroredDoc.update({
+              where: { id: existing.id },
+              data: { lastSyncedAt: new Date(), connectorId: connector.id },
+            });
+            mirroredDocs += 1;
+            continue;
+          }
+
+          const encodedPath = filePath.split('/').map(encodeURIComponent).join('/');
+          const fileRes = await fetch(
+            `https://api.github.com/repos/${encodeURIComponent(connector.owner)}/${encodeURIComponent(connector.repo)}/contents/${encodedPath}?ref=${encodeURIComponent(connector.branch)}`,
+            { headers, signal: AbortSignal.timeout(10_000) }
+          );
+          if (!fileRes.ok) continue;
+
+          const fileJson = (await fileRes.json()) as {
+            content?: string;
+            encoding?: string;
+            sha?: string;
+          };
+          const rawMarkdown =
+            fileJson.encoding === 'base64' && fileJson.content
+              ? Buffer.from(fileJson.content.replace(/\n/g, ''), 'base64').toString('utf8')
+              : '';
+
+          const formatted = formatMirroredDocPage({
+            owner: connector.owner,
+            repo: connector.repo,
+            branch: connector.branch,
+            filePath,
+            sha: fileJson.sha || entry.sha || '',
+            rawMarkdown,
+            syncedAtIso: nowIso,
+          });
+
+          const agentDocId = stableMirrorAgentDocId(fullName, filePath);
+          await prisma.agentDocumentIndex.upsert({
+            where: { id: agentDocId },
+            update: {
+              title: `${connector.repo} · ${formatted.title}`.slice(0, 180),
+              icon: '📘',
+              pageType: 'page',
+              markdown: formatted.formattedMarkdown.slice(0, 180_000),
+              tags: JSON.stringify(['github-mirror', fullName]),
+              compactionImmune: true,
+            },
+            create: {
+              id: agentDocId,
+              workspaceId: 'default',
+              title: `${connector.repo} · ${formatted.title}`.slice(0, 180),
+              icon: '📘',
+              pageType: 'page',
+              markdown: formatted.formattedMarkdown.slice(0, 180_000),
+              tags: JSON.stringify(['github-mirror', fullName]),
+              compactionImmune: true,
+            },
+          });
+
+          await prisma.gitHubMirroredDoc.upsert({
+            where: { repoFullName_filePath: { repoFullName: fullName, filePath } },
+            update: {
+              connectorId: connector.id,
+              branch: connector.branch,
+              title: formatted.title,
+              docKind: 'markdown',
+              sha: fileJson.sha || entry.sha || '',
+              rawMarkdown: rawMarkdown.slice(0, 160_000),
+              formattedMarkdown: formatted.formattedMarkdown.slice(0, 180_000),
+              htmlUrl: formatted.htmlUrl,
+              agentDocId,
+              lastSyncedAt: new Date(),
+            },
+            create: {
+              connectorId: connector.id,
+              repoFullName: fullName,
+              branch: connector.branch,
+              filePath,
+              title: formatted.title,
+              docKind: 'markdown',
+              sha: fileJson.sha || entry.sha || '',
+              rawMarkdown: rawMarkdown.slice(0, 160_000),
+              formattedMarkdown: formatted.formattedMarkdown.slice(0, 180_000),
+              htmlUrl: formatted.htmlUrl,
+              agentDocId,
+              lastSyncedAt: new Date(),
+            },
+          });
+          mirroredDocs += 1;
+        }
+      }
+
+      // Always rebuild the deterministic Notion-style Repository Overview page ($0 LLM tokens)
+      const [repoItems, repoReleases, repoDocs] = await Promise.all([
+        prisma.gitHubTrackedItem.findMany({
+          where: { repoFullName: fullName },
+          orderBy: [{ updatedAt: 'desc' }, { number: 'desc' }],
+          take: 40,
+        }),
+        prisma.folioRelease.findMany({
+          where: { connectorId: connector.id },
+          orderBy: { publishedAt: 'desc' },
+          take: 10,
+        }),
+        prisma.gitHubMirroredDoc.findMany({
+          where: { repoFullName: fullName, docKind: 'markdown' },
+          orderBy: { filePath: 'asc' },
+          take: 30,
+        }),
+      ]);
+
+      const overview = formatMirroredRepoOverviewPage({
+        owner: connector.owner,
+        repo: connector.repo,
+        branch: connector.branch,
+        issues: repoItems
+          .filter((i) => i.kind === 'issue')
+          .map((i) => ({
+            number: i.number,
+            title: i.title,
+            state: i.state,
+            author: i.author,
+            labels: safeJsonParse<string[]>(i.labelsJson, []),
+            externalUrl: i.externalUrl,
+          })),
+        pullRequests: repoItems
+          .filter((i) => i.kind === 'pull_request')
+          .map((p) => ({
+            number: p.number,
+            title: p.title,
+            state: p.state,
+            author: p.author,
+            labels: safeJsonParse<string[]>(p.labelsJson, []),
+            externalUrl: p.externalUrl,
+          })),
+        releases: repoReleases.map((r) => ({
+          tagName: r.tagName.replace(`${connector.repo}@`, ''),
+          title: r.title,
+          isPrerelease: r.isPrerelease,
+          publishedAt: r.publishedAt.toISOString(),
+          externalUrl: r.externalUrl,
+        })),
+        docs: repoDocs.map((d) => ({
+          filePath: d.filePath,
+          title: d.title,
+          htmlUrl: d.htmlUrl,
+        })),
+        syncedAtIso: nowIso,
+      });
+
+      const overviewAgentDocId = stableMirrorAgentDocId(fullName, '__OVERVIEW__.md');
+      await prisma.agentDocumentIndex.upsert({
+        where: { id: overviewAgentDocId },
+        update: {
+          title: overview.title.slice(0, 180),
+          icon: '📦',
+          pageType: 'page',
+          markdown: overview.formattedMarkdown.slice(0, 180_000),
+          tags: JSON.stringify(['github-mirror', 'github-overview', fullName]),
+          compactionImmune: true,
+        },
+        create: {
+          id: overviewAgentDocId,
+          workspaceId: 'default',
+          title: overview.title.slice(0, 180),
+          icon: '📦',
+          pageType: 'page',
+          markdown: overview.formattedMarkdown.slice(0, 180_000),
+          tags: JSON.stringify(['github-mirror', 'github-overview', fullName]),
+          compactionImmune: true,
+        },
+      });
+
+      await prisma.gitHubMirroredDoc.upsert({
+        where: { repoFullName_filePath: { repoFullName: fullName, filePath: '__OVERVIEW__.md' } },
+        update: {
+          connectorId: connector.id,
+          branch: connector.branch,
+          title: overview.title,
+          docKind: 'overview',
+          sha: `overview-${Date.now()}`,
+          rawMarkdown: overview.formattedMarkdown,
+          formattedMarkdown: overview.formattedMarkdown,
+          htmlUrl: overview.htmlUrl,
+          agentDocId: overviewAgentDocId,
+          lastSyncedAt: new Date(),
+        },
+        create: {
+          connectorId: connector.id,
+          repoFullName: fullName,
+          branch: connector.branch,
+          filePath: '__OVERVIEW__.md',
+          title: overview.title,
+          docKind: 'overview',
+          sha: `overview-${Date.now()}`,
+          rawMarkdown: overview.formattedMarkdown,
+          formattedMarkdown: overview.formattedMarkdown,
+          htmlUrl: overview.htmlUrl,
+          agentDocId: overviewAgentDocId,
+          lastSyncedAt: new Date(),
+        },
+      });
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : 'Markdown mirror failed');
+    }
+  }
+
+  // 4. Push Opt-In Folio Markdown Docs -> GitHub Repo Contents API (requires authenticated token)
+  if (token && connector.direction !== 'github_to_folio' && connector.syncMarkdownDocs) {
     try {
       const docs = await prisma.agentDocumentIndex.findMany({
         where: {
           workspaceId: 'default',
+          NOT: { id: { startsWith: 'gh_mirror_' } },
           ...(connector.targetPageId ? { id: connector.targetPageId } : {}),
         },
         take: 5,
@@ -620,14 +1140,10 @@ export async function syncGitHubConnector(
         const contentStr = `# ${doc.title}\n\n${doc.markdown}\n`;
         const contentBase64 = Buffer.from(contentStr, 'utf8').toString('base64');
 
-        // Check existing file SHA so GitHub Contents API updates cleanly
         const getUrl = `https://api.github.com/repos/${encodeURIComponent(connector.owner)}/${encodeURIComponent(connector.repo)}/contents/${remotePath}?ref=${encodeURIComponent(connector.branch)}`;
         const existingRes = await fetch(getUrl, {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            Accept: 'application/vnd.github+json',
-            'User-Agent': 'Folio-Workspace',
-          },
+          headers,
+          signal: AbortSignal.timeout(10_000),
         });
         let existingSha: string | undefined;
         if (existingRes.ok) {
@@ -640,10 +1156,8 @@ export async function syncGitHubConnector(
           {
             method: 'PUT',
             headers: {
-              Authorization: `Bearer ${token}`,
-              Accept: 'application/vnd.github+json',
+              ...headers,
               'Content-Type': 'application/json',
-              'User-Agent': 'Folio-Workspace',
             },
             body: JSON.stringify({
               message: `docs(folio): sync ${doc.title}`,
@@ -651,6 +1165,7 @@ export async function syncGitHubConnector(
               branch: connector.branch,
               ...(existingSha ? { sha: existingSha } : {}),
             }),
+            signal: AbortSignal.timeout(10_000),
           }
         );
 
@@ -665,11 +1180,20 @@ export async function syncGitHubConnector(
     }
   }
 
-  const status = errors.length > 0 && pulledItems === 0 && pushedDocs === 0 ? 'error' : 'synced';
+  const noLivePull =
+    !token && pulledItems === 0 && pulledReleases === 0 && mirroredDocs === 0 && errors.length > 0;
+  const status: 'synced' | 'local_only' | 'error' = noLivePull
+    ? 'local_only'
+    : errors.length > 0 && pulledItems === 0 && mirroredDocs === 0 && pulledReleases === 0 && pushedDocs === 0
+      ? 'error'
+      : 'synced';
+
   const summary =
-    errors.length > 0
-      ? `Synced ${pulledItems} items & ${pushedDocs} docs with warnings: ${errors.join('; ')}`
-      : `Synced ${pulledItems} GitHub items and pushed ${pushedDocs} Markdown docs to ${fullName}@${connector.branch}.`;
+    status === 'local_only'
+      ? `Local overview built for ${fullName}. Connect a GitHub Token or OAuth to mirror private repos (${errors[0]}).`
+      : errors.length > 0
+        ? `Mirrored ${pulledItems} items, ${pulledReleases} releases, ${mirroredDocs} docs (${errors.join('; ')})`
+        : `Mirrored ${pulledItems} issues/PRs, ${pulledReleases} releases, and ${mirroredDocs} Notion-formatted docs from ${fullName}@${connector.branch}${pushedDocs > 0 ? ` (+${pushedDocs} pushed)` : ''}.`;
 
   await prisma.gitHubRepoConnector.update({
     where: { id: connector.id },
@@ -680,7 +1204,7 @@ export async function syncGitHubConnector(
     },
   });
 
-  return { status, summary, pulledItems, pushedDocs };
+  return { status, summary, pulledItems, pulledReleases, mirroredDocs, pushedDocs };
 }
 
 // ---------------------------------------------------------------------------
@@ -1067,4 +1591,300 @@ export async function listFolioReleases(prisma: PrismaClient): Promise<FolioRele
     externalUrl: r.externalUrl,
     publishedAt: r.publishedAt.toISOString(),
   }));
+}
+
+export async function listMirroredGitHubDocs(
+  prisma: PrismaClient,
+  filters?: { repoFullName?: string; connectorId?: string; q?: string }
+): Promise<GitHubMirroredDocRecord[]> {
+  const where: Record<string, unknown> = {};
+  if (filters?.repoFullName && filters.repoFullName !== 'all') {
+    where.repoFullName = filters.repoFullName;
+  }
+  if (filters?.connectorId) {
+    where.connectorId = filters.connectorId;
+  }
+
+  const rows = await prisma.gitHubMirroredDoc.findMany({
+    where,
+    orderBy: [{ docKind: 'desc' }, { repoFullName: 'asc' }, { filePath: 'asc' }],
+  });
+
+  const q = filters?.q?.trim().toLowerCase() || '';
+  return rows
+    .filter((r) => {
+      if (!q) return true;
+      return (
+        r.title.toLowerCase().includes(q) ||
+        r.repoFullName.toLowerCase().includes(q) ||
+        r.filePath.toLowerCase().includes(q) ||
+        r.rawMarkdown.toLowerCase().includes(q)
+      );
+    })
+    .map((r) => ({
+      id: r.id,
+      connectorId: r.connectorId,
+      repoFullName: r.repoFullName,
+      branch: r.branch,
+      filePath: r.filePath,
+      title: r.title,
+      docKind: r.docKind === 'overview' ? 'overview' : 'markdown',
+      sha: r.sha,
+      rawMarkdown: r.rawMarkdown,
+      formattedMarkdown: r.formattedMarkdown,
+      htmlUrl: r.htmlUrl,
+      agentDocId: r.agentDocId,
+      lastSyncedAt: r.lastSyncedAt.toISOString(),
+      updatedAt: r.updatedAt.toISOString(),
+    }));
+}
+
+let autoSyncRunning = false;
+
+export async function runDueAutoSyncConnectors(
+  prisma: PrismaClient
+): Promise<{ checked: number; synced: number }> {
+  if (autoSyncRunning) return { checked: 0, synced: 0 };
+  autoSyncRunning = true;
+  let checked = 0;
+  let synced = 0;
+  try {
+    const connectors = await prisma.gitHubRepoConnector.findMany({
+      where: { enabled: true, autoSyncEnabled: true },
+    });
+    const nowMs = Date.now();
+    for (const c of connectors) {
+      checked += 1;
+      if (!isConnectorDueForAutoSync(c, nowMs)) continue;
+      // Only auto-poll when a token is connected or connector explicitly pulls from GitHub
+      if (c.direction === 'folio_to_github') continue;
+      await syncGitHubConnector(prisma, c.id).catch(() => null);
+      synced += 1;
+    }
+  } finally {
+    autoSyncRunning = false;
+  }
+  return { checked, synced };
+}
+
+export async function fetchLiveGitHubRepoData(
+  prisma: PrismaClient,
+  input: {
+    repo: string;
+    resource: 'commits' | 'file' | 'issues' | 'releases' | 'repo_info';
+    path?: string;
+    branch?: string;
+    limit?: number;
+  }
+): Promise<Record<string, unknown>> {
+  const parsed = normalizeGitHubRepoInput(input.repo);
+  if (!parsed) {
+    throw new Error('Invalid GitHub repository format. Use owner/repo or a github.com URL.');
+  }
+  const token = await getDecryptedGitHubToken(prisma);
+  const headers = buildGitHubHeaders(token);
+  const limit = Math.max(1, Math.min(30, Number(input.limit) || 10));
+  const base = `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}`;
+
+  if (input.resource === 'repo_info') {
+    const res = await fetch(base, { headers, signal: AbortSignal.timeout(10_000) });
+    if (!res.ok) throw new Error(`GitHub API HTTP ${res.status} for ${parsed.fullName}`);
+    const data = (await res.json()) as Record<string, unknown>;
+    return {
+      fullName: data.full_name,
+      description: data.description,
+      defaultBranch: data.default_branch,
+      private: data.private,
+      openIssuesCount: data.open_issues_count,
+      pushedAt: data.pushed_at,
+      htmlUrl: data.html_url,
+    };
+  }
+
+  if (input.resource === 'commits') {
+    const shaParam = input.branch ? `&sha=${encodeURIComponent(input.branch)}` : '';
+    const res = await fetch(`${base}/commits?per_page=${limit}${shaParam}`, {
+      headers,
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw new Error(`GitHub Commits API HTTP ${res.status}`);
+    const list = (await res.json()) as Array<{
+      sha?: string;
+      html_url?: string;
+      commit?: { message?: string; author?: { name?: string; date?: string } };
+      author?: { login?: string } | null;
+    }>;
+    return {
+      repo: parsed.fullName,
+      commits: list.map((c) => ({
+        sha: (c.sha || '').slice(0, 10),
+        message: (c.commit?.message || '').split('\n')[0].slice(0, 160),
+        author: c.author?.login || c.commit?.author?.name || 'unknown',
+        date: c.commit?.author?.date || null,
+        url: c.html_url || null,
+      })),
+    };
+  }
+
+  if (input.resource === 'releases') {
+    const res = await fetch(`${base}/releases?per_page=${limit}`, {
+      headers,
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw new Error(`GitHub Releases API HTTP ${res.status}`);
+    const list = (await res.json()) as Array<{
+      tag_name?: string;
+      name?: string;
+      prerelease?: boolean;
+      published_at?: string;
+      html_url?: string;
+      body?: string;
+    }>;
+    return {
+      repo: parsed.fullName,
+      releases: list.map((r) => ({
+        tagName: r.tag_name,
+        title: r.name || r.tag_name,
+        isPrerelease: Boolean(r.prerelease),
+        publishedAt: r.published_at || null,
+        url: r.html_url || null,
+        notesPreview: (r.body || '').slice(0, 400),
+      })),
+    };
+  }
+
+  if (input.resource === 'issues') {
+    const res = await fetch(`${base}/issues?state=open&per_page=${limit}`, {
+      headers,
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw new Error(`GitHub Issues API HTTP ${res.status}`);
+    const list = (await res.json()) as Array<{
+      number: number;
+      title: string;
+      state: string;
+      pull_request?: unknown;
+      user?: { login?: string };
+      html_url?: string;
+      updated_at?: string;
+    }>;
+    return {
+      repo: parsed.fullName,
+      items: list.map((i) => ({
+        number: i.number,
+        kind: i.pull_request ? 'pull_request' : 'issue',
+        title: i.title,
+        state: i.state,
+        author: i.user?.login || 'unknown',
+        updatedAt: i.updated_at || null,
+        url: i.html_url || null,
+      })),
+    };
+  }
+
+  // resource === 'file'
+  const cleanPath = String(input.path || 'README.md').replace(/^\/+/, '');
+  if (!cleanPath || cleanPath.includes('..')) {
+    throw new Error('Invalid repository file path.');
+  }
+  const encodedPath = cleanPath.split('/').map(encodeURIComponent).join('/');
+  const refParam = input.branch ? `?ref=${encodeURIComponent(input.branch)}` : '';
+  const res = await fetch(`${base}/contents/${encodedPath}${refParam}`, {
+    headers,
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) throw new Error(`GitHub Contents API HTTP ${res.status} for ${cleanPath}`);
+  const fileJson = (await res.json()) as {
+    path?: string;
+    sha?: string;
+    encoding?: string;
+    content?: string;
+    html_url?: string;
+  };
+  const content =
+    fileJson.encoding === 'base64' && fileJson.content
+      ? Buffer.from(fileJson.content.replace(/\n/g, ''), 'base64').toString('utf8')
+      : '';
+  return {
+    repo: parsed.fullName,
+    path: fileJson.path || cleanPath,
+    sha: (fileJson.sha || '').slice(0, 12),
+    url: fileJson.html_url || null,
+    content: content.slice(0, 24_000),
+  };
+}
+
+export async function createLiveGitHubIssueOrComment(
+  prisma: PrismaClient,
+  input: {
+    repo: string;
+    action: 'create_issue' | 'comment_issue';
+    title?: string;
+    body: string;
+    issueNumber?: number;
+    labels?: string[];
+  }
+): Promise<Record<string, unknown>> {
+  const parsed = normalizeGitHubRepoInput(input.repo);
+  if (!parsed) {
+    throw new Error('Invalid GitHub repository format. Use owner/repo.');
+  }
+  const token = await getDecryptedGitHubToken(prisma);
+  if (!token) {
+    throw new Error('Connect a GitHub Token or GitHub OAuth in GitHub Hub before writing to GitHub.');
+  }
+  const headers = {
+    ...buildGitHubHeaders(token),
+    'Content-Type': 'application/json',
+  };
+  const base = `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}`;
+
+  if (input.action === 'create_issue') {
+    const title = String(input.title || '').trim();
+    if (!title) throw new Error('Issue title is required.');
+    const res = await fetch(`${base}/issues`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        title: title.slice(0, 200),
+        body: String(input.body || '').slice(0, 30_000),
+        ...(Array.isArray(input.labels) && input.labels.length > 0 ? { labels: input.labels.slice(0, 10) } : {}),
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) {
+      throw new Error(`GitHub Create Issue failed (HTTP ${res.status}). Check token repo write permissions.`);
+    }
+    const created = (await res.json()) as { number: number; html_url: string; title: string; state: string };
+    return {
+      action: 'create_issue',
+      repo: parsed.fullName,
+      number: created.number,
+      title: created.title,
+      state: created.state,
+      url: created.html_url,
+    };
+  }
+
+  const issueNumber = Math.floor(Number(input.issueNumber));
+  if (!Number.isFinite(issueNumber) || issueNumber <= 0) {
+    throw new Error('A valid positive issueNumber is required to post a comment.');
+  }
+  const res = await fetch(`${base}/issues/${issueNumber}/comments`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ body: String(input.body || '').slice(0, 30_000) }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) {
+    throw new Error(`GitHub Comment failed (HTTP ${res.status}). Check token repo write permissions.`);
+  }
+  const comment = (await res.json()) as { id: number; html_url: string };
+  return {
+    action: 'comment_issue',
+    repo: parsed.fullName,
+    issueNumber,
+    commentId: comment.id,
+    url: comment.html_url,
+  };
 }

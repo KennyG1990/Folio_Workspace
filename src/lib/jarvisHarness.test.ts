@@ -277,6 +277,29 @@ test('validateJarvisClientAction rejects invalid/unsafe payloads and accepts val
   });
   assert.equal(validTodoToggle.ok, true);
 
+  const badEmptyMindMap = validateJarvisClientAction({
+    type: 'build_mind_map',
+  });
+  assert.equal(badEmptyMindMap.ok, false);
+
+  const badTraversalMindMap = validateJarvisClientAction({
+    type: 'build_mind_map',
+    pageId: '../secret',
+  });
+  assert.equal(badTraversalMindMap.ok, false);
+
+  const validMindMap = validateJarvisClientAction({
+    type: 'build_mind_map',
+    title: 'X4_Forge Fleet Architecture',
+    outlineMarkdown: '# X4_Forge\n## XML Compiler\n- Fast DTD validation',
+    mindMapDirection: 'TB',
+  });
+  assert.equal(validMindMap.ok, true);
+  if (validMindMap.ok) {
+    assert.equal(validMindMap.action.mindMapDirection, 'TB');
+    assert.equal(validMindMap.action.title, 'X4_Forge Fleet Architecture');
+  }
+
   const chunks = chunkDocumentForEmbedding('Spec', 'Paragraph one.\n\nParagraph two.', 40, 10);
   assert.ok(chunks.length >= 1);
 });

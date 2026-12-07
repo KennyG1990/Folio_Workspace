@@ -18,6 +18,9 @@ export type CommandActionId =
   | 'new-page'
   | 'new-db'
   | 'readonly'
+  | 'edgeless'
+  | 'mindmap'
+  | 'github'
   | 'glass'
   | 'help';
 
@@ -67,6 +70,24 @@ export const COMMAND_ACTIONS: CommandActionItem[] = [
     aliases: ['pane', 'dual', 'side by side', 'compare'],
   },
   {
+    id: 'mindmap',
+    command: '/mindmap',
+    label: 'Auto-arrange page as Edgeless Mind Map',
+    description: 'Switch the active page or database to Edgeless mode and lay out hierarchical Mind Map branches ($0 tokens).',
+    category: 'view',
+    requiresActivePage: true,
+    aliases: ['mind map', 'tree', 'branches', 'affine', 'auto layout', 'nodes'],
+  },
+  {
+    id: 'edgeless',
+    command: '/edgeless',
+    label: 'Toggle Document / Edgeless mode',
+    description: 'Switch the active page or database between linear Document view and spatial Edgeless canvas.',
+    category: 'view',
+    requiresActivePage: true,
+    aliases: ['canvas', 'spatial', 'whiteboard', 'document mode'],
+  },
+  {
     id: 'publish',
     command: '/publish',
     label: 'Publish zero-knowledge link',
@@ -102,6 +123,15 @@ export const COMMAND_ACTIONS: CommandActionItem[] = [
     category: 'view',
     requiresActivePage: false,
     aliases: ['backlinks', 'map', 'network', 'orphans', 'mentions'],
+  },
+  {
+    id: 'github',
+    command: '/github',
+    label: 'Open GitHub Auto-Mirror & Mind Maps',
+    description: 'Browse mirrored GitHub READMEs & repo overviews in Document or Mind Map view ($0 tokens).',
+    category: 'view',
+    requiresActivePage: false,
+    aliases: ['repos', 'mirrored docs', 'actions', 'runners', 'github hub'],
   },
   {
     id: 'export',

@@ -457,14 +457,42 @@ export function getRequiredCapabilityForTool(
     case 'approve_retirement_batch':
       return 'clerk:approve';
 
-    // Global & Per-Project Policies
+    // Global & Per-Project Policies + Guardrails & Enforcement
     case 'get_workspace_policies':
     case 'list_project_policy_overrides':
+    case 'list_guardrail_rules':
+    case 'list_guardrail_incidents':
+    case 'list_resource_locks':
+    case 'get_active_invariants':
+    case 'check_enforcement_gate':
+    case 'test_enforcement_gate':
+    case 'list_github_connectors':
+    case 'plan_self_hosted_runner_pilot':
       return 'policy:read';
+
+    case 'query_github_mirror':
+    case 'fetch_github_repo_live':
+    case 'get_github_devops_digest':
+    case 'compile_markdown_mind_map':
+      return 'pages:read';
+
+    case 'acquire_resource_lock':
+    case 'release_resource_lock':
+    case 'log_guardrail_incident':
+    case 'record_gate_proof':
+    case 'sync_github_connector':
+    case 'create_github_issue_or_comment':
+      return 'board:write';
 
     case 'update_workspace_policy':
     case 'upsert_project_policy_override':
     case 'delete_project_policy_override':
+    case 'upsert_guardrail_rule':
+    case 'delete_guardrail_rule':
+    case 'upsert_guardrail_incident':
+    case 'manage_resource_lock':
+    case 'upsert_github_connector':
+    case 'upsert_self_hosted_runner':
       return 'policy:write';
 
     // MCP / API Key Management

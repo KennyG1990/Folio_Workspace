@@ -27,6 +27,36 @@ import {
   runBoardClerk,
   updateClerkPolicy,
 } from './enterpriseEngine';
+import {
+  acquireResourceLock,
+  deleteEnforcementRule,
+  evaluateLiveGate,
+  listActiveResourceLocks,
+  listEnforcementRules,
+  listGuardrailIncidents,
+  releaseResourceLock,
+  upsertEnforcementRule,
+  upsertGuardrailIncident,
+} from './guardrailService';
+import {
+  createLiveGitHubIssueOrComment,
+  fetchLiveGitHubRepoData,
+  getGitHubConnectionStatus,
+  listFolioReleases,
+  listGitHubConnectors,
+  listMirroredGitHubDocs,
+  listTrackedItems,
+  syncGitHubConnector,
+} from './githubHub';
+import { compileMarkdownToMindMapGraph } from '../lib/mindMapEngine';
+import {
+  evaluatePilotRoutingPlan,
+  getGitHubDevOpsOverview,
+  syncAllConnectedActionsOperations,
+  upsertSelfHostedRunnerProfile,
+} from './githubDevOpsService';
+import { encryptSecretValue } from './secretsVault';
+import { normalizeGitHubRepoInput } from '../lib/githubMirrorEngine';
 import type {
   DelegationBlockedAction,
   DelegationReceiptRecord,
@@ -926,6 +956,176 @@ export async function undoDelegationReceipt(
         return { ok: false, statusCode: restored.status, error: restored.error };
       }
       restoredSummary = `Restored compacted page from Cold Archive snapshot ${archiveId}.`;
+      break;
+    }
+
+    case 'guardrail_rule': {
+      const existed = Boolean(before.existed);
+      const priorRule = before.rule as Record<string, unknown> | undefined;
+      if (!existed) {
+        await prisma.enforcementRule.delete({ where: { id: row.targetId } }).catch(() => null);
+        restoredSummary = `Removed newly created enforcement rule '${String(after.name || row.targetId)}'.`;
+      } else if (priorRule) {
+        const existsNow = await prisma.enforcementRule.findUnique({ where: { id: row.targetId } });
+        const payload = {
+          projectId: String(priorRule.projectId || 'global'),
+          name: String(priorRule.name || 'Restored Rule'),
+          description: String(priorRule.description || ''),
+          ruleType: String(priorRule.ruleType || 'require_fields'),
+          enforcementPlane: String(priorRule.enforcementPlane || 'both'),
+          targetActionsJson: JSON.stringify(
+            Array.isArray(priorRule.targetActions) ? priorRule.targetActions : ['*']
+          ),
+          configJson: JSON.stringify(
+            priorRule.config && typeof priorRule.config === 'object' ? priorRule.config : {}
+          ),
+          severity: String(priorRule.severity || 'block'),
+          enabled: typeof priorRule.enabled === 'boolean' ? priorRule.enabled : true,
+          createdBy: String(priorRule.createdBy || 'Workspace Owner'),
+        };
+        if (existsNow) {
+          await prisma.enforcementRule.update({ where: { id: row.targetId }, data: payload });
+        } else {
+          await prisma.enforcementRule.create({
+            data: { id: row.targetId, workspaceId: 'default', ...payload },
+          });
+        }
+        restoredSummary = `Restored prior enforcement rule '${payload.name}'.`;
+      }
+      break;
+    }
+
+    case 'guardrail_incident': {
+      const existed = Boolean(before.existed);
+      const priorIncident = before.incident as Record<string, unknown> | undefined;
+      if (!existed) {
+        await prisma.guardrailIncident.delete({ where: { id: row.targetId } }).catch(() => null);
+        restoredSummary = `Removed newly logged guardrail incident '${String(after.code || row.targetId)}'.`;
+      } else if (priorIncident) {
+        await prisma.guardrailIncident
+          .update({
+            where: { id: row.targetId },
+            data: {
+              projectId: String(priorIncident.projectId || 'global'),
+              title: String(priorIncident.title || ''),
+              summary: String(priorIncident.summary || ''),
+              causedBy: String(priorIncident.causedBy || 'Process'),
+              raisedBy: String(priorIncident.raisedBy || 'Workspace Owner'),
+              evidence: String(priorIncident.evidence || ''),
+              impact: String(priorIncident.impact || ''),
+              counterpartyResponse: String(priorIncident.counterpartyResponse || ''),
+              agreedRule: String(priorIncident.agreedRule || ''),
+              enforcementMode: String(priorIncident.enforcementMode || 'unassigned'),
+              linkedRuleId: (priorIncident.linkedRuleId as string | null) ?? null,
+              status: String(priorIncident.status || 'open'),
+            },
+          })
+          .catch(() => null);
+        restoredSummary = `Restored prior state of incident '${String(priorIncident.code || row.targetId)}'.`;
+      }
+      break;
+    }
+
+    case 'resource_lock': {
+      const existed = Boolean(before.existed);
+      const priorLock = before.lock as Record<string, unknown> | undefined;
+      if (!existed) {
+        await prisma.resourceLock.delete({ where: { id: row.targetId } }).catch(() => null);
+        restoredSummary = `Released acquired resource lock '${String(after.lockKey || row.targetId)}'.`;
+      } else if (priorLock) {
+        const projectId = String(priorLock.projectId || 'global');
+        const lockKey = String(priorLock.lockKey || '');
+        if (lockKey) {
+          await prisma.resourceLock.upsert({
+            where: {
+              workspaceId_projectId_lockKey: {
+                workspaceId: 'default',
+                projectId,
+                lockKey,
+              },
+            },
+            update: {
+              holderActor: String(priorLock.holderActor || 'Workspace Owner'),
+              purpose: String(priorLock.purpose || ''),
+              leaseToken: String(priorLock.leaseToken || `lease_restored_${Date.now()}`),
+              expiresAt: new Date(
+                String(priorLock.expiresAt || new Date(Date.now() + 30 * 60_000).toISOString())
+              ),
+            },
+            create: {
+              workspaceId: 'default',
+              projectId,
+              lockKey,
+              holderActor: String(priorLock.holderActor || 'Workspace Owner'),
+              purpose: String(priorLock.purpose || ''),
+              leaseToken: String(priorLock.leaseToken || `lease_restored_${Date.now()}`),
+              expiresAt: new Date(
+                String(priorLock.expiresAt || new Date(Date.now() + 30 * 60_000).toISOString())
+              ),
+            },
+          });
+        }
+        restoredSummary = `Restored prior lease state for lock '${lockKey}'.`;
+      }
+      break;
+    }
+
+    case 'github_connector': {
+      const existed = Boolean(before.existed);
+      const prior = before.connector as Record<string, unknown> | undefined;
+      if (!existed) {
+        await prisma.gitHubRepoConnector.delete({ where: { id: row.targetId } }).catch(() => null);
+        restoredSummary = `Removed GitHub auto-mirror connector '${String(after.repoFullName || row.targetId)}'.`;
+      } else if (prior) {
+        await prisma.gitHubRepoConnector.update({
+          where: { id: row.targetId },
+          data: {
+            branch: String(prior.branch || 'main'),
+            direction: String(prior.direction || 'github_to_folio'),
+            docsPath: String(prior.docsPath || 'docs'),
+            syncIssues: prior.syncIssues !== false,
+            syncPullRequests: prior.syncPullRequests !== false,
+            syncMarkdownDocs: prior.syncMarkdownDocs !== false,
+            syncReleases: prior.syncReleases !== false,
+            mirrorToNotionPages: prior.mirrorToNotionPages !== false,
+            autoSyncEnabled: prior.autoSyncEnabled !== false,
+            autoSyncIntervalMinutes: Number(prior.autoSyncIntervalMinutes ?? 5),
+            enabled: prior.enabled !== false,
+          },
+        });
+        restoredSummary = `Restored prior settings for GitHub connector '${String(prior.owner || '')}/${String(prior.repo || '')}'.`;
+      }
+      break;
+    }
+
+    case 'self_hosted_runner': {
+      const existed = Boolean(before.existed);
+      const prior = before.runner as Record<string, unknown> | undefined;
+      if (!existed) {
+        await prisma.selfHostedRunnerProfile.delete({ where: { id: row.targetId } }).catch(() => null);
+        restoredSummary = `Removed self-hosted runner profile '${String(after.name || row.targetId)}'.`;
+      } else if (prior) {
+        await upsertSelfHostedRunnerProfile(prisma, {
+          id: row.targetId,
+          name: String(prior.name || 'Restored Runner'),
+          hostKind: (prior.hostKind as 'mini_pc' | 'desktop' | 'hetzner_vps' | 'other') || 'mini_pc',
+          os: (prior.os as 'linux' | 'windows' | 'macos') || 'linux',
+          arch: (prior.arch as 'x64' | 'arm64') || 'x64',
+          ramGb: Number(prior.ramGb || 16),
+          cpuCores: Number(prior.cpuCores || 4),
+          hasGpu: Boolean(prior.hasGpu),
+          sharedWithProductionApp: Boolean(prior.sharedWithProductionApp),
+          isolationMode:
+            (prior.isolationMode as 'dedicated_host' | 'isolated_vm' | 'isolated_container' | 'shared_host') ||
+            'dedicated_host',
+          repoAllowlist: Array.isArray(prior.repoAllowlist) ? (prior.repoAllowlist as string[]) : ['*'],
+          labels: Array.isArray(prior.labels) ? (prior.labels as string[]) : undefined,
+          status: (prior.status as 'online' | 'offline' | 'busy' | 'paused') || 'online',
+          maxConcurrentJobs: Number(prior.maxConcurrentJobs || 1),
+          notes: String(prior.notes || ''),
+        });
+        restoredSummary = `Restored prior runner configuration for '${String(prior.name || row.targetId)}'.`;
+      }
       break;
     }
 
@@ -1988,6 +2188,852 @@ export async function executeDelegatedTool(
     };
   }
 
+  // ---- System 5: Universal Guardrails, Drift Incidents, Locks & Gate Simulator ----
+  if (toolName === 'list_guardrail_rules') {
+    const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
+    const rules = await listEnforcementRules(prisma, { projectId });
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'policy:read',
+      summary: `Listed ${rules.length} enforcement rule(s).`,
+      data: { rules },
+    };
+  }
+
+  if (toolName === 'upsert_guardrail_rule') {
+    const res = await upsertEnforcementRule(prisma, {
+      id: typeof args.id === 'string' ? args.id : undefined,
+      projectId: typeof args.projectId === 'string' ? args.projectId : 'global',
+      name: String(args.name || ''),
+      description: typeof args.description === 'string' ? args.description : undefined,
+      ruleType: String(args.ruleType || ''),
+      enforcementPlane: typeof args.enforcementPlane === 'string' ? args.enforcementPlane : undefined,
+      targetActions:
+        Array.isArray(args.targetActions) || typeof args.targetActions === 'string'
+          ? (args.targetActions as string[] | string)
+          : undefined,
+      config:
+        args.config && typeof args.config === 'object' && !Array.isArray(args.config)
+          ? (args.config as Record<string, unknown>)
+          : undefined,
+      severity: typeof args.severity === 'string' ? args.severity : undefined,
+      enabled: typeof args.enabled === 'boolean' ? args.enabled : undefined,
+      createdBy: actor.name,
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        statusCode: res.statusCode,
+        requiredScope: 'policy:write',
+        summary: res.error,
+        error: res.error,
+      };
+    }
+
+    const receipt = await createDelegationReceipt(prisma, {
+      actorId: actor.clientId,
+      actorName: actor.name,
+      toolName,
+      requiredScope: 'policy:write',
+      summary: `${res.existed ? 'Updated' : 'Created'} guardrail rule "${res.rule.name}" (${res.rule.ruleType}, scope: ${res.rule.projectId})`,
+      targetType: 'guardrail_rule',
+      targetId: res.rule.id,
+      beforeSnapshot: res.beforeSnapshot,
+      afterSnapshot: { existed: true, name: res.rule.name, rule: res.rule },
+    });
+
+    return {
+      ok: true,
+      statusCode: res.existed ? 200 : 201,
+      requiredScope: 'policy:write',
+      summary: receipt.summary,
+      data: { rule: res.rule },
+      receipt,
+    };
+  }
+
+  if (toolName === 'delete_guardrail_rule') {
+    const id = String(args.id || args.ruleId || '').trim();
+    if (!id) {
+      return {
+        ok: false,
+        statusCode: 400,
+        requiredScope: 'policy:write',
+        summary: 'Rule id is required.',
+        error: 'Provide id of the enforcement rule to delete.',
+      };
+    }
+    const res = await deleteEnforcementRule(prisma, id);
+    if (!res.ok) {
+      return {
+        ok: false,
+        statusCode: res.statusCode,
+        requiredScope: 'policy:write',
+        summary: res.error,
+        error: res.error,
+      };
+    }
+
+    const receipt = await createDelegationReceipt(prisma, {
+      actorId: actor.clientId,
+      actorName: actor.name,
+      toolName,
+      requiredScope: 'policy:write',
+      summary: `Deleted guardrail rule "${res.deleted.name}"`,
+      targetType: 'guardrail_rule',
+      targetId: res.deleted.id,
+      beforeSnapshot: { existed: true, rule: res.deleted },
+      afterSnapshot: { existed: false, id: res.deleted.id },
+    });
+
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'policy:write',
+      summary: receipt.summary,
+      data: { deleted: res.deleted, unlinkedIncidents: res.unlinkedIncidents },
+      receipt,
+    };
+  }
+
+  if (toolName === 'list_guardrail_incidents') {
+    const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
+    const incidents = await listGuardrailIncidents(prisma, projectId);
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'policy:read',
+      summary: `Listed ${incidents.length} drift incident(s).`,
+      data: { incidents },
+    };
+  }
+
+  if (toolName === 'upsert_guardrail_incident') {
+    const res = await upsertGuardrailIncident(prisma, {
+      id: typeof args.id === 'string' ? args.id : undefined,
+      projectId: typeof args.projectId === 'string' ? args.projectId : undefined,
+      title: typeof args.title === 'string' ? args.title : undefined,
+      summary: typeof args.summary === 'string' ? args.summary : undefined,
+      causedBy: typeof args.causedBy === 'string' ? args.causedBy : undefined,
+      raisedBy: typeof args.raisedBy === 'string' ? args.raisedBy : actor.name,
+      evidence: typeof args.evidence === 'string' ? args.evidence : undefined,
+      impact: typeof args.impact === 'string' ? args.impact : undefined,
+      counterpartyResponse:
+        typeof args.counterpartyResponse === 'string' ? args.counterpartyResponse : undefined,
+      agreedRule: typeof args.agreedRule === 'string' ? args.agreedRule : undefined,
+      enforcementMode: typeof args.enforcementMode === 'string' ? args.enforcementMode : undefined,
+      linkedRuleId:
+        args.linkedRuleId === null || typeof args.linkedRuleId === 'string'
+          ? (args.linkedRuleId as string | null)
+          : undefined,
+      status: typeof args.status === 'string' ? args.status : undefined,
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        statusCode: res.statusCode,
+        requiredScope: 'policy:write',
+        summary: res.error,
+        error: res.error,
+      };
+    }
+
+    const receipt = await createDelegationReceipt(prisma, {
+      actorId: actor.clientId,
+      actorName: actor.name,
+      toolName,
+      requiredScope: 'policy:write',
+      summary: `${res.existed ? 'Updated' : 'Logged'} drift incident ${res.incident.code}: "${res.incident.title}" (${res.incident.status})`,
+      targetType: 'guardrail_incident',
+      targetId: res.incident.id,
+      beforeSnapshot: res.beforeSnapshot,
+      afterSnapshot: { existed: true, code: res.incident.code, incident: res.incident },
+    });
+
+    return {
+      ok: true,
+      statusCode: res.existed ? 200 : 201,
+      requiredScope: 'policy:write',
+      summary: receipt.summary,
+      data: { incident: res.incident },
+      receipt,
+    };
+  }
+
+  if (toolName === 'manage_resource_lock') {
+    const operation = String(args.operation || 'acquire').trim().toLowerCase();
+    const projectId = typeof args.projectId === 'string' ? args.projectId : 'global';
+    const lockKey = String(args.lockKey || '').trim();
+    if (operation === 'release') {
+      const res = await releaseResourceLock(prisma, {
+        id: typeof args.id === 'string' ? args.id : undefined,
+        projectId,
+        lockKey,
+        actor: String(args.holderActor || actor.name),
+        force: Boolean(args.force),
+        isDirectHumanAdmin: actor.isDirectHumanAdmin || actor.clientId === IN_APP_COPILOT_CLIENT_ID,
+      });
+      if (!res.ok) {
+        return {
+          ok: false,
+          statusCode: res.statusCode,
+          requiredScope: 'policy:write',
+          summary: res.error,
+          error: res.error,
+        };
+      }
+      const receipt = await createDelegationReceipt(prisma, {
+        actorId: actor.clientId,
+        actorName: actor.name,
+        toolName,
+        requiredScope: 'policy:write',
+        summary: `Released resource lock "${res.released.lockKey}" on ${res.released.projectId}`,
+        targetType: 'resource_lock',
+        targetId: res.released.id,
+        beforeSnapshot: { existed: true, lock: res.released },
+        afterSnapshot: { existed: false, lockKey: res.released.lockKey },
+      });
+      return {
+        ok: true,
+        statusCode: 200,
+        requiredScope: 'policy:write',
+        summary: receipt.summary,
+        data: { released: res.released },
+        receipt,
+      };
+    }
+
+    const res = await acquireResourceLock(prisma, {
+      projectId,
+      lockKey,
+      holderActor: String(args.holderActor || actor.name),
+      purpose: typeof args.purpose === 'string' ? args.purpose : '',
+      ttlMinutes: typeof args.ttlMinutes === 'number' ? args.ttlMinutes : 30,
+      force: Boolean(args.force),
+      isDirectHumanAdmin: actor.isDirectHumanAdmin,
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        statusCode: res.statusCode,
+        requiredScope: 'policy:write',
+        summary: res.error,
+        error: res.error,
+      };
+    }
+    const receipt = await createDelegationReceipt(prisma, {
+      actorId: actor.clientId,
+      actorName: actor.name,
+      toolName,
+      requiredScope: 'policy:write',
+      summary: `${res.renewed ? 'Renewed' : 'Acquired'} resource lock "${res.lock.lockKey}" for ${res.lock.holderActor}`,
+      targetType: 'resource_lock',
+      targetId: res.lock.id,
+      beforeSnapshot: res.beforeSnapshot,
+      afterSnapshot: { existed: true, lockKey: res.lock.lockKey, lock: res.lock },
+    });
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'policy:write',
+      summary: receipt.summary,
+      data: { lock: res.lock, renewed: res.renewed },
+      receipt,
+    };
+  }
+
+  if (toolName === 'test_enforcement_gate') {
+    const plane =
+      String(args.plane || 'external_hook') === 'folio_mcp' ? 'folio_mcp' : 'external_hook';
+    const result = await evaluateLiveGate(prisma, {
+      plane,
+      projectId: typeof args.projectId === 'string' ? args.projectId : 'global',
+      action: String(args.action || 'deploy'),
+      actor: String(args.actor || actor.name),
+      subjectRef: typeof args.subjectRef === 'string' ? args.subjectRef : null,
+      payload:
+        args.payload && typeof args.payload === 'object' && !Array.isArray(args.payload)
+          ? (args.payload as Record<string, unknown>)
+          : {},
+      recordMetrics: false,
+    });
+    const locks = await listActiveResourceLocks(prisma, {
+      projectId: result.projectId,
+    });
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'policy:read',
+      summary: result.allowed
+        ? `Gate ALLOWED (${result.checkedRuleIds.length} rule(s) checked, 0 blocking violations).`
+        : `Gate BLOCKED (${result.blockingViolations.length} violation(s): ${result.blockingViolations
+            .map((v) => v.code)
+            .join(', ')}).`,
+      data: { gate: result, activeLocks: locks },
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // GitHub Auto-Mirror & Live GitHub API Tools (In-App Agent Control)
+  // -------------------------------------------------------------------------
+  if (toolName === 'list_github_connectors') {
+    const [status, connectors, mirroredDocs] = await Promise.all([
+      getGitHubConnectionStatus(prisma),
+      listGitHubConnectors(prisma),
+      listMirroredGitHubDocs(prisma),
+    ]);
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'policy:read',
+      summary: `GitHub ${status.connected ? `connected as @${status.account?.login}` : 'not connected (public read-only fallback active)'}; ${connectors.length} repo connector(s), ${mirroredDocs.length} mirrored Notion-style doc(s).`,
+      data: {
+        connected: status.connected,
+        accountLogin: status.account?.login || null,
+        connectors,
+        mirroredDocCount: mirroredDocs.length,
+      },
+    };
+  }
+
+  if (toolName === 'upsert_github_connector') {
+    const rawRepo =
+      typeof args.repo === 'string' && args.repo.includes('/')
+        ? args.repo
+        : `${String(args.owner || '').trim()}/${String(args.repo || '').trim()}`;
+    const parsedRepo = normalizeGitHubRepoInput(rawRepo);
+    if (!parsedRepo) {
+      return {
+        ok: false,
+        statusCode: 400,
+        requiredScope: 'policy:write',
+        summary: 'Provide a valid GitHub repository as owner/repo or https://github.com/owner/repo.',
+        error: 'Invalid GitHub repository format.',
+      };
+    }
+
+    const existing = await prisma.gitHubRepoConnector.findUnique({
+      where: { owner_repo: { owner: parsedRepo.owner, repo: parsedRepo.repo } },
+    });
+
+    const branch = typeof args.branch === 'string' && args.branch.trim() ? args.branch.trim().slice(0, 100) : existing?.branch || 'main';
+    const direction =
+      typeof args.direction === 'string' &&
+      ['github_to_folio', 'bidirectional', 'folio_to_github'].includes(args.direction)
+        ? args.direction
+        : existing?.direction || 'github_to_folio';
+    const docsPath =
+      typeof args.docsPath === 'string' && args.docsPath.trim()
+        ? args.docsPath.trim().replace(/^\/+|\/+$/g, '').slice(0, 160)
+        : existing?.docsPath || 'docs';
+    const autoSyncEnabled =
+      typeof args.autoSyncEnabled === 'boolean' ? args.autoSyncEnabled : existing?.autoSyncEnabled ?? true;
+    const autoSyncIntervalMinutes =
+      args.autoSyncIntervalMinutes !== undefined
+        ? Math.max(1, Math.min(1440, Math.floor(Number(args.autoSyncIntervalMinutes) || 5)))
+        : existing?.autoSyncIntervalMinutes ?? 5;
+    const mirrorToNotionPages =
+      typeof args.mirrorToNotionPages === 'boolean'
+        ? args.mirrorToNotionPages
+        : existing?.mirrorToNotionPages ?? true;
+    const syncReleases =
+      typeof args.syncReleases === 'boolean' ? args.syncReleases : existing?.syncReleases ?? true;
+    const enabled = typeof args.enabled === 'boolean' ? args.enabled : existing?.enabled ?? true;
+
+    let saved;
+    if (existing) {
+      saved = await prisma.gitHubRepoConnector.update({
+        where: { id: existing.id },
+        data: {
+          branch,
+          direction,
+          docsPath,
+          autoSyncEnabled,
+          autoSyncIntervalMinutes,
+          mirrorToNotionPages,
+          syncReleases,
+          enabled,
+        },
+      });
+    } else {
+      const rawSecret = `whsec_${crypto.randomBytes(20).toString('hex')}`;
+      const enc = encryptSecretValue(rawSecret);
+      saved = await prisma.gitHubRepoConnector.create({
+        data: {
+          owner: parsedRepo.owner,
+          repo: parsedRepo.repo,
+          branch,
+          direction,
+          docsPath,
+          syncIssues: true,
+          syncPullRequests: true,
+          syncMarkdownDocs: true,
+          syncReleases,
+          mirrorToNotionPages,
+          autoSyncEnabled,
+          autoSyncIntervalMinutes,
+          webhookSecretEncrypted: enc.encryptedValue,
+          webhookIv: enc.iv,
+          webhookAuthTag: enc.authTag,
+          webhookHint: `${rawSecret.slice(0, 8)}...${rawSecret.slice(-4)}`,
+          enabled,
+        },
+      });
+    }
+
+    let syncResult: Record<string, unknown> | null = null;
+    if (args.syncNow !== false && saved.enabled) {
+      syncResult = await syncGitHubConnector(prisma, saved.id).catch((err) => ({
+        status: 'error',
+        summary: err instanceof Error ? err.message : 'Initial sync failed',
+      }));
+    }
+
+    const receipt = await createDelegationReceipt(prisma, {
+      actorId: actor.clientId,
+      actorName: actor.name,
+      toolName,
+      requiredScope: 'policy:write',
+      summary: `${existing ? 'Updated' : 'Connected'} GitHub auto-mirror for ${parsedRepo.fullName}@${branch} (auto-sync ${autoSyncEnabled ? `every ${autoSyncIntervalMinutes}m` : 'off'}, Notion mirror ${mirrorToNotionPages ? 'on' : 'off'}).`,
+      targetType: 'github_connector',
+      targetId: saved.id,
+      beforeSnapshot: existing ? { existed: true, connector: existing } : { existed: false },
+      afterSnapshot: { existed: true, repoFullName: parsedRepo.fullName, connector: saved },
+    });
+
+    return {
+      ok: true,
+      statusCode: existing ? 200 : 201,
+      requiredScope: 'policy:write',
+      summary: receipt.summary,
+      data: { connectorId: saved.id, repo: parsedRepo.fullName, syncResult },
+      receipt,
+    };
+  }
+
+  if (toolName === 'sync_github_connector') {
+    let connectorId = typeof args.connectorId === 'string' ? args.connectorId.trim() : '';
+    if (!connectorId && typeof args.repo === 'string' && args.repo.trim()) {
+      const parsedRepo = normalizeGitHubRepoInput(args.repo);
+      if (parsedRepo) {
+        const found = await prisma.gitHubRepoConnector.findUnique({
+          where: { owner_repo: { owner: parsedRepo.owner, repo: parsedRepo.repo } },
+        });
+        if (found) connectorId = found.id;
+      }
+    }
+    if (!connectorId) {
+      const all = await prisma.gitHubRepoConnector.findMany({ where: { enabled: true } });
+      if (all.length === 0) {
+        return {
+          ok: false,
+          statusCode: 404,
+          requiredScope: 'board:write',
+          summary: 'No enabled GitHub connectors found. Connect a repo first via upsert_github_connector.',
+          error: 'No connectors configured.',
+        };
+      }
+      const results = [];
+      for (const c of all.slice(0, 6)) {
+        const r = await syncGitHubConnector(prisma, c.id);
+        results.push({ repo: `${c.owner}/${c.repo}`, ...r });
+      }
+      return {
+        ok: true,
+        statusCode: 200,
+        requiredScope: 'board:write',
+        summary: `Synced ${results.length} GitHub connector(s): ${results.map((r) => `${r.repo} (${r.status})`).join(', ')}.`,
+        data: { results },
+      };
+    }
+
+    const result = await syncGitHubConnector(prisma, connectorId);
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'board:write',
+      summary: result.summary,
+      data: result,
+    };
+  }
+
+  if (toolName === 'query_github_mirror') {
+    const repoFilter = typeof args.repo === 'string' && args.repo.trim() ? args.repo.trim() : undefined;
+    const q = typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
+    const [docs, items, releases] = await Promise.all([
+      listMirroredGitHubDocs(prisma, { repoFullName: repoFilter, q }),
+      listTrackedItems(prisma, { q: q || repoFilter }),
+      listFolioReleases(prisma),
+    ]);
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'pages:read',
+      summary: `Found ${docs.length} mirrored doc(s), ${items.length} tracked issue/PR item(s), and ${releases.length} release(s).`,
+      data: {
+        docs: docs.slice(0, 12).map((d) => ({
+          id: d.id,
+          repo: d.repoFullName,
+          filePath: d.filePath,
+          title: d.title,
+          docKind: d.docKind,
+          lastSyncedAt: d.lastSyncedAt,
+          htmlUrl: d.htmlUrl,
+          preview: d.formattedMarkdown.slice(0, 2200),
+        })),
+        items: items.slice(0, 20).map((i) => ({
+          repo: i.repoFullName,
+          kind: i.kind,
+          number: i.number,
+          title: i.title,
+          state: i.state,
+          author: i.author,
+          labels: i.labels,
+          url: i.externalUrl,
+        })),
+        releases: releases.slice(0, 10).map((r) => ({
+          tagName: r.tagName,
+          title: r.title,
+          publishedAt: r.publishedAt,
+          url: r.externalUrl,
+        })),
+      },
+    };
+  }
+
+  if (toolName === 'fetch_github_repo_live') {
+    const repo = String(args.repo || '').trim();
+    const resourceRaw = String(args.resource || 'commits').trim().toLowerCase();
+    const resource = (
+      ['commits', 'file', 'issues', 'releases', 'repo_info'].includes(resourceRaw)
+        ? resourceRaw
+        : 'commits'
+    ) as 'commits' | 'file' | 'issues' | 'releases' | 'repo_info';
+    try {
+      const data = await fetchLiveGitHubRepoData(prisma, {
+        repo,
+        resource,
+        path: typeof args.path === 'string' ? args.path : undefined,
+        branch: typeof args.branch === 'string' ? args.branch : undefined,
+        limit: args.limit !== undefined ? Number(args.limit) : 10,
+      });
+      return {
+        ok: true,
+        statusCode: 200,
+        requiredScope: 'pages:read',
+        summary: `Fetched live GitHub ${resource} from ${repo}.`,
+        data,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        statusCode: 400,
+        requiredScope: 'pages:read',
+        summary: err instanceof Error ? err.message : 'GitHub API query failed.',
+        error: err instanceof Error ? err.message : 'GitHub API query failed.',
+      };
+    }
+  }
+
+  if (toolName === 'create_github_issue_or_comment') {
+    const repo = String(args.repo || '').trim();
+    const action =
+      String(args.action || 'create_issue').trim().toLowerCase() === 'comment_issue'
+        ? 'comment_issue'
+        : 'create_issue';
+    try {
+      const data = await createLiveGitHubIssueOrComment(prisma, {
+        repo,
+        action,
+        title: typeof args.title === 'string' ? args.title : undefined,
+        body: String(args.body || ''),
+        issueNumber: args.issueNumber !== undefined ? Number(args.issueNumber) : undefined,
+        labels: Array.isArray(args.labels) ? args.labels.map(String) : undefined,
+      });
+      return {
+        ok: true,
+        statusCode: 201,
+        requiredScope: 'board:write',
+        summary:
+          action === 'create_issue'
+            ? `Opened GitHub issue #${String(data.number)} on ${String(data.repo)}: "${String(data.title)}"`
+            : `Posted comment on ${String(data.repo)}#${String(data.issueNumber)}`,
+        data,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        statusCode: 400,
+        requiredScope: 'board:write',
+        summary: err instanceof Error ? err.message : 'GitHub write failed.',
+        error: err instanceof Error ? err.message : 'GitHub write failed.',
+      };
+    }
+  }
+
+  if (toolName === 'get_github_devops_digest') {
+    if (args.syncLive === true) {
+      await syncAllConnectedActionsOperations(prisma).catch(() => null);
+    }
+    const overview = await getGitHubDevOpsOverview(prisma);
+    const repoFilter = typeof args.repo === 'string' ? args.repo.trim().toLowerCase() : '';
+    const filteredIncidents = repoFilter
+      ? overview.incidents.filter((i) => i.repoFullName.toLowerCase().includes(repoFilter))
+      : overview.incidents;
+    const filteredCatalogue = repoFilter
+      ? overview.catalogue.filter((c) => c.repoFullName.toLowerCase().includes(repoFilter))
+      : overview.catalogue;
+
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'pages:read',
+      summary: `Loaded GitHub Operations digest: ${filteredIncidents.length} consolidated incident(s), ${filteredCatalogue.length} workflow(s), ${overview.runners.length} runner profile(s), $${overview.costReport.allowanceRemainingUsd.toFixed(2)} Pro allowance remaining ($${overview.costReport.statement.confirmedBillableUsd.toFixed(2)} extra owed).`,
+      data: {
+        incidents: filteredIncidents,
+        catalogue: filteredCatalogue,
+        runners: overview.runners,
+        costReport: overview.costReport,
+      },
+    };
+  }
+
+  if (toolName === 'plan_self_hosted_runner_pilot') {
+    const overview = await getGitHubDevOpsOverview(prisma);
+    const wfQuery = String(args.workflowIdOrRepo || '').trim().toLowerCase();
+    const runnerQuery = String(args.runnerIdOrName || '').trim().toLowerCase();
+
+    const wfMatch =
+      overview.catalogue.find((c) => c.id === args.workflowIdOrRepo) ||
+      overview.catalogue.find(
+        (c) =>
+          c.repoFullName.toLowerCase().includes(wfQuery) ||
+          c.workflowName.toLowerCase().includes(wfQuery)
+      );
+    const runnerMatch =
+      overview.runners.find((r) => r.id === args.runnerIdOrName) ||
+      overview.runners.find(
+        (r) =>
+          r.name.toLowerCase().includes(runnerQuery) ||
+          r.hostKind.toLowerCase().includes(runnerQuery)
+      ) ||
+      overview.runners[0];
+
+    if (!wfMatch || !runnerMatch) {
+      return {
+        ok: false,
+        statusCode: 404,
+        requiredScope: 'policy:read',
+        summary: 'Could not match requested workflow or self-hosted runner profile.',
+        error: 'Workflow or runner not found.',
+      };
+    }
+
+    const evaluated = await evaluatePilotRoutingPlan(prisma, {
+      workflowCatalogueId: wfMatch.id,
+      runnerId: runnerMatch.id,
+    });
+
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'policy:read',
+      summary: evaluated.plan.compatible
+        ? `Pilot plan READY (${evaluated.plan.status}): "${evaluated.workflow.repoFullName} · ${evaluated.workflow.workflowName}" -> "${evaluated.runner.name}" with labels [${evaluated.plan.recommendedLabels.join(', ')}].`
+        : `Pilot plan BLOCKED for "${evaluated.workflow.repoFullName}" -> "${evaluated.runner.name}": ${evaluated.plan.blockingReasons.join(' ')}`,
+      data: evaluated,
+    };
+  }
+
+  if (toolName === 'upsert_self_hosted_runner') {
+    const name = String(args.name || '').trim();
+    if (!name) {
+      return {
+        ok: false,
+        statusCode: 400,
+        requiredScope: 'policy:write',
+        summary: 'Provide a runner name (e.g. "College 3x3 Mini-PC").',
+        error: 'Missing runner name.',
+      };
+    }
+
+    const runnerId = typeof args.id === 'string' && args.id.trim() ? args.id.trim() : undefined;
+    const priorRow = runnerId
+      ? await prisma.selfHostedRunnerProfile.findUnique({ where: { id: runnerId } })
+      : null;
+
+    const saved = await upsertSelfHostedRunnerProfile(prisma, {
+      id: runnerId,
+      name,
+      hostKind:
+        typeof args.hostKind === 'string' &&
+        ['mini_pc', 'desktop', 'hetzner_vps', 'other'].includes(args.hostKind)
+          ? (args.hostKind as 'mini_pc' | 'desktop' | 'hetzner_vps' | 'other')
+          : undefined,
+      os:
+        typeof args.os === 'string' && ['linux', 'windows', 'macos'].includes(args.os)
+          ? (args.os as 'linux' | 'windows' | 'macos')
+          : undefined,
+      arch:
+        typeof args.arch === 'string' && ['x64', 'arm64'].includes(args.arch)
+          ? (args.arch as 'x64' | 'arm64')
+          : undefined,
+      ramGb: args.ramGb !== undefined ? Number(args.ramGb) : undefined,
+      cpuCores: args.cpuCores !== undefined ? Number(args.cpuCores) : undefined,
+      hasGpu: typeof args.hasGpu === 'boolean' ? args.hasGpu : undefined,
+      sharedWithProductionApp:
+        typeof args.sharedWithProductionApp === 'boolean' ? args.sharedWithProductionApp : undefined,
+      status:
+        typeof args.status === 'string' && ['online', 'offline', 'busy', 'paused'].includes(args.status)
+          ? (args.status as 'online' | 'offline' | 'busy' | 'paused')
+          : undefined,
+      maxConcurrentJobs:
+        args.maxConcurrentJobs !== undefined ? Number(args.maxConcurrentJobs) : undefined,
+      notes: typeof args.notes === 'string' ? args.notes : undefined,
+    });
+
+    const receipt = await createDelegationReceipt(prisma, {
+      actorId: actor.clientId,
+      actorName: actor.name,
+      toolName,
+      requiredScope: 'policy:write',
+      summary: `${priorRow ? 'Updated' : 'Registered'} self-hosted runner '${saved.name}' (${saved.os}/${saved.arch}, ${saved.ramGb} GB RAM, status: ${saved.status}).`,
+      targetType: 'self_hosted_runner',
+      targetId: saved.id,
+      beforeSnapshot: priorRow
+        ? {
+            existed: true,
+            runner: {
+              ...priorRow,
+              repoAllowlist: safeJsonParse<string[]>(priorRow.repoAllowlistJson, ['*']),
+              labels: safeJsonParse<string[]>(priorRow.labelsJson, []),
+            },
+          }
+        : { existed: false },
+      afterSnapshot: { existed: true, name: saved.name, runner: saved },
+    });
+
+    return {
+      ok: true,
+      statusCode: priorRow ? 200 : 201,
+      requiredScope: 'policy:write',
+      summary: receipt.summary,
+      data: { ...saved },
+      receipt,
+    };
+  }
+
+  if (toolName === 'compile_markdown_mind_map') {
+    const direction = String(args.direction || 'LR').toUpperCase() === 'TB' ? 'TB' : 'LR';
+    const docId = typeof args.docId === 'string' ? args.docId.trim() : '';
+    const repoFilter = typeof args.repo === 'string' ? args.repo.trim() : '';
+    const pageId = typeof args.pageId === 'string' ? args.pageId.trim() : '';
+    const inlineMarkdown = typeof args.markdown === 'string' ? args.markdown.trim() : '';
+    const explicitTitle = typeof args.title === 'string' ? args.title.trim() : '';
+
+    let sourceMarkdown = inlineMarkdown;
+    let fallbackTitle = explicitTitle;
+    let sourceRef = 'inline_markdown';
+
+    if (!sourceMarkdown && (docId || repoFilter)) {
+      const mirrored = await listMirroredGitHubDocs(prisma, {
+        ...(repoFilter ? { q: repoFilter } : {}),
+      });
+      const matchedDoc = docId
+        ? mirrored.find((d) => d.id === docId)
+        : mirrored.find(
+            (d) =>
+              d.repoFullName.toLowerCase().includes(repoFilter.toLowerCase()) ||
+              d.title.toLowerCase().includes(repoFilter.toLowerCase())
+          );
+      if (!matchedDoc) {
+        return {
+          ok: false,
+          statusCode: 404,
+          requiredScope: 'pages:read',
+          summary: `No mirrored GitHub doc matched '${docId || repoFilter}'.`,
+          error: `Mirrored GitHub doc '${docId || repoFilter}' not found.`,
+        };
+      }
+      sourceMarkdown = matchedDoc.rawMarkdown || matchedDoc.formattedMarkdown;
+      fallbackTitle = fallbackTitle || matchedDoc.title;
+      sourceRef = `${matchedDoc.repoFullName}:${matchedDoc.filePath}`;
+    } else if (!sourceMarkdown && pageId) {
+      if (actor.allowedPageIds.length > 0 && !actor.allowedPageIds.includes(pageId)) {
+        return {
+          ok: false,
+          statusCode: 403,
+          requiredScope: 'pages:read',
+          summary: `Access denied for page '${pageId}'.`,
+          error: `Caller key is not permitted to read page '${pageId}'.`,
+        };
+      }
+      const indexedPage = await prisma.agentDocumentIndex.findUnique({ where: { id: pageId } });
+      if (!indexedPage) {
+        return {
+          ok: false,
+          statusCode: 404,
+          requiredScope: 'pages:read',
+          summary: `Consented workspace page '${pageId}' not found in Agent Index.`,
+          error: `Consented workspace page '${pageId}' not found.`,
+        };
+      }
+      sourceMarkdown = indexedPage.markdown;
+      fallbackTitle = fallbackTitle || indexedPage.title;
+      sourceRef = `page:${indexedPage.id}`;
+    }
+
+    if (!sourceMarkdown) {
+      return {
+        ok: false,
+        statusCode: 400,
+        requiredScope: 'pages:read',
+        summary: 'Provide markdown, repo, docId, or a consented pageId to compile a Mind Map.',
+        error: 'compile_markdown_mind_map requires non-empty markdown, repo, docId, or pageId.',
+      };
+    }
+
+    const compiled = compileMarkdownToMindMapGraph(sourceMarkdown, {
+      direction,
+      fallbackTitle: fallbackTitle || undefined,
+      idPrefix: 'mm_agent',
+    });
+
+    if (!compiled.ok) {
+      return {
+        ok: false,
+        statusCode: 400,
+        requiredScope: 'pages:read',
+        summary: compiled.error,
+        error: compiled.error,
+      };
+    }
+
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'pages:read',
+      summary: `Compiled ${compiled.nodes.length}-node (${compiled.edges.length}-edge) ${compiled.direction} Mind Map from ${sourceRef} at $0.00 token cost.`,
+      data: {
+        sourceRef,
+        direction: compiled.direction,
+        nodeCount: compiled.nodes.length,
+        edgeCount: compiled.edges.length,
+        bounds: compiled.bounds,
+        nodes: compiled.nodes.map((n) => ({
+          id: n.id,
+          text: n.text,
+          depth: n.depth,
+          blockType: n.blockType,
+          checked: n.checked,
+          box: n.box,
+        })),
+        edges: compiled.edges,
+      },
+    };
+  }
+
   return {
     ok: false,
     statusCode: 404,
@@ -2258,6 +3304,282 @@ const DELEGATION_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
       required: ['threadId', 'bodyMarkdown'],
     },
   },
+  {
+    name: 'list_guardrail_rules',
+    description:
+      'List universal Enforcement Rules (wip_cap, require_lock, require_proof, optimistic_concurrency, require_fields, brief_invariant) for a project or workspace.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        projectId: { type: Type.STRING, description: 'Optional project ID/slug or "global"' },
+      },
+    },
+  },
+  {
+    name: 'upsert_guardrail_rule',
+    description:
+      'Create or update a deterministic Enforcement Rule to prevent LLM behavioral drift across Folio MCP writes, external CLI/deploy/git hooks, or bounded resume-brief invariants.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        id: { type: Type.STRING, description: 'Provide id to update an existing rule; omit to create new' },
+        projectId: { type: Type.STRING, description: '"global" or a specific project ID/slug' },
+        name: { type: Type.STRING, description: 'Clear human-readable rule name' },
+        description: { type: Type.STRING },
+        ruleType: {
+          type: Type.STRING,
+          description:
+            'wip_cap | require_lock | require_proof | optimistic_concurrency | require_fields | brief_invariant',
+        },
+        enforcementPlane: {
+          type: Type.STRING,
+          description: 'folio_mcp | external_hook | both | brief_only',
+        },
+        targetActions: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description:
+            'MCP tool names (e.g. create_handoff_thread, update_handoff_thread) or external hook actions (e.g. deploy, git_push) or ["*"]',
+        },
+        config: {
+          type: Type.OBJECT,
+          description:
+            'Primitive-specific JSON config (e.g. { maxCount: 4 } for wip_cap, { lockKey: "deploy-lock" } for require_lock, { proofKind: "full_test_suite", maxAgeMinutes: 120 } for require_proof, { requiredFields: ["summary", "lastCommitSha"] } for require_fields, { invariantText: "..." } for brief_invariant)',
+        },
+        severity: { type: Type.STRING, description: 'block or warn' },
+        enabled: { type: Type.BOOLEAN },
+      },
+      required: ['name', 'ruleType'],
+    },
+  },
+  {
+    name: 'delete_guardrail_rule',
+    description: 'Delete an Enforcement Rule by id (reverts any linked enforced incidents to agreed).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        id: { type: Type.STRING },
+      },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'list_guardrail_incidents',
+    description: 'List Drift Incidents (GR-1, GR-2, ...) and see which ones are open, agreed, or code-enforced.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        projectId: { type: Type.STRING },
+      },
+    },
+  },
+  {
+    name: 'upsert_guardrail_incident',
+    description:
+      'Log a new Drift Incident or update/promote an existing one. Note: status can only be set to "enforced" when linkedRuleId points to an active Enforcement Rule.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        id: { type: Type.STRING },
+        projectId: { type: Type.STRING },
+        title: { type: Type.STRING },
+        summary: { type: Type.STRING },
+        causedBy: { type: Type.STRING },
+        evidence: { type: Type.STRING },
+        impact: { type: Type.STRING },
+        counterpartyResponse: { type: Type.STRING },
+        agreedRule: { type: Type.STRING },
+        enforcementMode: {
+          type: Type.STRING,
+          description: 'unassigned | folio_mcp_gate | external_hook | brief_invariant',
+        },
+        linkedRuleId: { type: Type.STRING },
+        status: { type: Type.STRING, description: 'open | agreed | enforced | wont_fix' },
+      },
+      required: ['title'],
+    },
+  },
+  {
+    name: 'manage_resource_lock',
+    description: 'Acquire or release an atomic TTL resource lock (e.g. deploy-lock, schema-migration).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        operation: { type: Type.STRING, description: 'acquire or release' },
+        projectId: { type: Type.STRING },
+        lockKey: { type: Type.STRING },
+        holderActor: { type: Type.STRING },
+        purpose: { type: Type.STRING },
+        ttlMinutes: { type: Type.NUMBER },
+        force: { type: Type.BOOLEAN },
+      },
+      required: ['operation', 'lockKey'],
+    },
+  },
+  {
+    name: 'test_enforcement_gate',
+    description:
+      'Dry-run the live deterministic Guardrail Gate for a specific plane, project, action, actor, and subjectRef without mutating state.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        plane: { type: Type.STRING, description: 'folio_mcp or external_hook' },
+        projectId: { type: Type.STRING },
+        action: { type: Type.STRING },
+        actor: { type: Type.STRING },
+        subjectRef: { type: Type.STRING },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'list_github_connectors',
+    description:
+      'List connected GitHub repositories, their auto-sync intervals, last sync status, and mirrored Notion-style doc counts.',
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: 'upsert_github_connector',
+    description:
+      'Connect or update a GitHub repository to auto-mirror issues, PRs, releases, and Markdown docs into Notion-style Folio pages automatically.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        repo: { type: Type.STRING, description: 'GitHub repository as owner/repo or https://github.com/owner/repo' },
+        branch: { type: Type.STRING, description: 'Branch to mirror (default main)' },
+        direction: { type: Type.STRING, description: 'github_to_folio (recommended read-only mirror), bidirectional, or folio_to_github' },
+        docsPath: { type: Type.STRING, description: 'Comma-separated repo folders to mirror Markdown from (default docs; root README/CHANGELOG always mirrored; use * for all .md)' },
+        autoSyncEnabled: { type: Type.BOOLEAN, description: 'Automatically poll GitHub in the background' },
+        autoSyncIntervalMinutes: { type: Type.NUMBER, description: 'Background poll interval in minutes (default 5)' },
+        mirrorToNotionPages: { type: Type.BOOLEAN, description: 'Format mirrored repo docs & overview as Notion-style readable pages' },
+        syncReleases: { type: Type.BOOLEAN, description: 'Mirror GitHub Releases automatically' },
+        enabled: { type: Type.BOOLEAN },
+        syncNow: { type: Type.BOOLEAN, description: 'Trigger an immediate GitHub pull right after saving (default true)' },
+      },
+      required: ['repo'],
+    },
+  },
+  {
+    name: 'sync_github_connector',
+    description:
+      'Trigger a live GitHub API pull immediately for one connected repo (by repo or connectorId) or all enabled connectors.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        connectorId: { type: Type.STRING },
+        repo: { type: Type.STRING, description: 'Optional owner/repo to sync' },
+      },
+    },
+  },
+  {
+    name: 'query_github_mirror',
+    description:
+      'Read auto-mirrored Notion-formatted GitHub docs, repository overviews, tracked issues/PRs, and releases stored in Folio.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        repo: { type: Type.STRING, description: 'Optional owner/repo filter' },
+        query: { type: Type.STRING, description: 'Optional search text' },
+      },
+    },
+  },
+  {
+    name: 'fetch_github_repo_live',
+    description:
+      'Query the live GitHub REST API directly for recent commits, a specific file, open issues/PRs, releases, or repo metadata.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        repo: { type: Type.STRING, description: 'owner/repo or GitHub URL' },
+        resource: { type: Type.STRING, description: 'commits | file | issues | releases | repo_info' },
+        path: { type: Type.STRING, description: 'File path when resource=file (default README.md)' },
+        branch: { type: Type.STRING },
+        limit: { type: Type.NUMBER },
+      },
+      required: ['repo', 'resource'],
+    },
+  },
+  {
+    name: 'create_github_issue_or_comment',
+    description:
+      'Open a new GitHub issue or post a comment on an existing GitHub issue directly via the GitHub API.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        repo: { type: Type.STRING, description: 'owner/repo' },
+        action: { type: Type.STRING, description: 'create_issue or comment_issue' },
+        title: { type: Type.STRING, description: 'Required when action=create_issue' },
+        body: { type: Type.STRING, description: 'Markdown body' },
+        issueNumber: { type: Type.NUMBER, description: 'Required when action=comment_issue' },
+        labels: { type: Type.ARRAY, items: { type: Type.STRING } },
+      },
+      required: ['repo', 'action', 'body'],
+    },
+  },
+  {
+    name: 'get_github_devops_digest',
+    description:
+      'Read Phase 1 GitHub Actions plain-language incident digest (e.g. 30 failures collapsed into 1 root cause), workflow catalogue, self-hosted runner registry, and GitHub Pro billing/allowance report ($0 LLM sync cost).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        repo: { type: Type.STRING, description: 'Optional repository filter (e.g. Deckwright)' },
+        syncLive: { type: Type.BOOLEAN, description: 'Pull fresh workflow runs from connected GitHub repos first' },
+      },
+    },
+  },
+  {
+    name: 'plan_self_hosted_runner_pilot',
+    description:
+      'Run Phase 2 dry-run compatibility, security (T10 public/fork check), and RAM safety check (T08) for routing a GitHub workflow onto a self-hosted machine such as the 3x3 Mini-PC or Ryzen Desktop, returning the pilot YAML patch and setup script.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        workflowIdOrRepo: { type: Type.STRING, description: 'Workflow ID, repo name (e.g. Deckwright), or workflow name' },
+        runnerIdOrName: { type: Type.STRING, description: 'Runner ID or name (e.g. "Mini-PC", "Desktop", "Hetzner")' },
+      },
+      required: ['workflowIdOrRepo'],
+    },
+  },
+  {
+    name: 'upsert_self_hosted_runner',
+    description:
+      'Register or update a Phase 2 self-hosted GitHub Actions runner profile (e.g. College 3x3 Mini-PC or Ryzen Desktop) and its online/paused/offline status.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        id: { type: Type.STRING, description: 'Optional existing runner ID when updating' },
+        name: { type: Type.STRING, description: 'Display name, e.g. College 3x3 Mini-PC' },
+        hostKind: { type: Type.STRING, description: 'mini_pc, desktop, hetzner_vps, or other' },
+        os: { type: Type.STRING, description: 'linux, windows, or macos' },
+        arch: { type: Type.STRING, description: 'x64 or arm64' },
+        ramGb: { type: Type.NUMBER },
+        cpuCores: { type: Type.NUMBER },
+        hasGpu: { type: Type.BOOLEAN },
+        sharedWithProductionApp: { type: Type.BOOLEAN },
+        status: { type: Type.STRING, description: 'online, offline, busy, or paused' },
+        maxConcurrentJobs: { type: Type.NUMBER },
+        notes: { type: Type.STRING },
+      },
+      required: ['name'],
+    },
+  },
+  {
+    name: 'compile_markdown_mind_map',
+    description:
+      'Deterministically compiles any mirrored GitHub doc (by repo or docId), consented workspace page (by pageId), or raw Markdown into a positioned LR/TB AFFiNE-style Mind Map node & edge graph ($0.00 token cost).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        repo: { type: Type.STRING, description: 'Optional mirrored GitHub repo name or query (e.g. X4_Forge or Deckwright)' },
+        docId: { type: Type.STRING, description: 'Optional specific GitHubMirroredDoc id' },
+        pageId: { type: Type.STRING, description: 'Optional consented workspace pageId in Agent Index' },
+        markdown: { type: Type.STRING, description: 'Optional raw Markdown outline or README text to compile' },
+        title: { type: Type.STRING, description: 'Optional root Mind Map title' },
+        direction: { type: Type.STRING, description: 'LR (horizontal) or TB (top-down)' },
+      },
+    },
+  },
 ];
 
 export async function runInAppDelegationCopilot(
@@ -2314,7 +3636,11 @@ export async function runInAppDelegationCopilot(
     'Execute requested actions immediately using the provided tools — every mutating tool automatically records a Change Receipt with 1-click Undo.',
     `Your current server-enforced capabilities are: ${actorCapabilities.length > 0 ? actorCapabilities.join(', ') : 'NONE (all capabilities revoked)'}.`,
     'Rules:',
-    '- Always inspect current state first if you need an ID (e.g. list_handoff_threads, list_mcp_clients, or get_workspace_policies) before mutating.',
+    '- Always inspect current state first if you need an ID (e.g. list_handoff_threads, list_mcp_clients, list_guardrail_rules, list_guardrail_incidents, list_github_connectors, get_github_devops_digest, or get_workspace_policies) before mutating.',
+    '- When the user asks to mirror, watch, summarize, or interact with a GitHub repo, use list_github_connectors, upsert_github_connector, sync_github_connector, query_github_mirror, fetch_github_repo_live, or create_github_issue_or_comment.',
+    '- When the user asks why GitHub Actions failed, what is costing compute minutes, or how to route workflows onto their self-hosted 3x3 Mini-PC or Desktop, use get_github_devops_digest, plan_self_hosted_runner_pilot, and upsert_self_hosted_runner.',
+    '- When the user asks to map, visualize, or inspect a mirrored GitHub README/spec or workspace page as a Mind Map, use compile_markdown_mind_map ($0 token cost).',
+    '- When the user asks to enforce a workflow rule or prevent an LLM from repeating a mistake, create a deterministic Enforcement Rule via upsert_guardrail_rule (choosing the right primitive: wip_cap, require_lock, require_proof, optimistic_concurrency, require_fields, or brief_invariant) and link any related Drift Incident.',
     '- Never claim an action succeeded if a tool returned ok=false or blocked=true. Report the exact missing capability cleanly.',
     '- Never attempt to modify your own permissions (folio-in-app-copilot); tell the user to toggle those in the Unified Permission Matrix.',
     '- Keep your final response crisp, factual, and 2-4 sentences summarizing exactly what changed or what was blocked.',

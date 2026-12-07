@@ -1528,6 +1528,9 @@ export function useWorkspaceEngine(options?: UseWorkspaceEngineOptions) {
       skillDescription?: string;
       skillDatabaseId?: string;
       viewCount?: number;
+      canvasMode?: 'document' | 'canvas';
+      canvasEdges?: CanvasEdge[];
+      canvasViewport?: CanvasViewport;
     }) => {
       const hlc = nextHlc();
       const id = `page_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -1645,6 +1648,9 @@ export function useWorkspaceEngine(options?: UseWorkspaceEngineOptions) {
           viewCount: options?.viewCount ?? 1,
           tags: options?.tags ?? [],
           style: { font: 'sans', smallText: false, fullWidth: pageType === 'database' },
+          canvasMode: options?.canvasMode,
+          canvasEdges: options?.canvasEdges,
+          canvasViewport: options?.canvasViewport,
           blocks: blocksRecord,
           database,
           order,
@@ -3226,7 +3232,13 @@ export function useWorkspaceEngine(options?: UseWorkspaceEngineOptions) {
   );
 
   const addCanvasEdge = useCallback(
-    (pageId: string, fromId: string, toId: string, label?: string) => {
+    (
+      pageId: string,
+      fromId: string,
+      toId: string,
+      label?: string,
+      kind?: 'manual' | 'mindmap'
+    ) => {
       if (!fromId || !toId || fromId === toId) return;
       mutatePage(pageId, (page, hlc) => {
         const existing = page.canvasEdges ?? [];
@@ -3236,10 +3248,49 @@ export function useWorkspaceEngine(options?: UseWorkspaceEngineOptions) {
           fromId,
           toId,
           label: label?.trim() || undefined,
+          kind: kind ?? 'manual',
         };
         return {
           ...page,
           canvasEdges: [...existing, edge],
+          updatedAt: Date.now(),
+          hlc,
+        };
+      });
+    },
+    [mutatePage]
+  );
+
+  const setCanvasEdges = useCallback(
+    (pageId: string, nextEdges: CanvasEdge[]) => {
+      mutatePage(pageId, (page, hlc) => ({
+        ...page,
+        canvasEdges: nextEdges,
+        updatedAt: Date.now(),
+        hlc,
+      }));
+    },
+    [mutatePage]
+  );
+
+  const updateCanvasEdgeLabel = useCallback(
+    (pageId: string, edgeId: string, label: string) => {
+      mutatePage(pageId, (page, hlc) => {
+        const existing = page.canvasEdges ?? [];
+        let changed = false;
+        const trimmed = label.trim();
+        const next = existing.map((e) => {
+          if (e.id !== edgeId) return e;
+          changed = true;
+          return {
+            ...e,
+            label: trimmed || undefined,
+          };
+        });
+        if (!changed) return page;
+        return {
+          ...page,
+          canvasEdges: next,
           updatedAt: Date.now(),
           hlc,
         };
@@ -4699,6 +4750,8 @@ export function useWorkspaceEngine(options?: UseWorkspaceEngineOptions) {
     batchUpdateRowsSpatial,
     updatePageCanvasViewport,
     addCanvasEdge,
+    setCanvasEdges,
+    updateCanvasEdgeLabel,
     removeCanvasEdge,
     attachInlineDatabase,
     movePageToParent,

@@ -140,6 +140,8 @@ export interface ScopedShareConfig {
   includeTags?: boolean;
 }
 
+export type CanvasNodeStyle = 'card' | 'pill' | 'sticky' | 'frame';
+
 export interface SpatialBox {
   x: number;
   y: number;
@@ -147,6 +149,8 @@ export interface SpatialBox {
   height: number;
   zIndex?: number;
   color?: BlockColor;
+  nodeStyle?: CanvasNodeStyle;
+  collapsedBranch?: boolean;
 }
 
 export interface CanvasEdge {
@@ -155,6 +159,7 @@ export interface CanvasEdge {
   toId: string;
   label?: string;
   routing?: 'curved' | 'orthogonal';
+  kind?: 'manual' | 'mindmap';
 }
 
 export interface CanvasViewport {
@@ -620,6 +625,7 @@ export type AppViewId =
   | 'page'
   | 'jarvis-agent'
   | 'context-compactor'
+  | 'guardrails'
   | 'active-project-readiness'
   | 'daily-notes'
   | 'typed-objects'
@@ -1065,6 +1071,10 @@ export interface GitHubRepoConnectorRecord {
   syncIssues: boolean;
   syncPullRequests: boolean;
   syncMarkdownDocs: boolean;
+  syncReleases: boolean;
+  mirrorToNotionPages: boolean;
+  autoSyncEnabled: boolean;
+  autoSyncIntervalMinutes: number;
   docsPath: string;
   webhookHint: string;
   lastSyncedAt: string | null;
@@ -1072,6 +1082,23 @@ export interface GitHubRepoConnectorRecord {
   lastSyncSummary: string;
   enabled: boolean;
   createdAt: string;
+  updatedAt: string;
+}
+
+export interface GitHubMirroredDocRecord {
+  id: string;
+  connectorId: string;
+  repoFullName: string;
+  branch: string;
+  filePath: string;
+  title: string;
+  docKind: 'markdown' | 'overview';
+  sha: string;
+  rawMarkdown: string;
+  formattedMarkdown: string;
+  htmlUrl: string;
+  agentDocId: string | null;
+  lastSyncedAt: string;
   updatedAt: string;
 }
 
@@ -2172,7 +2199,12 @@ export interface DelegationReceiptRecord {
     | 'thread_create'
     | 'thread_update'
     | 'clerk_retire_batch'
-    | 'page_compact';
+    | 'page_compact'
+    | 'guardrail_rule'
+    | 'guardrail_incident'
+    | 'resource_lock'
+    | 'github_connector'
+    | 'self_hosted_runner';
   targetId: string;
   beforeSnapshot: Record<string, unknown>;
   afterSnapshot: Record<string, unknown>;
@@ -2203,3 +2235,142 @@ export interface DelegationRunResponse {
   }>;
   modelUsed: string;
 }
+
+// ---------------------------------------------------------------------------
+// Universal Guardrails, Enforcement Rules, Drift Incidents, Locks & Gate Proofs
+// ---------------------------------------------------------------------------
+
+export type EnforcementRuleTypeId =
+  | 'wip_cap'
+  | 'require_lock'
+  | 'require_proof'
+  | 'optimistic_concurrency'
+  | 'require_fields'
+  | 'brief_invariant';
+
+export type EnforcementPlaneId = 'folio_mcp' | 'external_hook' | 'both' | 'brief_only';
+export type EnforcementSeverityId = 'block' | 'warn';
+export type GuardrailIncidentStatusId = 'open' | 'agreed' | 'enforced' | 'wont_fix';
+export type IncidentEnforcementModeId =
+  | 'unassigned'
+  | 'folio_mcp_gate'
+  | 'external_hook'
+  | 'brief_invariant';
+
+export interface EnforcementRuleRecord {
+  id: string;
+  projectId: string;
+  name: string;
+  description: string;
+  ruleType: EnforcementRuleTypeId;
+  enforcementPlane: EnforcementPlaneId;
+  targetActions: string[];
+  config: Record<string, unknown>;
+  severity: EnforcementSeverityId;
+  enabled: boolean;
+  createdBy: string;
+  hitCount: number;
+  blockCount: number;
+  lastEvaluatedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GuardrailIncidentRecord {
+  id: string;
+  code: string;
+  projectId: string;
+  title: string;
+  summary: string;
+  causedBy: string;
+  raisedBy: string;
+  evidence: string;
+  impact: string;
+  counterpartyResponse: string;
+  agreedRule: string;
+  enforcementMode: IncidentEnforcementModeId;
+  linkedRuleId: string | null;
+  linkedRuleName: string | null;
+  linkedRuleEnabled: boolean | null;
+  status: GuardrailIncidentStatusId;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ResourceLockRecord {
+  id: string;
+  projectId: string;
+  lockKey: string;
+  holderActor: string;
+  purpose: string;
+  leaseToken: string;
+  acquiredAt: string;
+  expiresAt: string;
+  updatedAt: string;
+  isExpired: boolean;
+  remainingSeconds: number;
+}
+
+export interface GateProofReceiptRecord {
+  id: string;
+  projectId: string;
+  proofKind: string;
+  subjectRef: string;
+  status: 'passed' | 'failed';
+  source: string;
+  summary: string;
+  metrics: Record<string, unknown>;
+  recordedBy: string;
+  createdAt: string;
+}
+
+export interface GateViolationRecord {
+  ruleId: string;
+  ruleName: string;
+  ruleType: EnforcementRuleTypeId;
+  severity: EnforcementSeverityId;
+  code: string;
+  message: string;
+  remediation: string;
+}
+
+export interface GateCheckResponse {
+  allowed: boolean;
+  statusCode: 200 | 409;
+  plane: 'folio_mcp' | 'external_hook';
+  projectId: string;
+  action: string;
+  actor: string;
+  checkedRuleIds: string[];
+  blockingViolations: GateViolationRecord[];
+  warnings: GateViolationRecord[];
+  activeInvariants: Array<{ ruleId: string; name: string; text: string }>;
+  evaluatedAt: string;
+}
+
+export interface GuardrailsOverviewResponse {
+  rules: EnforcementRuleRecord[];
+  incidents: GuardrailIncidentRecord[];
+  locks: ResourceLockRecord[];
+  proofs: GateProofReceiptRecord[];
+  boundedInvariants: {
+    invariants: Array<{ ruleId: string; name: string; text: string }>;
+    totalChars: number;
+    droppedCount: number;
+    maxInvariants: number;
+    maxChars: number;
+    markdownBlock: string;
+  };
+  stats: {
+    totalRules: number;
+    activeRules: number;
+    totalIncidents: number;
+    enforcedIncidents: number;
+    openOrAgreedIncidents: number;
+    activeLocks: number;
+    recentProofs: number;
+    totalBlocks: number;
+    totalEvaluations: number;
+  };
+}
+

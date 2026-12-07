@@ -1084,6 +1084,37 @@ export function buildJarvisFunctionDeclarations(forLiveApi = false): FunctionDec
       },
     },
     {
+      name: 'build_mind_map',
+      description:
+        'Converts an existing Folio page/database into an AFFiNE-style Edgeless Mind Map OR creates a brand-new Edgeless Mind Map page from a Markdown outline ($0 extra layout cost).',
+      ...nonBlocking,
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          pageId: {
+            type: Type.STRING,
+            description: 'Optional target pageId to convert into an Edgeless Mind Map.',
+          },
+          pageQuery: {
+            type: Type.STRING,
+            description: 'Optional page/project title query to convert (use "active" for the currently open page).',
+          },
+          title: {
+            type: Type.STRING,
+            description: 'Title when creating a brand-new Edgeless Mind Map page.',
+          },
+          outlineMarkdown: {
+            type: Type.STRING,
+            description: 'Optional Markdown outline (#/##/### headings, - bullets, - [ ] tasks) to compile into Mind Map branches.',
+          },
+          mindMapDirection: {
+            type: Type.STRING,
+            description: 'Either "LR" (horizontal branches, default) or "TB" (top-down hierarchy).',
+          },
+        },
+      },
+    },
+    {
       name: 'quick_capture',
       description:
         'Captures a quick note, todo, or link directly into Daily Inbox, Today Daily Note, or a project.',
@@ -2067,6 +2098,33 @@ export async function runJarvisTurn(
             toolResult = {
               ok: true,
               updatedPageId: valid.action.pageId || 'active',
+              queuedAction: valid.action,
+            };
+          } else {
+            toolResult = { ok: false, error: valid.error };
+          }
+        } else if (call.name === 'build_mind_map') {
+          const explicitId = typeof args.pageId === 'string' ? args.pageId.trim() : '';
+          const queryStr = typeof args.pageQuery === 'string' ? args.pageQuery.trim() : '';
+          const hasNewOutline =
+            typeof args.outlineMarkdown === 'string' && args.outlineMarkdown.trim().length > 0;
+          const resolvedPage =
+            entities.find((e) => e.id === explicitId) ??
+            (queryStr && queryStr.toLowerCase() !== 'active'
+              ? resolveWorkspaceTargetEntity(queryStr, entities)
+              : null) ??
+            (!hasNewOutline ? activePageDigest : null);
+          const valid = validateJarvisClientAction({
+            type: 'build_mind_map',
+            ...args,
+            pageId: resolvedPage?.id || explicitId || undefined,
+            pageQuery: queryStr || (resolvedPage ? undefined : 'active'),
+          });
+          if (valid.ok) {
+            clientActions.push(valid.action);
+            toolResult = {
+              ok: true,
+              targetPageId: valid.action.pageId || (hasNewOutline ? 'new_edgeless_page' : 'active'),
               queuedAction: valid.action,
             };
           } else {
