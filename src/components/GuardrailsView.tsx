@@ -29,6 +29,7 @@ import type {
   GuardrailIncidentStatusId,
   GuardrailsOverviewResponse,
 } from '../types/notion';
+import { MissionControlPanel } from './MissionControlPanel';
 
 interface GuardrailsViewProps {
   wsEventTick?: number;
@@ -36,13 +37,34 @@ interface GuardrailsViewProps {
   onOpenPermissions?: () => void;
 }
 
-type GuardrailsTab = 'rules' | 'incidents' | 'locks_proofs' | 'simulator_hooks';
+type GuardrailsTab = 'mission_control' | 'rules' | 'incidents' | 'locks_proofs' | 'simulator_hooks';
 type HookSnippetKind = 'bash_git' | 'python_deploy' | 'claude_hook';
 
 const RULE_TYPE_META: Record<
   EnforcementRuleTypeId,
   { label: string; shortLabel: string; hint: string; defaultPlane: EnforcementPlaneId; defaultActions: string }
 > = {
+  require_session_awareness: {
+    label: 'Turn-0 Session Awareness',
+    shortLabel: 'Turn-0 Gate',
+    hint: 'Require agents to hold a live Mission Control awareness lease matching the current Decision Ledger digest.',
+    defaultPlane: 'both',
+    defaultActions: 'append_markdown, create_handoff_thread, update_handoff_thread, git_push',
+  },
+  anti_monolith_drift: {
+    label: 'Anti-500KB Monolith Firewall',
+    shortLabel: 'Anti-Monolith',
+    hint: 'Block bloated local SESSION_HANDOFF.md / ROADMAP.md dumps and require sharding into SHA-256 Cold Archive.',
+    defaultPlane: 'both',
+    defaultActions: 'append_markdown, replace_page_markdown, write_local_doc, git_push',
+  },
+  recursive_handoff_contract: {
+    label: 'Recursive R&D Handoff Baton',
+    shortLabel: 'R&D Baton',
+    hint: 'Require explicit awaitingActor, [REPRODUCED]/[HYPOTHESIS] tags on blockers, and commit proof on VERIFIED closures.',
+    defaultPlane: 'folio_mcp',
+    defaultActions: 'create_handoff_thread, update_handoff_thread',
+  },
   wip_cap: {
     label: 'WIP Cap',
     shortLabel: 'WIP Cap',
@@ -141,6 +163,11 @@ interface RuleFormState {
   requiredFields: string;
   maxSummaryChars: string;
   invariantText: string;
+  requireCurrentDigest: boolean;
+  maxLiveStateChars: number;
+  hardMaxMarkdownChars: number;
+  requireEvidenceTagsOnDiagnostics: boolean;
+  requireProofOnVerified: boolean;
 }
 
 function defaultRuleForm(ruleType: EnforcementRuleTypeId = 'require_lock'): RuleFormState {
@@ -167,6 +194,11 @@ function defaultRuleForm(ruleType: EnforcementRuleTypeId = 'require_lock'): Rule
     requiredFields: 'summary, lastCommitSha',
     maxSummaryChars: '300',
     invariantText: '',
+    requireCurrentDigest: true,
+    maxLiveStateChars: 12000,
+    hardMaxMarkdownChars: 24000,
+    requireEvidenceTagsOnDiagnostics: true,
+    requireProofOnVerified: true,
   };
 }
 
@@ -197,6 +229,11 @@ function ruleToFormState(rule: EnforcementRuleRecord): RuleFormState {
     maxSummaryChars:
       typeof maxFieldLengths.summary === 'number' ? String(maxFieldLengths.summary) : '',
     invariantText: typeof cfg.invariantText === 'string' ? cfg.invariantText : '',
+    requireCurrentDigest: cfg.requireCurrentDigest !== false,
+    maxLiveStateChars: Number(cfg.maxLiveStateChars ?? 12000),
+    hardMaxMarkdownChars: Number(cfg.hardMaxMarkdownChars ?? 24000),
+    requireEvidenceTagsOnDiagnostics: cfg.requireEvidenceTagsOnDiagnostics !== false,
+    requireProofOnVerified: cfg.requireProofOnVerified !== false,
   };
 }
 
@@ -208,6 +245,23 @@ function buildConfigFromForm(form: RuleFormState): Record<string, unknown> {
       .filter(Boolean);
 
   switch (form.ruleType) {
+    case 'require_session_awareness':
+      return {
+        requireCurrentDigest: form.requireCurrentDigest,
+        maxAgeMinutes: Math.max(5, Number(form.maxAgeMinutes) || 240),
+      };
+    case 'anti_monolith_drift':
+      return {
+        maxLiveStateChars: Math.max(1500, Number(form.maxLiveStateChars) || 12000),
+        hardMaxMarkdownChars: Math.max(4000, Number(form.hardMaxMarkdownChars) || 24000),
+      };
+    case 'recursive_handoff_contract':
+      return {
+        requireExplicitAwaitingActor: true,
+        requireEvidenceTagsOnDiagnostics: form.requireEvidenceTagsOnDiagnostics,
+        requireProofOnVerified: form.requireProofOnVerified,
+        maxSummaryChars: Math.max(120, Number(form.maxSummaryChars) || 1200),
+      };
     case 'wip_cap':
       return {
         maxCount: Math.max(1, Number(form.maxCount) || 4),
@@ -252,7 +306,7 @@ export const GuardrailsView: React.FC<GuardrailsViewProps> = ({
 }) => {
   const [overview, setOverview] = useState<GuardrailsOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<GuardrailsTab>('rules');
+  const [activeTab, setActiveTab] = useState<GuardrailsTab>('mission_control');
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
@@ -921,10 +975,11 @@ if code != 200 or not data.get("allowed"):
         <nav
           role="tablist"
           aria-label="Guardrails sections"
-          className="mt-6 flex items-center gap-1 border-b border-black/[0.08] dark:border-white/[0.09]"
+          className="mt-6 flex items-center gap-1 overflow-x-auto border-b border-black/[0.08] dark:border-white/[0.09]"
         >
           {(
             [
+              { id: 'mission_control', label: 'Mission Control', count: null },
               { id: 'rules', label: 'Enforcement Rules', count: stats?.totalRules ?? 0 },
               { id: 'incidents', label: 'Drift Incidents', count: stats?.totalIncidents ?? 0 },
               {
@@ -943,7 +998,7 @@ if code != 200 or not data.get("allowed"):
                 type="button"
                 aria-selected={active}
                 onClick={() => setActiveTab(tab.id)}
-                className={`relative -mb-px inline-flex items-center gap-2 border-b-2 px-3.5 py-2.5 text-[13px] font-medium transition-colors ${
+                className={`relative -mb-px inline-flex items-center gap-2 border-b-2 px-3.5 py-2.5 text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 ${
                   active
                     ? 'border-[#1F1E1C] text-[#1F1E1C] dark:border-[#F5F4F0] dark:text-[#F5F4F0]'
                     : 'border-transparent text-[#787774] hover:text-[#2F2E2B] dark:text-[#9B9A96] dark:hover:text-[#EBEAE6]'
@@ -959,6 +1014,14 @@ if code != 200 or not data.get("allowed"):
             );
           })}
         </nav>
+
+        {/* TAB 0: SINGLE-BOARD FORCED AWARENESS MISSION CONTROL */}
+        {activeTab === 'mission_control' && (
+          <MissionControlPanel
+            wsEventTick={wsEventTick}
+            onDataChanged={() => void loadOverview()}
+          />
+        )}
 
         {/* TAB 1: ENFORCEMENT RULES */}
         {activeTab === 'rules' && (
@@ -2229,6 +2292,137 @@ if code != 200 or not data.get("allowed"):
                         placeholder="300"
                         className="mt-1 h-9 w-full rounded-lg border border-black/[0.12] bg-white px-3 font-mono dark:border-white/[0.14] dark:bg-[#1C1C1B]"
                       />
+                    </div>
+                  </>
+                )}
+
+                {ruleForm.ruleType === 'require_session_awareness' && (
+                  <>
+                    <div>
+                      <label htmlFor="cfg-awareness-ttl" className="block font-medium">
+                        Max Session Lease Age (Minutes)
+                      </label>
+                      <input
+                        id="cfg-awareness-ttl"
+                        type="number"
+                        min={5}
+                        max={1440}
+                        value={ruleForm.maxAgeMinutes}
+                        onChange={(e) =>
+                          setRuleForm((f) => ({
+                            ...f,
+                            maxAgeMinutes: Number(e.target.value) || 240,
+                          }))
+                        }
+                        className="mt-1 h-9 w-full rounded-lg border border-black/[0.12] bg-white px-3 font-mono dark:border-white/[0.14] dark:bg-[#1C1C1B]"
+                      />
+                    </div>
+                    <div className="flex items-end pb-2">
+                      <label className="inline-flex items-center gap-2 text-[12.5px]">
+                        <input
+                          type="checkbox"
+                          checked={ruleForm.requireCurrentDigest}
+                          onChange={(e) =>
+                            setRuleForm((f) => ({
+                              ...f,
+                              requireCurrentDigest: e.target.checked,
+                            }))
+                          }
+                        />
+                        <span>Rotate lease when Decision Ledger rulings change</span>
+                      </label>
+                    </div>
+                  </>
+                )}
+
+                {ruleForm.ruleType === 'anti_monolith_drift' && (
+                  <>
+                    <div>
+                      <label htmlFor="cfg-max-live-state" className="block font-medium">
+                        Max Live STATE Chars
+                      </label>
+                      <input
+                        id="cfg-max-live-state"
+                        type="number"
+                        min={1500}
+                        max={200000}
+                        value={ruleForm.maxLiveStateChars}
+                        onChange={(e) =>
+                          setRuleForm((f) => ({
+                            ...f,
+                            maxLiveStateChars: Number(e.target.value) || 12000,
+                          }))
+                        }
+                        className="mt-1 h-9 w-full rounded-lg border border-black/[0.12] bg-white px-3 font-mono dark:border-white/[0.14] dark:bg-[#1C1C1B]"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="cfg-hard-max-md" className="block font-medium">
+                        Hard Max Markdown Chars
+                      </label>
+                      <input
+                        id="cfg-hard-max-md"
+                        type="number"
+                        min={4000}
+                        max={500000}
+                        value={ruleForm.hardMaxMarkdownChars}
+                        onChange={(e) =>
+                          setRuleForm((f) => ({
+                            ...f,
+                            hardMaxMarkdownChars: Number(e.target.value) || 24000,
+                          }))
+                        }
+                        className="mt-1 h-9 w-full rounded-lg border border-black/[0.12] bg-white px-3 font-mono dark:border-white/[0.14] dark:bg-[#1C1C1B]"
+                      />
+                    </div>
+                  </>
+                )}
+
+                {ruleForm.ruleType === 'recursive_handoff_contract' && (
+                  <>
+                    <div>
+                      <label htmlFor="cfg-handoff-max-summary" className="block font-medium">
+                        Max Handoff Summary Chars
+                      </label>
+                      <input
+                        id="cfg-handoff-max-summary"
+                        type="number"
+                        min={120}
+                        max={5000}
+                        value={ruleForm.maxSummaryChars || '1200'}
+                        onChange={(e) =>
+                          setRuleForm((f) => ({ ...f, maxSummaryChars: e.target.value }))
+                        }
+                        className="mt-1 h-9 w-full rounded-lg border border-black/[0.12] bg-white px-3 font-mono dark:border-white/[0.14] dark:bg-[#1C1C1B]"
+                      />
+                    </div>
+                    <div className="space-y-1.5 pt-2">
+                      <label className="flex items-center gap-2 text-[12px]">
+                        <input
+                          type="checkbox"
+                          checked={ruleForm.requireEvidenceTagsOnDiagnostics}
+                          onChange={(e) =>
+                            setRuleForm((f) => ({
+                              ...f,
+                              requireEvidenceTagsOnDiagnostics: e.target.checked,
+                            }))
+                          }
+                        />
+                        <span>Require [REPRODUCED] or [HYPOTHESIS] on blockers</span>
+                      </label>
+                      <label className="flex items-center gap-2 text-[12px]">
+                        <input
+                          type="checkbox"
+                          checked={ruleForm.requireProofOnVerified}
+                          onChange={(e) =>
+                            setRuleForm((f) => ({
+                              ...f,
+                              requireProofOnVerified: e.target.checked,
+                            }))
+                          }
+                        />
+                        <span>Require commit SHA / proof on VERIFIED verdict</span>
+                      </label>
                     </div>
                   </>
                 )}

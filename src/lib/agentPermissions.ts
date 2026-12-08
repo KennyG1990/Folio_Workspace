@@ -464,6 +464,7 @@ export function getRequiredCapabilityForTool(
     case 'list_guardrail_incidents':
     case 'list_resource_locks':
     case 'get_active_invariants':
+    case 'get_mission_control_overview':
     case 'check_enforcement_gate':
     case 'test_enforcement_gate':
     case 'list_github_connectors':
@@ -474,8 +475,18 @@ export function getRequiredCapabilityForTool(
     case 'fetch_github_repo_live':
     case 'get_github_devops_digest':
     case 'compile_markdown_mind_map':
+    case 'triage_github_changes':
+    case 'run_repo_superfan_sweep':
       return 'pages:read';
 
+    case 'land_github_changeset':
+    case 'ingest_and_shard_monolith':
+      return 'pages:write';
+
+    case 'rollback_github_changeset':
+      return 'compactor:restore';
+
+    case 'bootstrap_agent_session':
     case 'acquire_resource_lock':
     case 'release_resource_lock':
     case 'log_guardrail_incident':
@@ -493,6 +504,7 @@ export function getRequiredCapabilityForTool(
     case 'manage_resource_lock':
     case 'upsert_github_connector':
     case 'upsert_self_hosted_runner':
+    case 'upsert_repo_superfan':
       return 'policy:write';
 
     // MCP / API Key Management

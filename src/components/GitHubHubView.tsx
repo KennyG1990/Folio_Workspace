@@ -52,6 +52,8 @@ import {
 } from '../lib/mindMapEngine';
 import type { SpatialBox } from '../types/notion';
 import { GitHubDevOpsView } from './GitHubDevOpsView';
+import { GitHubAgentScalePanel } from './GitHubAgentScalePanel';
+import type { IntentTriageDigest, IntentTriageVerdict } from '../lib/githubAgentScaleEngine';
 
 interface GitHubHubViewProps {
   pages: Record<string, NotionPage>;
@@ -66,7 +68,15 @@ interface GitHubHubViewProps {
   ) => void;
 }
 
-type HubTab = 'devops' | 'connectors' | 'docs' | 'actions' | 'prs' | 'releases' | 'secrets';
+type HubTab =
+  | 'devops'
+  | 'triage'
+  | 'connectors'
+  | 'docs'
+  | 'actions'
+  | 'prs'
+  | 'releases'
+  | 'secrets';
 
 /** Safe React Notion-style Markdown renderer (zero raw HTML injection). */
 function NotionMirroredMarkdown({ markdown }: { markdown: string }) {
@@ -673,6 +683,7 @@ export function GitHubHubView({
   const [items, setItems] = useState<GitHubTrackedItemRecord[]>([]);
   const [releases, setReleases] = useState<FolioReleaseRecord[]>([]);
   const [secrets, setSecrets] = useState<WorkspaceSecretRecord[]>([]);
+  const [triageDigest, setTriageDigest] = useState<IntentTriageDigest | null>(null);
 
   // Quick Token Connect state
   const [patInput, setPatInput] = useState('');
@@ -744,7 +755,7 @@ export function GitHubHubView({
 
   const loadAll = useCallback(async () => {
     try {
-      const [sRes, cRes, dRes, wRes, rRes, iRes, relRes, secRes] = await Promise.all([
+      const [sRes, cRes, dRes, wRes, rRes, iRes, relRes, secRes, trRes] = await Promise.all([
         fetch('/api/github/status'),
         fetch('/api/github/connectors'),
         fetch('/api/github/mirrored-docs'),
@@ -753,6 +764,7 @@ export function GitHubHubView({
         fetch('/api/github/items'),
         fetch('/api/github/releases'),
         fetch('/api/secrets'),
+        fetch('/api/github/triage'),
       ]);
 
       if (sRes.ok) {
@@ -813,6 +825,10 @@ export function GitHubHubView({
       if (secRes.ok) {
         const d = await secRes.json();
         setSecrets(d.secrets ?? []);
+      }
+      if (trRes.ok) {
+        const d = await trRes.json();
+        if (d.digest) setTriageDigest(d.digest);
       }
     } finally {
       setLoading(false);
@@ -1190,6 +1206,13 @@ export function GitHubHubView({
     [selectedItem]
   );
 
+  const selectedItemTriage = useMemo((): IntentTriageVerdict | null => {
+    if (!selectedItem || !triageDigest) return null;
+    return (
+      triageDigest.allTriagedItems.find((entry) => entry.id === selectedItem.id)?.triage ?? null
+    );
+  }, [selectedItem, triageDigest]);
+
   const filteredSecrets = useMemo(
     () => secrets.filter((s) => secretScopeFilter === 'all' || s.scope === secretScopeFilter),
     [secrets, secretScopeFilter]
@@ -1233,6 +1256,12 @@ export function GitHubHubView({
 
   const tabs: Array<{ id: HubTab; label: string; icon: React.ReactNode; count?: number }> = [
     { id: 'devops', label: 'Operations & Runners', icon: <Shield className="h-3.5 w-3.5" /> },
+    {
+      id: 'triage',
+      label: 'Intent Triage & Superfans',
+      icon: <Bot className="h-3.5 w-3.5" />,
+      count: triageDigest?.needsReviewItems.length,
+    },
     { id: 'connectors', label: 'GitHub Auto-Mirror & Setup', icon: <Link2 className="h-3.5 w-3.5" />, count: connectors.length },
     { id: 'docs', label: 'Mirrored Docs (Notion View)', icon: <BookOpen className="h-3.5 w-3.5" />, count: mirroredDocs.length },
     { id: 'prs', label: 'Issues & Pull Requests', icon: <GitPullRequest className="h-3.5 w-3.5" />, count: items.filter((i) => i.state === 'open').length },
@@ -1359,6 +1388,24 @@ export function GitHubHubView({
             {/* TAB 0: PHASE 1 & PHASE 2 DEVELOPMENT OPERATIONS & SELF-HOSTED RUNNERS */}
             {activeTab === 'devops' && (
               <GitHubDevOpsView onOpenAutoMirrorSetup={() => setActiveTab('connectors')} />
+            )}
+
+            {/* TAB 0B: ANTIQUE INTENT TRIAGE, SCION CHECKOUT-FREE CHANGESETS & REPO SUPERFANS */}
+            {activeTab === 'triage' && (
+              <GitHubAgentScalePanel
+                mirroredDocs={mirroredDocs}
+                displayName={displayName}
+                onRefreshParent={loadAll}
+                onInspectTrackedItem={(targetItemId) => {
+                  setItemKindFilter('all');
+                  setSelectedItemId(targetItemId);
+                  setActiveTab('prs');
+                }}
+                onApproveTrackedItem={async (targetItemId) => {
+                  await handleUpdateItem(targetItemId, { reviewState: 'approved' });
+                }}
+                onTriageDigestLoaded={setTriageDigest}
+              />
             )}
 
             {/* TAB 1: GITHUB OAUTH & REPOSITORY CONNECTORS */}
@@ -2372,6 +2419,14 @@ export function GitHubHubView({
                             <h3 className="mt-1 text-base font-bold text-[#37352F] dark:text-white">
                               {selectedItem.title}
                             </h3>
+                            {selectedItemTriage && (
+                              <p className="mt-1 text-xs text-[#5A5852] dark:text-[#B4B3AE]">
+                                <span className="font-semibold text-[#37352F] dark:text-[#E6E5E1]">
+                                  Intent Triage:
+                                </span>{' '}
+                                {selectedItemTriage.plainIntentSummary}
+                              </p>
+                            )}
                           </div>
 
                           <div className="flex flex-wrap items-center gap-1.5">
