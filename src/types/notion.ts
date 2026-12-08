@@ -2204,7 +2204,11 @@ export interface DelegationReceiptRecord {
     | 'guardrail_incident'
     | 'resource_lock'
     | 'github_connector'
-    | 'self_hosted_runner';
+    | 'self_hosted_runner'
+    | 'github_changeset'
+    | 'github_changeset_rollback'
+    | 'session_bootstrap'
+    | 'monolith_shard';
   targetId: string;
   beforeSnapshot: Record<string, unknown>;
   afterSnapshot: Record<string, unknown>;
@@ -2246,7 +2250,10 @@ export type EnforcementRuleTypeId =
   | 'require_proof'
   | 'optimistic_concurrency'
   | 'require_fields'
-  | 'brief_invariant';
+  | 'brief_invariant'
+  | 'require_session_awareness'
+  | 'anti_monolith_drift'
+  | 'recursive_handoff_contract';
 
 export type EnforcementPlaneId = 'folio_mcp' | 'external_hook' | 'both' | 'brief_only';
 export type EnforcementSeverityId = 'block' | 'warn';
@@ -2372,5 +2379,101 @@ export interface GuardrailsOverviewResponse {
     totalBlocks: number;
     totalEvaluations: number;
   };
+}
+
+// ---------------------------------------------------------------------------
+// Single-Board Forced Awareness Mission Control & Anti-500KB Monolith Firewall
+// ---------------------------------------------------------------------------
+
+export interface MissionControlDecisionEntry {
+  id: string;
+  ref: string;
+  decision: string;
+  area: string;
+  status: string;
+  blocksWork: boolean;
+  defaultInForce: string;
+  recommendation?: string;
+  humanAnswer?: string;
+  askedDate?: string;
+}
+
+export interface MissionControlAwarenessLease {
+  lockId: string;
+  actor: string;
+  projectId: string;
+  awarenessToken: string;
+  isCurrentDigest: boolean;
+  clientLabel: string;
+  acquiredAt: string;
+  expiresAt: string;
+  remainingSeconds: number;
+}
+
+export interface MonolithShardReceiptRecord {
+  archiveId: string;
+  pageId: string;
+  sourceTitle: string;
+  originalChars: number;
+  originalBytes: number;
+  shardedChars: number;
+  savedPercent: number;
+  sha256Hash: string;
+  verifiedIntegrity: boolean;
+  promotedThreadsCount: number;
+  extractedDecisionsCount: number;
+  createdAt: string;
+}
+
+export interface NotionVaultDiagnostics {
+  connected: boolean;
+  connectedCount: number;
+  workspaceName: string | null;
+  oauthConfigured: boolean;
+  tokenConfigured: boolean;
+  storedUndecryptableCount: number;
+  reconnectHint: string | null;
+}
+
+export interface MissionControlOverviewResponse {
+  projectId: string;
+  projectTitle: string;
+  availableProjects: Array<{ id: string; title: string }>;
+  packet: {
+    projectId: string;
+    projectTitle: string;
+    generatedAt: string;
+    awarenessToken: string;
+    governanceDigestHash: string;
+    charCount: number;
+    maxPacketChars: number;
+    estimatedTokens: number;
+    openBlockingDecisionsCount: number;
+    openDefaultInForceCount: number;
+    activeQueueCount: number;
+    unclosedFeedbackLoopsCount: number;
+    verbatimStateExcerpt: string;
+    openDecisions: MissionControlDecisionEntry[];
+    activeQueue: Array<{
+      id: string;
+      title: string;
+      kind: string;
+      priority: string;
+      status: string;
+      verdict: string;
+      fromAgent: string;
+      toAgent: string;
+      claimedBy: string | null;
+      awaitingActor: string;
+      lastCommitSha: string | null;
+      summary: string | null;
+      updatedAt: string;
+    }>;
+    markdownPacket: string;
+  };
+  activeAwarenessSessions: MissionControlAwarenessLease[];
+  recentShardReceipts: MonolithShardReceiptRecord[];
+  activeRecursiveRules: EnforcementRuleRecord[];
+  notionDiagnostics: NotionVaultDiagnostics;
 }
 

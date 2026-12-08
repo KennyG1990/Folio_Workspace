@@ -45,6 +45,12 @@ import {
   upsertGuardrailIncident,
 } from './src/server/guardrailService';
 import {
+  bootstrapAgentSessionAwareness,
+  getMissionControlOverview,
+  ingestAndShardMonolith,
+  syncNotionMissionControlBoards,
+} from './src/server/missionControlService';
+import {
   ensureDefaultAiRouteRules,
   getAiProviderStatuses,
   isSafeAiEndpointUrl,
@@ -85,6 +91,17 @@ import {
   updateGitHubBillingPolicy,
   upsertSelfHostedRunnerProfile,
 } from './src/server/githubDevOpsService';
+import {
+  dryRunCheckoutFreeChangeset,
+  getGitHubIntentTriageDigest,
+  landCheckoutFreeChangeset,
+  listChangesetReceipts,
+  listRepoSuperfans,
+  rollbackCheckoutFreeChangeset,
+  runSingleSuperfanSweep,
+  sweepAllRepoSuperfans,
+  upsertRepoSuperfan,
+} from './src/server/githubAgentScaleService';
 import {
   decryptSecretValue,
   encryptSecretValue,
@@ -4273,9 +4290,50 @@ async function bootstrapServer() {
       },
     },
     {
+      name: 'bootstrap_agent_session',
+      description:
+        'Turn-0 Forced Situational Awareness Bootstrap: returns the <5,800-char single-board Mission Control Packet (Contract, Verbatim ## STATE, Decision Ledger with Default-in-Force, Ranked Queue) and registers an active session_awareness:<actor> lease + GateProofReceipt with current awarenessToken (aw_<sha256_12>).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string', description: 'Project ID/slug (default: "x4_AiLive")' },
+          actor: { type: 'string', description: 'Agent identifier (e.g. "codex-swe", "claude-architect")' },
+          clientLabel: { type: 'string' },
+          ttlMinutes: { type: 'number', description: 'Awareness lease duration in minutes (default: 240)' },
+        },
+      },
+    },
+    {
+      name: 'get_mission_control_overview',
+      description:
+        'Read the live single-board Mission Control Packet, Decision Ledger (Default in Force), active awareness sessions, and sharded monolith receipts for a project.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string', description: 'Project ID/slug (default: "x4_AiLive")' },
+        },
+      },
+    },
+    {
+      name: 'ingest_and_shard_monolith',
+      description:
+        'Zero-Data-Loss Anti-500KB Monolith Auto-Sharder: archives 100% verbatim SESSION_HANDOFF.md / ROADMAP.md / worklog text in SHA-256 verified ColdArchiveSnapshot, extracts a <=1,500-char ## STATE header, promotes open tasks to Agent Board threads, and writes a <2,500-char canonical replacement page.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string', description: 'Project ID/slug (default: "x4_AiLive")' },
+          sourceTitle: { type: 'string', description: 'Monolith filename or title (e.g. "SESSION_HANDOFF.md")' },
+          targetPageId: { type: 'string', description: 'Optional target Folio page ID to replace with bounded digest' },
+          rawMarkdown: { type: 'string', description: 'Full verbatim markdown text to archive and shard' },
+          promoteThreads: { type: 'boolean', description: 'Promote extracted open tasks to Agent Board (default: true)' },
+        },
+        required: ['sourceTitle', 'rawMarkdown'],
+      },
+    },
+    {
       name: 'upsert_guardrail_rule',
       description:
-        'Create or update a deterministic Enforcement Rule (wip_cap, require_lock, require_proof, optimistic_concurrency, require_fields, brief_invariant). Requires policy:write. Emits a Change Receipt with 1-click Undo.',
+        'Create or update a deterministic Enforcement Rule (wip_cap, require_lock, require_proof, optimistic_concurrency, require_fields, brief_invariant, require_session_awareness, anti_monolith_drift, recursive_handoff_contract). Requires policy:write. Emits a Change Receipt with 1-click Undo.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -4285,7 +4343,17 @@ async function bootstrapServer() {
           description: { type: 'string' },
           ruleType: {
             type: 'string',
-            enum: ['wip_cap', 'require_lock', 'require_proof', 'optimistic_concurrency', 'require_fields', 'brief_invariant'],
+            enum: [
+              'wip_cap',
+              'require_lock',
+              'require_proof',
+              'optimistic_concurrency',
+              'require_fields',
+              'brief_invariant',
+              'require_session_awareness',
+              'anti_monolith_drift',
+              'recursive_handoff_contract',
+            ],
           },
           enforcementPlane: { type: 'string', enum: ['folio_mcp', 'external_hook', 'both', 'brief_only'] },
           targetActions: { type: 'array', items: { type: 'string' } },
@@ -6582,6 +6650,98 @@ async function bootstrapServer() {
           return;
         }
 
+        if (toolName === 'get_mission_control_overview') {
+          const projectId = typeof args.projectId === 'string' && args.projectId.trim() ? args.projectId.trim() : 'x4_AiLive';
+          const overview = await getMissionControlOverview(prisma, projectId);
+          await recordAudit(
+            auth.providerType,
+            'POST',
+            '/api/mcp',
+            200,
+            startMs,
+            `MCP get_mission_control_overview (${overview.projectId}) -> ${overview.packet.awarenessToken}`
+          );
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(overview, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'bootstrap_agent_session') {
+          const actor =
+            typeof args.actor === 'string' && args.actor.trim()
+              ? args.actor.trim()
+              : auth.clientName || auth.providerType;
+          const projectId =
+            typeof args.projectId === 'string' && args.projectId.trim()
+              ? args.projectId.trim()
+              : 'x4_AiLive';
+          const bootstrapped = await bootstrapAgentSessionAwareness(prisma, {
+            projectId,
+            actor,
+            clientLabel:
+              typeof args.clientLabel === 'string' ? args.clientLabel : auth.clientName || auth.providerType,
+            ttlMinutes: typeof args.ttlMinutes === 'number' ? args.ttlMinutes : 240,
+          });
+          await recordAudit(
+            auth.providerType,
+            'POST',
+            '/api/mcp',
+            200,
+            startMs,
+            `MCP bootstrap_agent_session (${actor} @ ${bootstrapped.packet.projectId}) -> ${bootstrapped.packet.awarenessToken}`
+          );
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(bootstrapped, null, 2) }] },
+          });
+          return;
+        }
+
+        if (toolName === 'ingest_and_shard_monolith') {
+          const shardedResult = await ingestAndShardMonolith(prisma, {
+            projectId: typeof args.projectId === 'string' ? args.projectId : 'x4_AiLive',
+            sourceTitle: String(args.sourceTitle || ''),
+            targetPageId: typeof args.targetPageId === 'string' ? args.targetPageId : null,
+            rawMarkdown: String(args.rawMarkdown || ''),
+            actor: auth.clientName || auth.providerType,
+            promoteThreads: args.promoteThreads !== false,
+          });
+          if (!shardedResult.ok) {
+            await recordAudit(
+              auth.providerType,
+              'POST',
+              '/api/mcp',
+              shardedResult.statusCode,
+              startMs,
+              `MCP ingest_and_shard_monolith rejected: ${shardedResult.error}`
+            );
+            res.status(shardedResult.statusCode).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32602, message: shardedResult.error },
+            });
+            return;
+          }
+          await recordAudit(
+            auth.providerType,
+            'POST',
+            '/api/mcp',
+            200,
+            startMs,
+            `MCP ingest_and_shard_monolith (${shardedResult.receipt.sourceTitle}) -> ${shardedResult.receipt.archiveId} (-${shardedResult.receipt.savedPercent}%)`
+          );
+          res.json({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(shardedResult, null, 2) }] },
+          });
+          return;
+        }
+
         if (toolName === 'list_resource_locks') {
           const locks = await listActiveResourceLocks(prisma, {
             projectId: typeof args.projectId === 'string' ? args.projectId : undefined,
@@ -7999,6 +8159,172 @@ async function bootstrapServer() {
   });
 
   // ---------------------------------------------------------------------------
+  // 9B-2. AGENT-SCALE GITHUB CONTROL PLANE: ANTIQUE INTENT TRIAGE,
+  //       SCION CHECKOUT-FREE CHANGESETS (CAS + SHA-256 VAULT) & REPO SUPERFANS
+  // ---------------------------------------------------------------------------
+  app.get('/api/github/triage', async (req, res) => {
+    const repo = req.query.repo ? String(req.query.repo) : undefined;
+    const includeClosed = req.query.includeClosed === 'true';
+    const [digest, receipts, superfans] = await Promise.all([
+      getGitHubIntentTriageDigest(prisma, { repo, includeClosed }),
+      listChangesetReceipts(prisma, { repo, limit: 30 }),
+      listRepoSuperfans(prisma),
+    ]);
+    res.json({ digest, receipts, superfans });
+  });
+
+  app.get('/api/github/changesets', async (req, res) => {
+    const repo = req.query.repo ? String(req.query.repo) : undefined;
+    const limit = req.query.limit ? Number(req.query.limit) : 30;
+    const receipts = await listChangesetReceipts(prisma, { repo, limit });
+    res.json({ receipts });
+  });
+
+  const changesetPayloadSchema = z.object({
+    repo: z.string().min(3).max(200),
+    branch: z.string().min(1).max(120).default('main'),
+    commitMessage: z.string().min(1).max(2000),
+    authorActor: z.string().max(120).optional(),
+    mode: z.enum(['auto', 'staged_local', 'live_github']).default('auto'),
+    idempotencyKey: z.string().max(140).optional(),
+    allowDestructiveShrink: z.boolean().default(false),
+    humanConfirmedDestructive: z.boolean().default(false),
+    superfanRepoLock: z.string().max(200).optional(),
+    files: z
+      .array(
+        z.object({
+          filePath: z.string().min(1).max(260),
+          content: z.string(),
+          expectedBaseSha: z.string().max(120).nullable().optional(),
+        })
+      )
+      .min(1)
+      .max(25),
+  });
+
+  app.post('/api/github/changesets/dry-run', async (req, res) => {
+    const parsed = changesetPayloadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        ok: false,
+        errorCode: 'INVALID_PAYLOAD',
+        error: 'Invalid changeset dry-run payload.',
+        details: parsed.error.flatten(),
+      });
+      return;
+    }
+    const result = await dryRunCheckoutFreeChangeset(prisma, parsed.data);
+    res.status(result.statusCode).json(result);
+  });
+
+  app.post('/api/github/changesets', adminLockGuard, async (req, res) => {
+    const startMs = Date.now();
+    const parsed = changesetPayloadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        ok: false,
+        errorCode: 'INVALID_PAYLOAD',
+        error: 'Invalid changeset payload.',
+        details: parsed.error.flatten(),
+      });
+      return;
+    }
+    const result = await landCheckoutFreeChangeset(prisma, parsed.data);
+    await recordAudit(
+      'github',
+      'POST',
+      '/api/github/changesets',
+      result.statusCode,
+      startMs,
+      result.ok && result.receipt
+        ? `Changeset ${result.receipt.resultCommitSha.slice(0, 8)} on ${result.receipt.repoFullName} (${result.receipt.riskTier})`
+        : `Blocked changeset (${result.errorCode || 'error'})`
+    );
+    res.status(result.statusCode).json(result);
+  });
+
+  app.post('/api/github/changesets/:id/rollback', adminLockGuard, async (req, res) => {
+    const startMs = Date.now();
+    const actorName =
+      typeof req.body?.actorName === 'string' && req.body.actorName.trim()
+        ? req.body.actorName.trim().slice(0, 120)
+        : 'workspace-user';
+    const forceOverrideNewerEdits = req.body?.forceOverrideNewerEdits === true;
+    const result = await rollbackCheckoutFreeChangeset(prisma, {
+      receiptId: req.params.id,
+      actorName,
+      forceOverrideNewerEdits,
+    });
+    await recordAudit(
+      'github',
+      'POST',
+      `/api/github/changesets/${req.params.id}/rollback`,
+      result.statusCode,
+      startMs,
+      result.ok
+        ? `Restored ${result.restoredFilesCount || 0} file(s) from SHA-256 pre-write vault`
+        : `Rollback blocked (${result.errorCode || 'error'})`
+    );
+    res.status(result.statusCode).json(result);
+  });
+
+  app.get('/api/github/superfans', async (_req, res) => {
+    const superfans = await listRepoSuperfans(prisma);
+    res.json({ superfans });
+  });
+
+  const upsertSuperfanSchema = z.object({
+    id: z.string().max(120).optional(),
+    name: z.string().min(2).max(120),
+    repo: z.string().min(3).max(200),
+    branch: z.string().min(1).max(120).default('main'),
+    focusArea: z
+      .enum(['doc_integrity_and_ci', 'release_gate', 'security_and_schema'])
+      .default('doc_integrity_and_ci'),
+    watchedPaths: z.array(z.string().max(200)).max(20).optional(),
+    invariants: z.array(z.string().max(300)).max(12).optional(),
+    autoCollapseRoutine: z.boolean().optional(),
+    escalateToChannelSlug: z.string().max(120).optional(),
+    enabled: z.boolean().optional(),
+  });
+
+  app.post('/api/github/superfans', adminLockGuard, async (req, res) => {
+    const parsed = upsertSuperfanSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid Superfan profile payload', details: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const superfan = await upsertRepoSuperfan(prisma, parsed.data);
+      await runSingleSuperfanSweep(prisma, { superfanIdOrSlug: superfan.id }).catch(() => null);
+      const superfans = await listRepoSuperfans(prisma);
+      res.status(201).json({
+        superfan: superfans.find((s) => s.id === superfan.id) ?? superfan,
+        superfans,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to save Superfan' });
+    }
+  });
+
+  app.post('/api/github/superfans/sweep-all', async (_req, res) => {
+    const result = await sweepAllRepoSuperfans(prisma);
+    res.json(result);
+  });
+
+  app.post('/api/github/superfans/:id/sweep', async (req, res) => {
+    const requestedRepo =
+      typeof req.body?.requestedRepo === 'string' ? req.body.requestedRepo : undefined;
+    const escalateCriticalToBoard = req.body?.escalateCriticalToBoard === true;
+    const result = await runSingleSuperfanSweep(prisma, {
+      superfanIdOrSlug: req.params.id,
+      requestedRepo,
+      escalateCriticalToBoard,
+    });
+    res.status(result.statusCode).json(result);
+  });
+
+  // ---------------------------------------------------------------------------
   // 9C. EXTERNAL DATABASE ROUTING (GOOGLE DRIVE, VPS, S3/R2, LOCAL SQLITE)
   // ---------------------------------------------------------------------------
   app.get('/api/storage/config', async (_req, res) => {
@@ -8865,6 +9191,107 @@ async function bootstrapServer() {
       `Gate check ${plane}:${action} -> ${result.allowed ? 'ALLOWED' : 'BLOCKED'}`
     );
     res.status(result.statusCode).json(result);
+  });
+
+  // ---------------------------------------------------------------------------
+  // 9D-3. SINGLE-BOARD FORCED AWARENESS MISSION CONTROL & ANTI-500KB MONOLITH SHARDER
+  // ---------------------------------------------------------------------------
+  app.get('/api/mission-control/overview', async (req, res) => {
+    const projectId =
+      typeof req.query.projectId === 'string' && req.query.projectId.trim()
+        ? req.query.projectId.trim()
+        : 'x4_AiLive';
+    const overview = await getMissionControlOverview(prisma, projectId);
+    res.json(overview);
+  });
+
+  app.post('/api/mission-control/bootstrap', async (req, res) => {
+    const startMs = Date.now();
+    const caller = await authorizeHookOrAdmin(req, res, ['board:write', 'policy:write', 'pages:write']);
+    if (!caller.authorized) return;
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const actor =
+      typeof body.actor === 'string' && body.actor.trim()
+        ? body.actor.trim()
+        : caller.actorName;
+    const projectId =
+      typeof body.projectId === 'string' && body.projectId.trim()
+        ? body.projectId.trim()
+        : 'x4_AiLive';
+    const bootstrapped = await bootstrapAgentSessionAwareness(prisma, {
+      projectId,
+      actor,
+      clientLabel:
+        typeof body.clientLabel === 'string' && body.clientLabel.trim()
+          ? body.clientLabel.trim()
+          : caller.isDirectHumanAdmin
+            ? 'Mission Control Dashboard'
+            : caller.actorName,
+      ttlMinutes: typeof body.ttlMinutes === 'number' ? body.ttlMinutes : 240,
+    });
+    await recordAudit(
+      actor,
+      'POST',
+      '/api/mission-control/bootstrap',
+      200,
+      startMs,
+      `Bootstrapped awareness session (${actor} @ ${bootstrapped.packet.projectId}) -> ${bootstrapped.packet.awarenessToken}`
+    );
+    res.json(bootstrapped);
+  });
+
+  app.post('/api/mission-control/shard-monolith', async (req, res) => {
+    const startMs = Date.now();
+    const caller = await authorizeHookOrAdmin(req, res, ['pages:write', 'board:write', 'policy:write']);
+    if (!caller.authorized) return;
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const result = await ingestAndShardMonolith(prisma, {
+      projectId: typeof body.projectId === 'string' ? body.projectId : 'x4_AiLive',
+      sourceTitle: String(body.sourceTitle || ''),
+      targetPageId: typeof body.targetPageId === 'string' ? body.targetPageId : null,
+      rawMarkdown: String(body.rawMarkdown || ''),
+      actor:
+        typeof body.actor === 'string' && body.actor.trim()
+          ? body.actor.trim()
+          : caller.actorName,
+      promoteThreads: body.promoteThreads !== false,
+    });
+    await recordAudit(
+      caller.actorName,
+      'POST',
+      '/api/mission-control/shard-monolith',
+      result.ok ? 201 : result.statusCode,
+      startMs,
+      result.ok
+        ? `Sharded monolith ${result.receipt.sourceTitle} -> ${result.receipt.archiveId} (-${result.receipt.savedPercent}%)`
+        : `Shard monolith rejected: ${result.error}`
+    );
+    if (!result.ok) {
+      res.status(result.statusCode).json({ error: result.error });
+      return;
+    }
+    res.status(201).json(result);
+  });
+
+  app.post('/api/mission-control/sync-notion-board', adminLockGuard, async (req, res) => {
+    const startMs = Date.now();
+    const body = (req.body || {}) as Record<string, unknown>;
+    const pageIds = Array.isArray(body.pageIds)
+      ? body.pageIds.map((p) => String(p || '').trim()).filter(Boolean)
+      : undefined;
+    const searchQuery = typeof body.searchQuery === 'string' ? body.searchQuery : undefined;
+    const syncRes = await syncNotionMissionControlBoards(prisma, { pageIds, searchQuery });
+    await recordAudit(
+      'notion_sync',
+      'POST',
+      '/api/mission-control/sync-notion-board',
+      syncRes.statusCode,
+      startMs,
+      syncRes.message
+    );
+    res.status(syncRes.statusCode).json(syncRes);
   });
 
   // Periodic background auto-compaction check (respects 30m active-edit cooldown and Keep Full immunity)

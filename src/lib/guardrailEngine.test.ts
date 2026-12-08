@@ -366,3 +366,192 @@ test('validateIncidentStatusTransition blocks marking enforced without an active
   });
   assert.equal(valid.ok, true);
 });
+
+test('require_session_awareness blocks unbootstrapped or stale-digest agents and allows bootstrapped agents (plus exempts bootstrap_agent_session)', () => {
+  const rule: EnforcementRuleSpec = {
+    id: 'rule_awareness',
+    projectId: 'x4_AiLive',
+    name: 'Forced Session Awareness',
+    description: 'Require turn-0 Mission Control bootstrap',
+    ruleType: 'require_session_awareness',
+    enforcementPlane: 'both',
+    targetActions: ['*'],
+    config: { maxAgeMinutes: 240, requireCurrentDigest: true },
+    severity: 'block',
+    enabled: true,
+  };
+
+  // 1. Bootstrap action itself is always exempt
+  const bootstrapExempt = evaluateEnforcementRules([rule], {
+    plane: 'folio_mcp',
+    projectId: 'x4_AiLive',
+    action: 'bootstrap_agent_session',
+    actor: 'codex-swe',
+    expectedAwarenessToken: 'aw_112233445566',
+    now: NOW,
+    activeLocks: [],
+    recentProofs: [],
+    activeThreads: [],
+  });
+  assert.equal(bootstrapExempt.allowed, true);
+
+  // 2. Unbootstrapped write is blocked with SESSION_AWARENESS_REQUIRED
+  const unbootstrapped = evaluateEnforcementRules([rule], {
+    plane: 'folio_mcp',
+    projectId: 'x4_AiLive',
+    action: 'append_page_markdown',
+    actor: 'codex-swe',
+    expectedAwarenessToken: 'aw_112233445566',
+    now: NOW,
+    activeLocks: [],
+    recentProofs: [],
+    activeThreads: [],
+  });
+  assert.equal(unbootstrapped.allowed, false);
+  assert.equal(unbootstrapped.blockingViolations[0].code, 'SESSION_AWARENESS_REQUIRED');
+
+  // 3. Stale lease token blocks when governance digest rotated
+  const staleLease = evaluateEnforcementRules([rule], {
+    plane: 'folio_mcp',
+    projectId: 'x4_AiLive',
+    action: 'append_page_markdown',
+    actor: 'codex-swe',
+    expectedAwarenessToken: 'aw_newdigest999',
+    now: NOW,
+    activeLocks: [
+      {
+        projectId: 'x4_AiLive',
+        lockKey: 'session_awareness:codex-swe',
+        holderActor: 'codex-swe',
+        purpose: 'Session bootstrap',
+        leaseToken: 'aw_112233445566',
+        expiresAt: '2026-11-28T22:00:00.000Z',
+      },
+    ],
+    recentProofs: [],
+    activeThreads: [],
+  });
+  assert.equal(staleLease.allowed, false);
+  assert.equal(staleLease.blockingViolations[0].code, 'SESSION_AWARENESS_REQUIRED');
+
+  // 4. Current awareness lease passes
+  const freshLease = evaluateEnforcementRules([rule], {
+    plane: 'folio_mcp',
+    projectId: 'x4_AiLive',
+    action: 'append_page_markdown',
+    actor: 'codex-swe',
+    expectedAwarenessToken: 'aw_112233445566',
+    now: NOW,
+    activeLocks: [
+      {
+        projectId: 'x4_AiLive',
+        lockKey: 'session_awareness:codex-swe',
+        holderActor: 'codex-swe',
+        purpose: 'Session bootstrap',
+        leaseToken: 'aw_112233445566',
+        expiresAt: '2026-11-28T22:00:00.000Z',
+      },
+    ],
+    recentProofs: [],
+    activeThreads: [],
+  });
+  assert.equal(freshLease.allowed, true);
+});
+
+test('anti_monolith_drift blocks monolithic SESSION_HANDOFF.md writes and exempts ingest_and_shard_monolith', () => {
+  const rule: EnforcementRuleSpec = {
+    id: 'rule_monolith',
+    projectId: 'global',
+    name: 'Anti-500KB Local Monolith Firewall',
+    description: 'Block monolithic handoff/roadmap dumps',
+    ruleType: 'anti_monolith_drift',
+    enforcementPlane: 'both',
+    targetActions: ['*'],
+    config: { maxLiveStateChars: 12000, hardMaxMarkdownChars: 48000 },
+    severity: 'block',
+    enabled: true,
+  };
+
+  const blocked = evaluateEnforcementRules([rule], {
+    plane: 'folio_mcp',
+    projectId: 'x4_AiLive',
+    action: 'append_page_markdown',
+    actor: 'claude-architect',
+    payload: {
+      title: 'SESSION_HANDOFF.md',
+      markdownPayload: 'x'.repeat(18_000),
+    },
+    now: NOW,
+    activeLocks: [],
+    recentProofs: [],
+    activeThreads: [],
+  });
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.blockingViolations[0].code, 'MONOLITH_DRIFT_BLOCKED');
+
+  const sharderAllowed = evaluateEnforcementRules([rule], {
+    plane: 'folio_mcp',
+    projectId: 'x4_AiLive',
+    action: 'ingest_and_shard_monolith',
+    actor: 'claude-architect',
+    payload: {
+      sourceTitle: 'SESSION_HANDOFF.md',
+      rawMarkdown: 'x'.repeat(200_000),
+    },
+    now: NOW,
+    activeLocks: [],
+    recentProofs: [],
+    activeThreads: [],
+  });
+  assert.equal(sharderAllowed.allowed, true);
+});
+
+test('recursive_handoff_contract enforces baton discipline on handoff actions without false-firing on non-handoff page writes', () => {
+  const rule: EnforcementRuleSpec = {
+    id: 'rule_handoff',
+    projectId: 'global',
+    name: 'Recursive Human-Free R&D Handoff Contract',
+    description: 'Require awaitingActor, evidence tags, and VERIFIED proof',
+    ruleType: 'recursive_handoff_contract',
+    enforcementPlane: 'folio_mcp',
+    targetActions: ['*'],
+    config: { maxSummaryChars: 1200 },
+    severity: 'block',
+    enabled: true,
+  };
+
+  // Non-handoff page write is not falsely blocked by wildcard targetActions
+  const pageWrite = evaluateEnforcementRules([rule], {
+    plane: 'folio_mcp',
+    projectId: 'x4_AiLive',
+    action: 'append_page_markdown',
+    actor: 'codex-swe',
+    payload: { pageId: 'page_1', markdownPayload: 'Short clean note.' },
+    now: NOW,
+    activeLocks: [],
+    recentProofs: [],
+    activeThreads: [],
+  });
+  assert.equal(pageWrite.allowed, true);
+
+  // Handoff missing awaitingActor & [REPRODUCED]/[HYPOTHESIS] is blocked
+  const badHandoff = evaluateEnforcementRules([rule], {
+    plane: 'folio_mcp',
+    projectId: 'x4_AiLive',
+    action: 'create_handoff_thread',
+    actor: 'codex-swe',
+    payload: {
+      kind: 'blocker',
+      status: 'blocked',
+      awaitingActor: 'any',
+      summary: 'Sync failed mysteriously',
+    },
+    now: NOW,
+    activeLocks: [],
+    recentProofs: [],
+    activeThreads: [],
+  });
+  assert.equal(badHandoff.allowed, false);
+  assert.equal(badHandoff.blockingViolations[0].code, 'RECURSIVE_HANDOFF_VIOLATION');
+});
+

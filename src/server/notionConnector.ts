@@ -46,6 +46,8 @@ export interface NotionConnectionStatus {
   ownerName: string | null;
   connectedAt: string | null;
   connections: NotionWorkspaceConnectionItem[];
+  storedUndecryptableCount?: number;
+  reconnectHint?: string | null;
 }
 
 interface ResolvedNotionWorkspaceAuth {
@@ -154,6 +156,28 @@ export function consumeNotionOAuthState(state: string): { redirectUri: string } 
  * Reads all stored Notion OAuth workspace connections (supporting 50+ workspaces
  * without overwriting earlier ones, plus seamless compatibility with legacy `notion_oauth`).
  */
+async function countUndecryptableNotionTokens(prisma: PrismaClient): Promise<number> {
+  const rows = await prisma.workspaceSecret.findMany({
+    where: {
+      OR: [
+        { name: TOKEN_SECRET_NAME },
+        { name: 'NOTION_API_TOKEN' },
+        { name: { startsWith: 'NOTION_API_TOKEN_' } },
+      ],
+    },
+  });
+  let failed = 0;
+  for (const row of rows) {
+    const plain = decryptSecretValue({
+      encryptedValue: row.encryptedValue,
+      iv: row.iv,
+      authTag: row.authTag,
+    });
+    if (!plain) failed += 1;
+  }
+  return failed;
+}
+
 async function listOAuthConnections(
   prisma: PrismaClient
 ): Promise<ResolvedNotionWorkspaceAuth[]> {
@@ -506,7 +530,11 @@ export async function getNotionConnectionStatus(
 ): Promise<NotionConnectionStatus> {
   const callbackUrl = getNotionCallbackUrl(req);
   const oauthConfigured = isNotionOAuthConfigured();
-  const { connections, tokenConfigured } = await resolveAllNotionConnections(prisma);
+  const [resolved, storedUndecryptableCount] = await Promise.all([
+    resolveAllNotionConnections(prisma),
+    countUndecryptableNotionTokens(prisma),
+  ]);
+  const { connections, tokenConfigured } = resolved;
 
   const publicConnections: NotionWorkspaceConnectionItem[] = connections.map((c) => ({
     workspaceId: c.workspaceId,
@@ -535,8 +563,15 @@ export async function getNotionConnectionStatus(
       ownerName: primary.ownerName,
       connectedAt: primary.connectedAt,
       connections: publicConnections,
+      storedUndecryptableCount,
+      reconnectHint: null,
     };
   }
+
+  const reconnectHint =
+    storedUndecryptableCount > 0
+      ? `Found ${storedUndecryptableCount} stored Notion token(s) encrypted under a prior vault key (.folio-vault.key rotated because FOLIO_SECRETS_KEY was not pinned in Secrets). Pin FOLIO_SECRETS_KEY in environment secrets and click Connect Notion once to re-seal.`
+      : null;
 
   return {
     connected: false,
@@ -550,6 +585,8 @@ export async function getNotionConnectionStatus(
     ownerName: null,
     connectedAt: null,
     connections: [],
+    storedUndecryptableCount,
+    reconnectHint,
   };
 }
 
@@ -1091,3 +1128,142 @@ export async function fetchFullNotionWorkspace(
   const batch = await fetchNotionWorkspacesBatch(prisma, options);
   return batch.snapshot;
 }
+
+function extractPlainRichText(arr: unknown): string {
+  if (!Array.isArray(arr)) return '';
+  return arr
+    .map((item) => {
+      if (item && typeof item === 'object' && 'plain_text' in item) {
+        return String((item as { plain_text?: unknown }).plain_text ?? '');
+      }
+      return '';
+    })
+    .join('');
+}
+
+function extractNotionPageTitle(page: NotionApiPage): string {
+  const props = page.properties;
+  if (props && typeof props === 'object') {
+    for (const val of Object.values(props)) {
+      if (val && typeof val === 'object' && (val as { type?: string }).type === 'title') {
+        const titleArr = (val as { title?: unknown }).title;
+        const text = extractPlainRichText(titleArr).trim();
+        if (text) return text;
+      }
+    }
+  }
+  return `Notion Page ${page.id.slice(0, 8)}`;
+}
+
+function renderNotionBlocksToMarkdown(blocks: NotionApiBlock[] | undefined, depth = 0): string {
+  if (!Array.isArray(blocks) || blocks.length === 0) return '';
+  const indent = '  '.repeat(Math.min(4, depth));
+  const lines: string[] = [];
+
+  for (const b of blocks) {
+    if (!b || typeof b !== 'object' || typeof b.type !== 'string') continue;
+    const payload = (b as Record<string, unknown>)[b.type] as Record<string, unknown> | undefined;
+    const text = payload ? extractPlainRichText(payload.rich_text).trim() : '';
+
+    if (b.type === 'heading_1') lines.push(`# ${text}`);
+    else if (b.type === 'heading_2') lines.push(`## ${text}`);
+    else if (b.type === 'heading_3') lines.push(`### ${text}`);
+    else if (b.type === 'bulleted_list_item') lines.push(`${indent}- ${text}`);
+    else if (b.type === 'numbered_list_item') lines.push(`${indent}1. ${text}`);
+    else if (b.type === 'to_do') {
+      const checked = Boolean(payload?.checked);
+      lines.push(`${indent}- [${checked ? 'x' : ' '}] ${text}`);
+    } else if (b.type === 'quote' || b.type === 'callout') {
+      if (text) lines.push(`> ${text}`);
+    } else if (b.type === 'code') {
+      const lang = typeof payload?.language === 'string' ? payload.language : '';
+      lines.push(`\`\`\`${lang}\n${text}\n\`\`\``);
+    } else if (b.type === 'divider') {
+      lines.push('---');
+    } else if (b.type === 'child_page') {
+      const childTitle = typeof payload?.title === 'string' ? payload.title : b.id;
+      lines.push(`${indent}- [Child Page] ${childTitle}`);
+    } else if (text) {
+      lines.push(`${indent}${text}`);
+    }
+
+    if (Array.isArray(b.children) && b.children.length > 0) {
+      const childMd = renderNotionBlocksToMarkdown(b.children, depth + 1);
+      if (childMd) lines.push(childMd);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Fetches specific Notion page UUIDs (and optional search query matches like "AiLive")
+ * and converts their block trees to clean Markdown for Mission Control sync.
+ */
+export async function fetchTargetedNotionPages(
+  prisma: PrismaClient,
+  options: { pageIds?: string[]; searchQuery?: string }
+): Promise<{ pages: Array<{ id: string; title: string; markdown: string }> }> {
+  const { connections } = await resolveAllNotionConnections(prisma);
+  if (connections.length === 0) {
+    return { pages: [] };
+  }
+
+  const stats: CrawlStats = { rateLimitRetries: 0, partialErrors: [] };
+  const candidateIds: string[] = [...(options.pageIds || [])];
+  const primaryConn = connections[0];
+
+  if (options.searchQuery && options.searchQuery.trim()) {
+    const searchRes = await notionFetchJson<{ results?: Array<{ object?: string; id?: string }> }>(
+      primaryConn.token,
+      '/v1/search',
+      {
+        method: 'POST',
+        body: {
+          query: options.searchQuery.trim(),
+          page_size: 8,
+          filter: { property: 'object', value: 'page' },
+        },
+      },
+      stats
+    );
+    if (searchRes.ok && Array.isArray(searchRes.data.results)) {
+      for (const hit of searchRes.data.results.slice(0, 4)) {
+        if (typeof hit.id === 'string' && !candidateIds.includes(hit.id)) {
+          candidateIds.push(hit.id);
+        }
+      }
+    }
+  }
+
+  const pages: Array<{ id: string; title: string; markdown: string }> = [];
+  const seen = new Set<string>();
+
+  for (const rawId of candidateIds.slice(0, 6)) {
+    const compact = compactUuid(rawId);
+    if (!compact || seen.has(compact)) continue;
+    seen.add(compact);
+
+    for (const conn of connections) {
+      const pgRes = await notionFetchJson<NotionApiPage>(
+        conn.token,
+        `/v1/pages/${encodeURIComponent(rawId)}`,
+        { method: 'GET' },
+        stats
+      );
+      if (!pgRes.ok || !pgRes.data) continue;
+      const title = extractNotionPageTitle(pgRes.data);
+      const blocks = await fetchBlockTreeRecursive(conn.token, pgRes.data.id, stats, 0, 3);
+      const bodyMd = renderNotionBlocksToMarkdown(blocks);
+      pages.push({
+        id: pgRes.data.id,
+        title,
+        markdown: `# ${title}\n\n${bodyMd}`.trim(),
+      });
+      break;
+    }
+  }
+
+  return { pages };
+}
+

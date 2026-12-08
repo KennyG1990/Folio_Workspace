@@ -39,6 +39,11 @@ import {
   upsertGuardrailIncident,
 } from './guardrailService';
 import {
+  bootstrapAgentSessionAwareness,
+  getMissionControlOverview,
+  ingestAndShardMonolith,
+} from './missionControlService';
+import {
   createLiveGitHubIssueOrComment,
   fetchLiveGitHubRepoData,
   getGitHubConnectionStatus,
@@ -57,6 +62,19 @@ import {
 } from './githubDevOpsService';
 import { encryptSecretValue } from './secretsVault';
 import { normalizeGitHubRepoInput } from '../lib/githubMirrorEngine';
+import {
+  classifyChangesetIntentAndRisk,
+} from '../lib/githubAgentScaleEngine';
+import {
+  dryRunCheckoutFreeChangeset,
+  getGitHubIntentTriageDigest,
+  landCheckoutFreeChangeset,
+  listRepoSuperfans,
+  rollbackCheckoutFreeChangeset,
+  runSingleSuperfanSweep,
+  sweepAllRepoSuperfans,
+  upsertRepoSuperfan,
+} from './githubAgentScaleService';
 import type {
   DelegationBlockedAction,
   DelegationReceiptRecord,
@@ -2201,6 +2219,87 @@ export async function executeDelegatedTool(
     };
   }
 
+  if (toolName === 'get_mission_control_overview') {
+    const projectId = typeof args.projectId === 'string' ? args.projectId : 'x4_AiLive';
+    const overview = await getMissionControlOverview(prisma, projectId);
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'policy:read',
+      summary: `Assembled Mission Control packet (${overview.packet.charCount} chars, token ${overview.packet.awarenessToken}) for ${overview.projectId}.`,
+      data: { overview },
+    };
+  }
+
+  if (toolName === 'bootstrap_agent_session') {
+    const targetActor = typeof args.actor === 'string' && args.actor.trim() ? args.actor.trim() : actor.name;
+    const projectId = typeof args.projectId === 'string' && args.projectId.trim() ? args.projectId.trim() : 'x4_AiLive';
+    const res = await bootstrapAgentSessionAwareness(prisma, {
+      projectId,
+      actor: targetActor,
+      clientLabel: typeof args.clientLabel === 'string' ? args.clientLabel : actor.providerType,
+      ttlMinutes: typeof args.ttlMinutes === 'number' ? args.ttlMinutes : 240,
+    });
+    const receipt = await createDelegationReceipt(prisma, {
+      actorId: actor.clientId,
+      actorName: actor.name,
+      toolName,
+      requiredScope: 'board:write',
+      summary: `Bootstrapped turn-0 Forced Awareness session for "${targetActor}" on ${res.packet.projectId} (${res.packet.awarenessToken})`,
+      targetType: 'session_bootstrap',
+      targetId: res.lease.id,
+      beforeSnapshot: { existed: false },
+      afterSnapshot: { lease: res.lease, awarenessToken: res.packet.awarenessToken },
+    });
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'board:write',
+      summary: receipt.summary,
+      data: { packet: res.packet, lease: res.lease, proof: res.proof },
+      receipt,
+    };
+  }
+
+  if (toolName === 'ingest_and_shard_monolith') {
+    const res = await ingestAndShardMonolith(prisma, {
+      projectId: typeof args.projectId === 'string' ? args.projectId : 'x4_AiLive',
+      sourceTitle: String(args.sourceTitle || ''),
+      targetPageId: typeof args.targetPageId === 'string' ? args.targetPageId : null,
+      rawMarkdown: String(args.rawMarkdown || ''),
+      actor: actor.name,
+      promoteThreads: args.promoteThreads !== false,
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        statusCode: res.statusCode,
+        requiredScope: 'pages:write',
+        summary: res.error,
+        error: res.error,
+      };
+    }
+    const receipt = await createDelegationReceipt(prisma, {
+      actorId: actor.clientId,
+      actorName: actor.name,
+      toolName,
+      requiredScope: 'pages:write',
+      summary: `Sharded "${res.receipt.sourceTitle}" (${res.receipt.originalChars.toLocaleString('en-US')} -> ${res.receipt.shardedChars.toLocaleString('en-US')} chars, -${res.receipt.savedPercent}%, SHA-256 Cold Archive ${res.receipt.archiveId})`,
+      targetType: 'monolith_shard',
+      targetId: res.receipt.archiveId,
+      beforeSnapshot: { sourceTitle: res.receipt.sourceTitle, originalChars: res.receipt.originalChars },
+      afterSnapshot: { receipt: res.receipt },
+    });
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'pages:write',
+      summary: receipt.summary,
+      data: { receipt: res.receipt, sharded: res.sharded, promotedThreadIds: res.promotedThreadIds },
+      receipt,
+    };
+  }
+
   if (toolName === 'upsert_guardrail_rule') {
     const res = await upsertEnforcementRule(prisma, {
       id: typeof args.id === 'string' ? args.id : undefined,
@@ -3034,6 +3133,338 @@ export async function executeDelegatedTool(
     };
   }
 
+  if (toolName === 'triage_github_changes') {
+    const inlineDiff = typeof args.diffText === 'string' ? args.diffText.trim() : '';
+    const inlineTitle = typeof args.title === 'string' ? args.title.trim() : '';
+    if (inlineDiff || inlineTitle) {
+      const verdict = classifyChangesetIntentAndRisk({
+        title: inlineTitle || 'Ad-hoc changeset diff triage',
+        kind: 'changeset',
+        diffText: inlineDiff || null,
+        touchedFiles: Array.isArray(args.touchedFiles) ? args.touchedFiles.map(String) : undefined,
+      });
+      return {
+        ok: true,
+        statusCode: 200,
+        requiredScope: 'pages:read',
+        summary: `Antique Intent Triage (${verdict.riskTier}): ${verdict.plainIntentSummary}`,
+        data: { mode: 'inline', verdict },
+      };
+    }
+
+    const repoFilter = typeof args.repo === 'string' ? args.repo.trim() : undefined;
+    const digest = await getGitHubIntentTriageDigest(prisma, {
+      repo: repoFilter,
+      includeClosed: args.includeClosed === true,
+    });
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'pages:read',
+      summary: `Triaged ${digest.totalCount} GitHub change(s) at $0.00 tokens: ${digest.criticalCount} critical, ${digest.executableLogicCount} logic, ${digest.docsArchitectureCount} docs, and ${digest.routineBookkeepingCount} routine bookkeeping item(s) collapsed (${digest.collapsedNoisePercent}% noise collapsed).`,
+      data: { mode: 'workspace_digest', digest },
+    };
+  }
+
+  if (toolName === 'land_github_changeset') {
+    const repoRaw = String(args.repo || '').trim();
+    const parsedRepo = normalizeGitHubRepoInput(repoRaw);
+    if (!parsedRepo) {
+      return {
+        ok: false,
+        statusCode: 400,
+        requiredScope: 'pages:write',
+        summary: 'Invalid GitHub repository format (expected owner/repo).',
+        error: 'Invalid GitHub repository format.',
+      };
+    }
+
+    const hasWildcardRepoAccess =
+      actor.isDirectHumanAdmin ||
+      actor.allowedPageIds.length === 0 ||
+      actor.allowedPageIds.includes('*');
+    if (!hasWildcardRepoAccess) {
+      const normalizedAllowed = actor.allowedPageIds.map((x) =>
+        x.trim().toLowerCase().replace(/^repo:/, '')
+      );
+      if (!normalizedAllowed.includes(parsedRepo.fullName.toLowerCase())) {
+        return {
+          ok: false,
+          statusCode: 403,
+          requiredScope: 'pages:write',
+          summary: `Blocked changeset write to '${parsedRepo.fullName}': outside caller allowedPageIds scope.`,
+          error: `Caller key is not permitted to write changesets to '${parsedRepo.fullName}'.`,
+        };
+      }
+    }
+
+    const filesArg = Array.isArray(args.files)
+      ? (args.files as Array<Record<string, unknown>>).map((f) => ({
+          filePath: String(f?.filePath || ''),
+          content: typeof f?.content === 'string' ? f.content : String(f?.content ?? ''),
+          expectedBaseSha:
+            f?.expectedBaseSha === undefined || f?.expectedBaseSha === null
+              ? null
+              : String(f.expectedBaseSha),
+        }))
+      : typeof args.filePath === 'string' && typeof args.content === 'string'
+        ? [
+            {
+              filePath: args.filePath,
+              content: args.content,
+              expectedBaseSha:
+                args.expectedBaseSha === undefined || args.expectedBaseSha === null
+                  ? null
+                  : String(args.expectedBaseSha),
+            },
+          ]
+        : [];
+
+    if (args.dryRun === true) {
+      const dry = await dryRunCheckoutFreeChangeset(prisma, {
+        repo: parsedRepo.fullName,
+        branch: typeof args.branch === 'string' ? args.branch : 'main',
+        commitMessage: String(args.commitMessage || ''),
+        authorActor: actor.name,
+        files: filesArg,
+        allowDestructiveShrink: args.allowDestructiveShrink === true,
+        humanConfirmedDestructive:
+          actor.isDirectHumanAdmin && args.humanConfirmedDestructive === true,
+        superfanRepoLock:
+          typeof args.superfanRepoLock === 'string' ? args.superfanRepoLock : undefined,
+      });
+      return {
+        ok: dry.ok,
+        statusCode: dry.statusCode,
+        requiredScope: 'pages:write',
+        summary: dry.ok
+          ? `Dry-run passed for ${parsedRepo.fullName} (${dry.triage?.riskTier}): ${dry.files?.length || 0} file(s) ready.`
+          : dry.errorMessage || 'Changeset dry-run blocked.',
+        ...(dry.ok ? {} : { error: dry.errorMessage }),
+        data: { ...dry },
+      };
+    }
+
+    const landed = await landCheckoutFreeChangeset(prisma, {
+      repo: parsedRepo.fullName,
+      branch: typeof args.branch === 'string' ? args.branch : 'main',
+      commitMessage: String(args.commitMessage || ''),
+      authorActor: actor.name,
+      mode:
+        args.mode === 'live_github' || args.mode === 'staged_local' ? args.mode : 'auto',
+      idempotencyKey:
+        typeof args.idempotencyKey === 'string' ? args.idempotencyKey : undefined,
+      files: filesArg,
+      allowDestructiveShrink: args.allowDestructiveShrink === true,
+      // Delegated non-admin keys can NEVER bypass humanConfirmedDestructive on doc wipes!
+      humanConfirmedDestructive:
+        actor.isDirectHumanAdmin && args.humanConfirmedDestructive === true,
+      superfanRepoLock:
+        typeof args.superfanRepoLock === 'string' ? args.superfanRepoLock : undefined,
+    });
+
+    if (!landed.ok || !landed.receipt) {
+      return {
+        ok: false,
+        statusCode: landed.statusCode,
+        requiredScope: 'pages:write',
+        summary: landed.errorMessage || 'Checkout-free changeset blocked.',
+        error: landed.errorMessage || 'Checkout-free changeset blocked.',
+        data: { errorCode: landed.errorCode },
+      };
+    }
+
+    const delegationReceipt = await createDelegationReceipt(prisma, {
+      actorId: actor.clientId,
+      actorName: actor.name,
+      toolName,
+      requiredScope: 'pages:write',
+      summary: `${landed.idempotentReplay ? 'Replayed idempotent' : 'Landed checkout-free'} changeset on ${landed.receipt.repoFullName}@${landed.receipt.branch} (${landed.receipt.resultCommitSha.slice(0, 8)} · ${landed.receipt.riskTier} · ${landed.receipt.beforeArchiveIds.length} SHA-256 backup(s)).`,
+      targetType: 'github_changeset',
+      targetId: landed.receipt.id,
+      beforeSnapshot: { beforeArchiveIds: landed.receipt.beforeArchiveIds },
+      afterSnapshot: { receipt: landed.receipt },
+    });
+
+    return {
+      ok: true,
+      statusCode: landed.statusCode,
+      requiredScope: 'pages:write',
+      summary: delegationReceipt.summary,
+      data: {
+        idempotentReplay: Boolean(landed.idempotentReplay),
+        changesetReceipt: landed.receipt,
+        triage: landed.triage,
+      },
+      receipt: delegationReceipt,
+    };
+  }
+
+  if (toolName === 'rollback_github_changeset') {
+    const receiptId = String(args.receiptId || '').trim();
+    const targetReceipt = receiptId
+      ? await prisma.gitHubChangesetReceipt.findUnique({ where: { id: receiptId } })
+      : null;
+    if (targetReceipt) {
+      const hasWildcardRepoAccess =
+        actor.isDirectHumanAdmin ||
+        actor.allowedPageIds.length === 0 ||
+        actor.allowedPageIds.includes('*');
+      if (!hasWildcardRepoAccess) {
+        const normalizedAllowed = actor.allowedPageIds.map((x) =>
+          x.trim().toLowerCase().replace(/^repo:/, '')
+        );
+        if (!normalizedAllowed.includes(targetReceipt.repoFullName.toLowerCase())) {
+          return {
+            ok: false,
+            statusCode: 403,
+            requiredScope: 'compactor:restore',
+            summary: `Blocked rollback on '${targetReceipt.repoFullName}': outside caller allowedPageIds scope.`,
+            error: `Caller key is not permitted to roll back changesets on '${targetReceipt.repoFullName}'.`,
+          };
+        }
+      }
+    }
+
+    const rolled = await rollbackCheckoutFreeChangeset(prisma, {
+      receiptId,
+      actorName: actor.name,
+      forceOverrideNewerEdits:
+        actor.isDirectHumanAdmin && args.forceOverrideNewerEdits === true,
+    });
+    if (!rolled.ok) {
+      return {
+        ok: false,
+        statusCode: rolled.statusCode,
+        requiredScope: 'compactor:restore',
+        summary: rolled.errorMessage || 'Changeset rollback blocked.',
+        error: rolled.errorMessage || 'Changeset rollback blocked.',
+        data: { errorCode: rolled.errorCode },
+      };
+    }
+
+    const delegationReceipt = await createDelegationReceipt(prisma, {
+      actorId: actor.clientId,
+      actorName: actor.name,
+      toolName,
+      requiredScope: 'compactor:restore',
+      summary: `Restored ${rolled.restoredFilesCount || 0} file(s) from SHA-256 verified pre-write vault for changeset '${receiptId}'.`,
+      targetType: 'github_changeset_rollback',
+      targetId: receiptId,
+      beforeSnapshot: { receiptId },
+      afterSnapshot: { rollbackReceipt: rolled.rollbackReceipt },
+    });
+
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'compactor:restore',
+      summary: delegationReceipt.summary,
+      data: { ...rolled },
+      receipt: delegationReceipt,
+    };
+  }
+
+  if (toolName === 'run_repo_superfan_sweep') {
+    const superfanIdOrSlug =
+      typeof args.superfanIdOrSlug === 'string' ? args.superfanIdOrSlug.trim() : '';
+    const requestedRepo =
+      typeof args.requestedRepo === 'string' ? args.requestedRepo.trim() : undefined;
+
+    if (!superfanIdOrSlug || superfanIdOrSlug === 'all') {
+      const all = await sweepAllRepoSuperfans(prisma);
+      return {
+        ok: true,
+        statusCode: 200,
+        requiredScope: 'pages:read',
+        summary: `Completed deterministic $0.00-token sweep across ${all.sweptCount} Repo-Scoped Superfan watcher(s).`,
+        data: { ...all },
+      };
+    }
+
+    const single = await runSingleSuperfanSweep(prisma, {
+      superfanIdOrSlug,
+      requestedRepo,
+      escalateCriticalToBoard: args.escalateCriticalToBoard === true,
+    });
+
+    if (!single.ok) {
+      return {
+        ok: false,
+        statusCode: single.statusCode,
+        requiredScope: 'pages:read',
+        summary: single.errorMessage || 'Superfan sweep blocked.',
+        error: single.errorMessage || 'Superfan sweep blocked.',
+        data: { errorCode: single.errorCode },
+      };
+    }
+
+    return {
+      ok: true,
+      statusCode: 200,
+      requiredScope: 'pages:read',
+      summary: single.verdict?.summaryLine || 'Superfan sweep completed.',
+      data: { ...single },
+    };
+  }
+
+  if (toolName === 'upsert_repo_superfan') {
+    const parsedTargetRepo = normalizeGitHubRepoInput(String(args.repo || ''));
+    const hasWildcardRepoAccess =
+      actor.isDirectHumanAdmin ||
+      actor.allowedPageIds.length === 0 ||
+      actor.allowedPageIds.includes('*');
+    if (parsedTargetRepo && !hasWildcardRepoAccess) {
+      const normalizedAllowed = actor.allowedPageIds.map((x) =>
+        x.trim().toLowerCase().replace(/^repo:/, '')
+      );
+      if (!normalizedAllowed.includes(parsedTargetRepo.fullName.toLowerCase())) {
+        return {
+          ok: false,
+          statusCode: 403,
+          requiredScope: 'policy:write',
+          summary: `Blocked Superfan upsert on '${parsedTargetRepo.fullName}': outside caller allowedPageIds scope.`,
+          error: `Caller key is not permitted to configure Superfans for '${parsedTargetRepo.fullName}'.`,
+        };
+      }
+    }
+    try {
+      const saved = await upsertRepoSuperfan(prisma, {
+        id: typeof args.id === 'string' && args.id.trim() ? args.id.trim() : undefined,
+        name: String(args.name || ''),
+        repo: String(args.repo || ''),
+        branch: typeof args.branch === 'string' ? args.branch : undefined,
+        focusArea: typeof args.focusArea === 'string' ? args.focusArea : undefined,
+        watchedPaths: Array.isArray(args.watchedPaths)
+          ? args.watchedPaths.map(String)
+          : undefined,
+        invariants: Array.isArray(args.invariants)
+          ? args.invariants.map(String)
+          : undefined,
+        autoCollapseRoutine:
+          typeof args.autoCollapseRoutine === 'boolean' ? args.autoCollapseRoutine : undefined,
+        enabled: typeof args.enabled === 'boolean' ? args.enabled : undefined,
+      });
+
+      const all = await listRepoSuperfans(prisma);
+      return {
+        ok: true,
+        statusCode: 201,
+        requiredScope: 'policy:write',
+        summary: `Configured Repo-Scoped Superfan '${saved.name}' strictly locked to ${saved.repoFullName}.`,
+        data: { superfan: saved, totalSuperfans: all.length },
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        statusCode: 400,
+        requiredScope: 'policy:write',
+        summary: err instanceof Error ? err.message : 'Unable to save Superfan profile.',
+        error: err instanceof Error ? err.message : 'Unable to save Superfan profile.',
+      };
+    }
+  }
+
   return {
     ok: false,
     statusCode: 404,
@@ -3329,7 +3760,7 @@ const DELEGATION_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
         ruleType: {
           type: Type.STRING,
           description:
-            'wip_cap | require_lock | require_proof | optimistic_concurrency | require_fields | brief_invariant',
+            'wip_cap | require_lock | require_proof | optimistic_concurrency | require_fields | brief_invariant | require_session_awareness | anti_monolith_drift | recursive_handoff_contract',
         },
         enforcementPlane: {
           type: Type.STRING,
@@ -3578,6 +4009,85 @@ const DELEGATION_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
         title: { type: Type.STRING, description: 'Optional root Mind Map title' },
         direction: { type: Type.STRING, description: 'LR (horizontal) or TB (top-down)' },
       },
+    },
+  },
+  {
+    name: 'triage_github_changes',
+    description:
+      'Run deterministic $0.00-token Antique-style Intent & Risk Triage across open GitHub PRs/issues/changesets (or an inline unified diff), separating collapsible routine bookkeeping from executable logic and critical surfaces.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        repo: { type: Type.STRING, description: 'Optional repository filter (e.g. Deckwright or X4_Forge)' },
+        includeClosed: { type: Type.BOOLEAN },
+        title: { type: Type.STRING, description: 'Optional inline PR/commit title when triaging an ad-hoc diff' },
+        diffText: { type: Type.STRING, description: 'Optional inline unified diff text to classify' },
+        touchedFiles: { type: Type.ARRAY, items: { type: Type.STRING } },
+      },
+    },
+  },
+  {
+    name: 'land_github_changeset',
+    description:
+      'Land a Scion-style checkout-free changeset (without cloning .git) protected by CAS expectedBaseSha, path/secret firewall, anti-truncation Doc-Wipe Guard, and atomic SHA-256 pre-write verbatim backup.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        repo: { type: Type.STRING, description: 'Target GitHub repository as owner/repo' },
+        branch: { type: Type.STRING, description: 'Target branch (default main)' },
+        commitMessage: { type: Type.STRING, description: 'Clear commit intent message' },
+        filePath: { type: Type.STRING, description: 'Single-file shortcut path (e.g. README.md)' },
+        content: { type: Type.STRING, description: 'Single-file full UTF-8 content' },
+        expectedBaseSha: { type: Type.STRING, description: 'Required CAS base SHA for existing files, or CREATE_ONLY for new files' },
+        idempotencyKey: { type: Type.STRING, description: 'Optional idempotency key for safe retries' },
+        dryRun: { type: Type.BOOLEAN, description: 'Validate CAS, Doc-Wipe Guard, and risk tier without writing' },
+        mode: { type: Type.STRING, description: 'auto | staged_local | live_github' },
+      },
+      required: ['repo', 'commitMessage'],
+    },
+  },
+  {
+    name: 'rollback_github_changeset',
+    description:
+      'Atomically roll back a landed checkout-free changeset by restoring its SHA-256-verified pre-write verbatim snapshot.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        receiptId: { type: Type.STRING, description: 'GitHubChangesetReceipt id to restore' },
+      },
+      required: ['receiptId'],
+    },
+  },
+  {
+    name: 'run_repo_superfan_sweep',
+    description:
+      'Run a deterministic $0.00-token health & doc-integrity sweep for one Repo-Scoped Superfan watcher (strictly locked to its repository) or "all".',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        superfanIdOrSlug: { type: Type.STRING, description: 'Superfan id, slug, repo name, or "all"' },
+        requestedRepo: { type: Type.STRING, description: 'Optional repo assertion (fails with 403 if outside Superfan scope)' },
+        escalateCriticalToBoard: { type: Type.BOOLEAN },
+      },
+    },
+  },
+  {
+    name: 'upsert_repo_superfan',
+    description:
+      'Create or update a Repo-Scoped Superfan watcher locked to a single GitHub repository.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        id: { type: Type.STRING },
+        name: { type: Type.STRING },
+        repo: { type: Type.STRING, description: 'Repository owner/repo this Superfan is strictly locked to' },
+        branch: { type: Type.STRING },
+        focusArea: { type: Type.STRING, description: 'doc_integrity_and_ci | release_gate | security_and_schema' },
+        watchedPaths: { type: Type.ARRAY, items: { type: Type.STRING } },
+        invariants: { type: Type.ARRAY, items: { type: Type.STRING } },
+        enabled: { type: Type.BOOLEAN },
+      },
+      required: ['name', 'repo'],
     },
   },
 ];

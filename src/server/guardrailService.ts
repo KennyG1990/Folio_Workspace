@@ -25,6 +25,10 @@ import type {
   GuardrailsOverviewResponse,
   ResourceLockRecord,
 } from '../types/notion';
+import {
+  compileLiveProjectMissionControlPacket,
+  ensureRecursiveMissionControlSeed,
+} from './missionControlService';
 
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -263,7 +267,10 @@ export async function upsertEnforcementRule(
   const defaultPlane: EnforcementPlane =
     ruleType === 'brief_invariant'
       ? 'brief_only'
-      : ruleType === 'require_lock' || ruleType === 'require_proof'
+      : ruleType === 'require_lock' ||
+          ruleType === 'require_proof' ||
+          ruleType === 'require_session_awareness' ||
+          ruleType === 'anti_monolith_drift'
         ? 'both'
         : 'folio_mcp';
   const rawPlane = String(input.enforcementPlane ?? existing?.enforcementPlane ?? defaultPlane).trim();
@@ -896,6 +903,8 @@ export async function evaluateLiveGate(
     recordMetrics?: boolean;
   }
 ): Promise<GateCheckResponse> {
+  await ensureRecursiveMissionControlSeed(prisma);
+
   const now = new Date();
   const projectId = normalizeProjectId(input.projectId ?? 'global');
   const action = String(input.action || '').trim();
@@ -937,6 +946,7 @@ export async function evaluateLiveGate(
     lockKey: l.lockKey,
     holderActor: l.holderActor,
     purpose: l.purpose,
+    leaseToken: l.leaseToken,
     expiresAt: l.expiresAt.toISOString(),
   }));
   const recentProofs: ProofSnapshot[] = proofRows.map((p) => ({
@@ -975,12 +985,20 @@ export async function evaluateLiveGate(
   const activeThreads = threadRows.map(mapThread);
   const targetThread = targetThreadRow ? mapThread(targetThreadRow) : null;
 
+  const hasSessionAwarenessRule = ruleSpecs.some(
+    (r) => r.enabled && r.ruleType === 'require_session_awareness'
+  );
+  const liveMissionPacket = hasSessionAwarenessRule
+    ? await compileLiveProjectMissionControlPacket(prisma, projectId)
+    : null;
+
   const evalResult = evaluateEnforcementRules(ruleSpecs, {
     plane: input.plane,
     projectId,
     action,
     actor,
     subjectRef: input.subjectRef ?? null,
+    expectedAwarenessToken: liveMissionPacket?.awarenessToken ?? null,
     payload,
     now,
     activeLocks,
@@ -988,6 +1006,15 @@ export async function evaluateLiveGate(
     activeThreads,
     targetThread,
   });
+
+  // Zero-prompt turn-0 forced awareness: embed the <5.8 KB single-board Mission Control packet directly inside any SESSION_AWARENESS_REQUIRED violation
+  if (liveMissionPacket && evalResult.blockingViolations.length > 0) {
+    for (const v of evalResult.blockingViolations) {
+      if (v.code === 'SESSION_AWARENESS_REQUIRED') {
+        v.remediation = `${v.remediation}\n\n${liveMissionPacket.markdownPacket}`;
+      }
+    }
+  }
 
   if (input.recordMetrics !== false && evalResult.checkedRuleIds.length > 0) {
     const blockedRuleIds = new Set(evalResult.blockingViolations.map((v) => v.ruleId));
@@ -1043,6 +1070,8 @@ export async function getCompiledBriefInvariants(
 export async function getGuardrailsOverview(
   prisma: PrismaClient
 ): Promise<GuardrailsOverviewResponse> {
+  await ensureRecursiveMissionControlSeed(prisma);
+
   const [rules, incidents, locks, proofs] = await Promise.all([
     listEnforcementRules(prisma),
     listGuardrailIncidents(prisma),

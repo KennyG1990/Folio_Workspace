@@ -10,6 +10,13 @@
  * 6 universal rule primitives for any project or globally.
  */
 
+import {
+  SESSION_AWARENESS_PROOF_KIND,
+  buildSessionAwarenessLockKey,
+  evaluateMonolithDriftFirewall,
+  evaluateRecursiveHandoffContract,
+} from './recursiveWorkflowEngine';
+
 export const ENFORCEMENT_RULE_TYPES = [
   'wip_cap',
   'require_lock',
@@ -17,6 +24,9 @@ export const ENFORCEMENT_RULE_TYPES = [
   'optimistic_concurrency',
   'require_fields',
   'brief_invariant',
+  'require_session_awareness',
+  'anti_monolith_drift',
+  'recursive_handoff_contract',
 ] as const;
 
 export type EnforcementRuleType = (typeof ENFORCEMENT_RULE_TYPES)[number];
@@ -48,6 +58,7 @@ export interface LockSnapshot {
   lockKey: string;
   holderActor: string;
   purpose: string;
+  leaseToken?: string;
   expiresAt: string; // ISO
 }
 
@@ -80,6 +91,7 @@ export interface GateCheckContext {
   action: string; // MCP tool name or external hook action name (e.g. 'deploy', 'git_push')
   actor: string;
   subjectRef?: string | null; // commit SHA, thread ID, release tag, etc.
+  expectedAwarenessToken?: string | null; // current aw_<sha256_12> digest for require_session_awareness
   payload?: Record<string, unknown>;
   now?: Date;
   activeLocks: LockSnapshot[];
@@ -385,6 +397,216 @@ export function evaluateEnforcementRules(
           message: `Contract check failed on '${ctx.action}': ${parts.join('; ')}.`,
           remediation: `Provide valid values matching rule '${rule.name}' and retry.`,
         };
+      }
+    } else if (rule.ruleType === 'require_session_awareness') {
+      const cleanAction = ctx.action.trim().toLowerCase();
+      const exemptActions = new Set([
+        'bootstrap_agent_session',
+        'get_project_resume_brief',
+        'get_active_invariants',
+        'check_enforcement_gate',
+        'list_guardrails',
+        'get_mission_control_overview',
+      ]);
+
+      if (!exemptActions.has(cleanAction)) {
+        const maxAgeMinutes = Math.max(1, Number(rule.config.maxAgeMinutes ?? 240));
+        const requireCurrentDigest = rule.config.requireCurrentDigest !== false;
+        const expectedToken =
+          typeof ctx.expectedAwarenessToken === 'string' ? ctx.expectedAwarenessToken.trim() : '';
+        const awarenessLockKey = buildSessionAwarenessLockKey(ctx.actor).toLowerCase();
+        const actorLower = ctx.actor.trim().toLowerCase();
+
+        const activeAwarenessLock = ctx.activeLocks.find(
+          (l) =>
+            l.lockKey.toLowerCase() === awarenessLockKey &&
+            matchesProject(l.projectId, ctx.projectId) &&
+            new Date(l.expiresAt).getTime() > nowMs
+        );
+
+        const recentBootstrapProof = ctx.recentProofs.find((p) => {
+          if (p.status !== 'passed') return false;
+          if (p.proofKind.toLowerCase() !== SESSION_AWARENESS_PROOF_KIND) return false;
+          if (!matchesProject(p.projectId, ctx.projectId)) return false;
+          const ageMin = (nowMs - new Date(p.createdAt).getTime()) / 60000;
+          if (ageMin > maxAgeMinutes) return false;
+          return (
+            p.source.trim().toLowerCase() === actorLower ||
+            p.summary.toLowerCase().includes(actorLower)
+          );
+        });
+
+        // Also accept explicit payload.awarenessToken when an external CLI hook passes it directly
+        const inlineToken =
+          typeof payload.awarenessToken === 'string' ? payload.awarenessToken.trim() : '';
+
+        const heldToken =
+          inlineToken ||
+          (activeAwarenessLock?.leaseToken ? activeAwarenessLock.leaseToken.trim() : '') ||
+          (recentBootstrapProof?.subjectRef ? recentBootstrapProof.subjectRef.trim() : '');
+
+        const hasValidSession = Boolean(activeAwarenessLock || recentBootstrapProof || inlineToken);
+
+        if (!hasValidSession) {
+          violation = {
+            ruleId: rule.id,
+            ruleName: rule.name,
+            ruleType: rule.ruleType,
+            severity: rule.severity,
+            code: 'SESSION_AWARENESS_REQUIRED',
+            message: `Agent '${ctx.actor}' has not bootstrapped session situational awareness for '${ctx.projectId}' within the last ${maxAgeMinutes} minutes.`,
+            remediation: `Call MCP tool 'bootstrap_agent_session' (or POST /api/mission-control/bootstrap) with actor='${ctx.actor}' and projectId='${ctx.projectId}' before mutating state.`,
+          };
+        } else if (
+          requireCurrentDigest &&
+          expectedToken &&
+          heldToken &&
+          heldToken !== expectedToken
+        ) {
+          violation = {
+            ruleId: rule.id,
+            ruleName: rule.name,
+            ruleType: rule.ruleType,
+            severity: rule.severity,
+            code: 'SESSION_AWARENESS_REQUIRED',
+            message: `Session awareness token for '${ctx.actor}' is stale (held '${heldToken}', current '${expectedToken}'): blocking decisions or invariants changed.`,
+            remediation: `Re-run 'bootstrap_agent_session' (or POST /api/mission-control/bootstrap) for '${ctx.projectId}' to acknowledge the updated Mission Control packet (${expectedToken}).`,
+          };
+        }
+      }
+    } else if (rule.ruleType === 'anti_monolith_drift') {
+      const cleanAction = ctx.action.trim().toLowerCase();
+      const exemptShardActions = new Set([
+        'ingest_and_shard_monolith',
+        'shard_monolith',
+        'restore_cold_archive',
+      ]);
+
+      if (!exemptShardActions.has(cleanAction)) {
+        const maxLiveStateChars = Number(rule.config.maxLiveStateChars ?? 12_000);
+        const hardMaxMarkdownChars = Number(rule.config.hardMaxMarkdownChars ?? 48_000);
+        const maxAppendSessionHeaders = Number(rule.config.maxAppendSessionHeaders ?? 4);
+        const isColdArchiveDestination = Boolean(payload.isColdArchiveDestination);
+
+        const candidates: Array<{ filePathOrTitle: string; markdownContent: string }> = [];
+        if (Array.isArray(payload.files)) {
+          for (const entry of payload.files) {
+            if (entry && typeof entry === 'object') {
+              const rec = entry as Record<string, unknown>;
+              candidates.push({
+                filePathOrTitle: String(rec.filePath || rec.path || rec.title || ctx.action),
+                markdownContent: String(rec.content || rec.markdown || ''),
+              });
+            }
+          }
+        } else {
+          const filePathOrTitle = String(
+            payload.filePath ||
+              payload.title ||
+              payload.heading ||
+              payload.sourceTitle ||
+              payload.targetPageId ||
+              payload.pageId ||
+              ctx.action
+          );
+          const markdownContent = String(
+            payload.markdown ||
+              payload.markdownPayload ||
+              payload.content ||
+              payload.rawMarkdown ||
+              payload.bodyMarkdown ||
+              payload.summaryMarkdown ||
+              payload.summary ||
+              ''
+          );
+          candidates.push({ filePathOrTitle, markdownContent });
+        }
+
+        for (const cand of candidates) {
+          const fw = evaluateMonolithDriftFirewall({
+            filePathOrTitle: cand.filePathOrTitle,
+            markdownContent: cand.markdownContent,
+            action: ctx.action,
+            maxLiveStateChars,
+            hardMaxMarkdownChars,
+            maxAppendSessionHeaders,
+            isColdArchiveDestination,
+          });
+          if (!fw.allowed) {
+            violation = {
+              ruleId: rule.id,
+              ruleName: rule.name,
+              ruleType: rule.ruleType,
+              severity: rule.severity,
+              code: 'MONOLITH_DRIFT_BLOCKED',
+              message: `Anti-Monolith Drift Firewall blocked '${ctx.action}': ${fw.reasons.join('; ')}.`,
+              remediation: fw.remediation,
+            };
+            break;
+          }
+        }
+      }
+    } else if (rule.ruleType === 'recursive_handoff_contract') {
+      const cleanAction = ctx.action.trim().toLowerCase();
+      const isWildcardOnly =
+        rule.targetActions.length === 1 && rule.targetActions[0].trim() === '*';
+      const handoffActions = new Set([
+        'create_handoff_thread',
+        'update_handoff_thread',
+        'post_thread_message',
+        'handoff_update',
+      ]);
+      const looksLikeHandoffPayload =
+        payload.awaitingActor !== undefined ||
+        payload.verdict !== undefined ||
+        payload.kind !== undefined ||
+        Boolean(ctx.targetThread);
+
+      if (!isWildcardOnly || handoffActions.has(cleanAction) || looksLikeHandoffPayload) {
+        const hc = evaluateRecursiveHandoffContract({
+          action: ctx.action,
+          kind: typeof payload.kind === 'string' ? payload.kind : undefined,
+          status:
+            typeof payload.status === 'string'
+              ? payload.status
+              : ctx.targetThread?.status,
+          verdict:
+            typeof payload.verdict === 'string'
+              ? payload.verdict
+              : ctx.targetThread?.verdict,
+          awaitingActor:
+            typeof payload.awaitingActor === 'string'
+              ? payload.awaitingActor
+              : undefined,
+          summary: typeof payload.summary === 'string' ? payload.summary : undefined,
+          bodyMarkdown:
+            typeof payload.bodyMarkdown === 'string'
+              ? payload.bodyMarkdown
+              : typeof payload.message === 'string'
+                ? payload.message
+                : undefined,
+          lastCommitSha:
+            typeof payload.lastCommitSha === 'string' ? payload.lastCommitSha : null,
+          subjectRef:
+            ctx.subjectRef ||
+            (typeof payload.subjectRef === 'string' ? payload.subjectRef : null),
+          maxSummaryChars: Number(rule.config.maxSummaryChars ?? 1_200),
+          requireEvidenceTagsOnDiagnostics:
+            rule.config.requireEvidenceTagsOnDiagnostics !== false,
+          requireProofOnVerified: rule.config.requireProofOnVerified !== false,
+        });
+
+        if (!hc.allowed) {
+          violation = {
+            ruleId: rule.id,
+            ruleName: rule.name,
+            ruleType: rule.ruleType,
+            severity: rule.severity,
+            code: 'RECURSIVE_HANDOFF_VIOLATION',
+            message: `Recursive Handoff Contract failed on '${ctx.action}': ${hc.violations.join('; ')}.`,
+            remediation: hc.remediation,
+          };
+        }
       }
     }
 

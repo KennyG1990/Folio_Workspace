@@ -1651,4 +1651,68 @@ model GitHubBillingPolicyState {
   updatedAt                 DateTime @updatedAt
 }
 
+// ---------------------------------------------------------------------------
+// Agent-Scale GitHub Control Plane: Antique Intent Triage, Scion Checkout-Free
+// Changeset Receipts (CAS + SHA-256 Pre-Write Vault) & Repo-Scoped Superfans
+// (Strictly additive standalone tables — preserves zero-downtime SQLite rollout)
+// ---------------------------------------------------------------------------
+
+model GitHubChangesetReceipt {
+  id                   String    @id @default(cuid())
+  workspaceId          String    @default("default")
+  idempotencyKey       String?   @unique
+  payloadSha256        String    @default("")
+  repoFullName         String
+  branch               String    @default("main")
+  commitMessage        String
+  authorActor          String    @default("workspace-user")
+  executionMode        String    @default("staged_local") // staged_local | live_github
+  status               String    @default("staged_local") // committed | staged_local | rolled_back
+  riskTier             String    @default("docs_architecture") // routine_bookkeeping | docs_architecture | executable_logic | critical_surface
+  intentSummary        String    @default("")
+  baseRefSha           String    @default("")
+  resultCommitSha      String    @default("")
+  filesChangedCount    Int       @default(1)
+  additionsCount       Int       @default(0)
+  deletionsCount       Int       @default(0)
+  filesJson            String    @default("[]")
+  beforeSnapshotJson   String    @default("[]")
+  beforeArchiveIdsJson String    @default("[]")
+  hazardFlagsJson      String    @default("[]")
+  externalCommitUrl    String?
+  rolledBackAt         DateTime?
+  rolledBackBy         String?
+  rollbackReceiptId    String?
+  createdAt            DateTime  @default(now())
+
+  @@index([workspaceId, repoFullName, createdAt])
+  @@index([workspaceId, status, createdAt])
+}
+
+model GitHubSuperfanProfile {
+  id                    String    @id @default(cuid())
+  workspaceId           String    @default("default")
+  slug                  String    @unique
+  name                  String
+  repoFullName          String
+  branch                String    @default("main")
+  focusArea             String    @default("doc_integrity_and_ci") // doc_integrity_and_ci | release_gate | security_and_schema
+  watchedPathsJson      String    @default("[\"README.md\",\"docs/\"]")
+  invariantsJson        String    @default("[]")
+  autoCollapseRoutine   Boolean   @default(true)
+  escalateToChannelSlug String    @default("backend-architecture")
+  enabled               Boolean   @default(true)
+  lastSweepAt           DateTime?
+  lastHealthStatus      String    @default("nominal") // nominal | attention | critical
+  lastSweepSummary      String    @default("Awaiting initial deterministic sweep.")
+  lastFindingsJson      String    @default("[]")
+  sweepCount            Int       @default(0)
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([workspaceId, repoFullName, enabled])
+  @@index([workspaceId, lastHealthStatus])
+}
+
+
 
