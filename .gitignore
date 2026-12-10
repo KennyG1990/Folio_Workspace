@@ -8,3 +8,12 @@ coverage/
 !.env.example
 prisma/.folio-vault.key
 
+
+# Per-user / generated data (each install creates its own)
+prisma/*.db
+prisma/*.db-journal
+prisma/*.db-wal
+prisma/*.db-shm
+prisma/backups/
+dev-dist/
+public/assets/aistudio/
