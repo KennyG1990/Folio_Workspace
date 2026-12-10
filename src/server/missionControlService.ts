@@ -183,7 +183,7 @@ export async function ensureRecursiveMissionControlSeed(prisma: PrismaClient): P
           projectId: 'global',
           name: 'Anti-500KB Local Monolith Firewall',
           description:
-            ' mechanically blocks raw SESSION_HANDOFF.md, ROADMAP.md, and multi-session append logs (>12 KB or >=4 stacked session headers) across MCP, CLI hooks, and GitHub Changesets; routes agents to ingest_and_shard_monolith.',
+            'Mechanically blocks raw SESSION_HANDOFF.md, ROADMAP.md, and multi-session append logs (>12 KB or >=4 stacked session headers) across MCP, CLI hooks, and GitHub Changesets; routes agents to ingest_and_shard_monolith.',
           ruleType: 'anti_monolith_drift',
           enforcementPlane: 'both',
           targetActions: ['*'],
@@ -574,6 +574,8 @@ export async function getMissionControlOverview(
             )
           )
         : 0;
+    const decisionMatches = snap.digestMarkdown.match(/\bDEC-\d+\b/gi) || [];
+    const queueMatches = snap.digestMarkdown.match(/^\s*-\s+\[\s?\]/gm) || [];
     return {
       archiveId: snap.id,
       pageId: snap.sourceId,
@@ -584,8 +586,8 @@ export async function getMissionControlOverview(
       savedPercent,
       sha256Hash: snap.sha256Hash,
       verifiedIntegrity: computeSha256Hex(snap.verbatimMarkdown) === snap.sha256Hash,
-      promotedThreadsCount: 0,
-      extractedDecisionsCount: 0,
+      promotedThreadsCount: queueMatches.length,
+      extractedDecisionsCount: new Set(decisionMatches.map((m) => m.toUpperCase())).size,
       createdAt: snap.createdAt.toISOString(),
     };
   });
@@ -715,6 +717,11 @@ export async function bootstrapAgentSessionAwareness(
       holderActor: upserted.holderActor,
       purpose: upserted.purpose,
       leaseToken: upserted.leaseToken,
+      fencingToken: upserted.fencingToken ?? 1,
+      leaseState: 'active',
+      leaseMode: upserted.leaseMode === 'shared_read' ? 'shared_read' : 'exclusive',
+      reassignedFrom: upserted.reassignedFrom ?? null,
+      reassignedReason: upserted.reassignedReason ?? null,
       acquiredAt: upserted.acquiredAt.toISOString(),
       expiresAt: upserted.expiresAt.toISOString(),
       updatedAt: upserted.updatedAt.toISOString(),

@@ -1517,35 +1517,44 @@ model GuardrailIncident {
 }
 
 model ResourceLock {
-  id          String   @id @default(cuid())
-  workspaceId String   @default("default")
-  projectId   String   @default("global")
-  lockKey     String
-  holderActor String
-  purpose     String   @default("")
-  leaseToken  String
-  acquiredAt  DateTime @default(now())
-  expiresAt   DateTime
-  updatedAt   DateTime @updatedAt
+  id               String   @id @default(cuid())
+  workspaceId      String   @default("default")
+  projectId        String   @default("global")
+  lockKey          String
+  holderActor      String
+  purpose          String   @default("")
+  leaseToken       String
+  fencingToken     Int      @default(1)
+  leaseState       String   @default("active") // active | orphaned | released
+  leaseMode        String   @default("exclusive") // exclusive | shared_read
+  reassignedFrom   String?
+  reassignedReason String?
+  acquiredAt       DateTime @default(now())
+  expiresAt        DateTime
+  updatedAt        DateTime @updatedAt
 
   @@unique([workspaceId, projectId, lockKey])
   @@index([expiresAt])
+  @@index([leaseState, expiresAt])
 }
 
 model GateProofReceipt {
-  id          String   @id @default(cuid())
-  workspaceId String   @default("default")
-  projectId   String   @default("global")
-  proofKind   String   // e.g. full_test_suite | ci_build | lint_check | custom
-  subjectRef  String   // e.g. git commit SHA, PR number, release tag, or thread ID
-  status      String   @default("passed") // passed | failed
-  source      String   @default("hook")
-  summary     String   @default("")
-  metricsJson String   @default("{}")
-  recordedBy  String   @default("hook")
-  createdAt   DateTime @default(now())
+  id           String   @id @default(cuid())
+  workspaceId  String   @default("default")
+  projectId    String   @default("global")
+  proofKind    String   // e.g. full_test_suite | ci_build | lint_check | custom
+  proofTier    String   @default("developer_test") // developer_test | acceptance_gate | runtime_witness
+  subjectRef   String   // e.g. git commit SHA, PR number, release tag, or thread ID
+  status       String   @default("passed") // passed | failed
+  source       String   @default("hook")
+  builderActor String?  // Builder who authored the change (must differ from recordedBy on acceptance_gate/runtime_witness)
+  summary      String   @default("")
+  metricsJson  String   @default("{}")
+  recordedBy   String   @default("hook")
+  createdAt    DateTime @default(now())
 
   @@index([workspaceId, projectId, proofKind, subjectRef, createdAt])
+  @@index([workspaceId, projectId, proofTier, createdAt])
 }
 
 // ---------------------------------------------------------------------------
@@ -1713,6 +1722,76 @@ model GitHubSuperfanProfile {
   @@index([workspaceId, repoFullName, enabled])
   @@index([workspaceId, lastHealthStatus])
 }
+
+// ---------------------------------------------------------------------------
+// Phase 1 Recursive Autonomy Pilot (Living Build Spec v0.6 + Willow's 4 Fixes)
+// BR-009 Pinned Manifest, BR-016 Measurement Ledger, BR-019 2-Failure Stop Gate
+// (Strictly additive tables — preserves zero-downtime SQLite rollout)
+// ---------------------------------------------------------------------------
+
+model AutonomyPilotConfig {
+  id                       String   @id @default("default")
+  workspaceId              String   @default("default")
+  projectId                String   @unique
+  pilotRepo                String   @default("KennyG1990/Dev")
+  manifestVersion          String   @default("0.6.1")
+  pinnedCoreRef            String   @default("KennyG1990/Dev@docs/engineering/UNIVERSAL_WORKFLOW.md")
+  pinnedCoreHash           String   @default("")
+  pinnedAdapterRef         String   @default("folio://adapters/x4_AiLive.v1")
+  pinnedAdapterHash        String   @default("")
+  dailyBudgetUsd           Float    @default(15.0)
+  dailyTokenCap            Int      @default(1500000)
+  maxEquivalentFailures    Int      @default(2)
+  threeStrikeThreshold     Int      @default(3)
+  protectedPathsJson       String   @default("[\"tests/acceptance/**\",\"**/*.acceptance.test.*\",\"docs/engineering/UNIVERSAL_WORKFLOW.md\",\".github/workflows/**\"]")
+  independentVerifiersJson String   @default("[\"Workspace Owner\",\"human-ken\",\"claude-verifier\",\"ci-gate\",\"independent-verifier\"]")
+  willowFixesApplied       Boolean  @default(true)
+  updatedAt                DateTime @updatedAt
+  createdAt                DateTime @default(now())
+
+  @@index([workspaceId, projectId])
+}
+
+model AutonomyMetricEntry {
+  id                     String   @id @default(cuid())
+  workspaceId            String   @default("default")
+  projectId              String   @default("x4_AiLive")
+  taskKey                String
+  actor                  String
+  lane                   String   @default("full") // light | full
+  coordinationTokens     Int      @default(0)
+  buildTokens            Int      @default(0)
+  costUsd                Float    @default(0)
+  wallSeconds            Int      @default(0)
+  reworkRounds           Int      @default(0)
+  escapedDefects         Int      @default(0)
+  falseCompletionBlocked Int      @default(0)
+  equivalentFailureCount Int      @default(0)
+  outcome                String   @default("VERIFIED") // VERIFIED | PARTIAL | FAILED | BLOCKED | TEST_DISPUTED
+  componentKey           String   @default("")
+  notes                  String   @default("")
+  createdAt              DateTime @default(now())
+
+  @@index([workspaceId, projectId, createdAt])
+  @@index([projectId, componentKey])
+}
+
+model TaskFailureAttempt {
+  id               String   @id @default(cuid())
+  workspaceId      String   @default("default")
+  projectId        String   @default("x4_AiLive")
+  taskKey          String
+  componentKey     String   @default("")
+  failureSignature String
+  actor            String
+  summary          String   @default("")
+  approachChanged  Boolean  @default(false)
+  createdAt        DateTime @default(now())
+
+  @@index([workspaceId, projectId, taskKey, failureSignature])
+  @@index([workspaceId, projectId, componentKey])
+}
+
 
 
 

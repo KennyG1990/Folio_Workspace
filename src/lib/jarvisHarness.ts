@@ -27,6 +27,7 @@ export const JARVIS_ALLOWED_VIEWS = [
   'llm-wiki',
   'notebooklm',
   'agent-board',
+  'guardrails',
   'github-hub',
   'enterprise-hub',
   'external-databases',
@@ -37,6 +38,14 @@ export const JARVIS_ALLOWED_VIEWS = [
 ] as const;
 
 export type JarvisAllowedView = (typeof JARVIS_ALLOWED_VIEWS)[number];
+
+export const ALL_APP_VIEW_IDS = [...JARVIS_ALLOWED_VIEWS, 'page'] as const;
+
+const VALID_APP_VIEW_SET = new Set<string>(ALL_APP_VIEW_IDS);
+
+export function isValidAppViewId(value: string | null | undefined): boolean {
+  return typeof value === 'string' && VALID_APP_VIEW_SET.has(value);
+}
 
 export interface JarvisPersonaState {
   agentName: string;

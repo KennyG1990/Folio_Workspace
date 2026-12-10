@@ -9,6 +9,7 @@ import {
   verifyGitHubHmacSignature,
 } from '../lib/platformEngines';
 import { redactSecrets } from '../lib/folioActions';
+import { countEffectiveAuditWrites } from '../lib/agentPermissions';
 import { decryptSecretValue, resolveSecretsForWorkflow } from './secretsVault';
 import { emitFolioEvent, exportEncryptedDatabaseBundle, runBoardClerk } from './enterpriseEngine';
 import type {
@@ -656,13 +657,20 @@ export async function checkAgentMcpGuardrail(
   if (!client) return { allowed: true };
 
   const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
-  const writesInWindow = await prisma.apiAuditLog.count({
+  const recentAuditRows = await prisma.apiAuditLog.findMany({
     where: {
       provider: client.providerType,
       method: { in: ['POST', 'PUT', 'PATCH', 'DELETE'] },
       createdAt: { gte: oneHourAgo },
     },
+    select: {
+      method: true,
+      path: true,
+      statusCode: true,
+      summary: true,
+    },
   });
+  const writesInWindow = countEffectiveAuditWrites(recentAuditRows);
 
   const allowedChannels = safeJsonParse<string[]>(client.allowedChannelsJson, ['*']);
   const decision = evaluateMcpGuardrail({

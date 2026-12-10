@@ -2253,7 +2253,9 @@ export type EnforcementRuleTypeId =
   | 'brief_invariant'
   | 'require_session_awareness'
   | 'anti_monolith_drift'
-  | 'recursive_handoff_contract';
+  | 'recursive_handoff_contract'
+  | 'protected_paths'
+  | 'equivalent_failure_cap';
 
 export type EnforcementPlaneId = 'folio_mcp' | 'external_hook' | 'both' | 'brief_only';
 export type EnforcementSeverityId = 'block' | 'warn';
@@ -2304,6 +2306,10 @@ export interface GuardrailIncidentRecord {
   updatedAt: string;
 }
 
+export type ResourceLeaseStateId = 'active' | 'orphaned' | 'released';
+export type ResourceLeaseModeId = 'exclusive' | 'shared_read';
+export type ProofTierId = 'developer_test' | 'acceptance_gate' | 'runtime_witness';
+
 export interface ResourceLockRecord {
   id: string;
   projectId: string;
@@ -2311,6 +2317,11 @@ export interface ResourceLockRecord {
   holderActor: string;
   purpose: string;
   leaseToken: string;
+  fencingToken: number;
+  leaseState: ResourceLeaseStateId;
+  leaseMode: ResourceLeaseModeId;
+  reassignedFrom: string | null;
+  reassignedReason: string | null;
   acquiredAt: string;
   expiresAt: string;
   updatedAt: string;
@@ -2322,9 +2333,11 @@ export interface GateProofReceiptRecord {
   id: string;
   projectId: string;
   proofKind: string;
+  proofTier: ProofTierId;
   subjectRef: string;
   status: 'passed' | 'failed';
   source: string;
+  builderActor: string | null;
   summary: string;
   metrics: Record<string, unknown>;
   recordedBy: string;
@@ -2476,4 +2489,146 @@ export interface MissionControlOverviewResponse {
   activeRecursiveRules: EnforcementRuleRecord[];
   notionDiagnostics: NotionVaultDiagnostics;
 }
+
+// ---------------------------------------------------------------------------
+// Phase 1 Recursive Autonomy Pilot (Living Build Spec v0.6 + Willow's 4 Fixes)
+// ---------------------------------------------------------------------------
+
+export type GatewayOutcomeId =
+  | 'accepted'
+  | 'stale_claim'
+  | 'conflict'
+  | 'denied'
+  | 'unknown_outcome';
+
+export type AutonomyLadderRungId =
+  | 'NOT_READY'
+  | 'RUNG_1_READY'
+  | 'RUNG_2_READY'
+  | 'RUNG_3_READY';
+
+export interface PinnedBootstrapManifestDto {
+  manifestVersion: string;
+  projectId: string;
+  pilotRepo: string;
+  pinnedCoreRef: string;
+  pinnedCoreHash: string;
+  pinnedAdapterRef: string;
+  pinnedAdapterHash: string;
+  manifestDigest: string;
+  willowFixesApplied: boolean;
+  bootstrapWordCount: number;
+  bootstrapPromptText: string;
+  protectedPaths: string[];
+  independentVerifiers: string[];
+  maxEquivalentFailures: number;
+  threeStrikeThreshold: number;
+  dailyBudgetUsd: number;
+  dailyTokenCap: number;
+  schemaValid: boolean;
+  schemaErrors: string[];
+  generatedAt: string;
+}
+
+export interface AutonomyMetricEntryDto {
+  id: string;
+  projectId: string;
+  taskKey: string;
+  actor: string;
+  lane: 'light' | 'full';
+  coordinationTokens: number;
+  buildTokens: number;
+  costUsd: number;
+  wallSeconds: number;
+  reworkRounds: number;
+  escapedDefects: number;
+  falseCompletionBlocked: number;
+  equivalentFailureCount: number;
+  outcome: 'VERIFIED' | 'PARTIAL' | 'FAILED' | 'BLOCKED' | 'TEST_DISPUTED';
+  componentKey: string;
+  notes: string;
+  createdAt: string;
+}
+
+export interface AutonomyScorecardDto {
+  totalRuns: number;
+  verifiedRuns: number;
+  disputedRuns: number;
+  blockedOrFailedRuns: number;
+  totalCoordinationTokens: number;
+  totalBuildTokens: number;
+  totalTokens: number;
+  coordinationTokenSharePct: number;
+  totalCostUsd: number;
+  dailyBudgetUsd: number;
+  budgetUtilizationPct: number;
+  budgetExceeded: boolean;
+  dailyTokenCap: number;
+  tokenUtilizationPct: number;
+  escapedDefectsTotal: number;
+  falseCompletionBlockedTotal: number;
+  avgReworkRounds: number;
+  ladderRung: AutonomyLadderRungId;
+  ladderLabel: string;
+  unmetGatesForNextRung: string[];
+}
+
+export interface TaskFailureTrackerSummaryDto {
+  taskKey: string;
+  componentKey: string;
+  failureSignature: string;
+  consecutiveEquivalentCount: number;
+  capReached: boolean;
+  lastActor: string;
+  lastSummary: string;
+  lastAt: string;
+}
+
+export interface ComponentThreeStrikeAlertDto {
+  componentKey: string;
+  distinctFailureCount: number;
+  threshold: number;
+  triggered: boolean;
+}
+
+export interface ComplianceFaultCaseDto {
+  id: string;
+  brick: string;
+  name: string;
+  passed: boolean;
+  expectedOutcome: string;
+  actualOutcome: string;
+  detail: string;
+}
+
+export interface ComplianceMatrixResultDto {
+  passedCount: number;
+  totalCount: number;
+  allPassed: boolean;
+  ranAt: string;
+  cases: ComplianceFaultCaseDto[];
+  specLintIssues: string[];
+}
+
+export interface AutonomyPilotOverviewResponse {
+  projectId: string;
+  manifest: PinnedBootstrapManifestDto;
+  scorecard: AutonomyScorecardDto;
+  recentMetrics: AutonomyMetricEntryDto[];
+  locks: ResourceLockRecord[];
+  orphanedLocksCount: number;
+  failureTrackers: TaskFailureTrackerSummaryDto[];
+  threeStrikeAlerts: ComponentThreeStrikeAlertDto[];
+  disputedThreads: Array<{
+    id: string;
+    title: string;
+    verdict: string;
+    status: string;
+    awaitingActor: string;
+    summary: string | null;
+    updatedAt: string;
+  }>;
+  complianceMatrix: ComplianceMatrixResultDto;
+}
+
 

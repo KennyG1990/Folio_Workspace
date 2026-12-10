@@ -29,6 +29,12 @@ import {
   compileLiveProjectMissionControlPacket,
   ensureRecursiveMissionControlSeed,
 } from './missionControlService';
+import {
+  computeEffectiveLeaseState,
+  evaluateFencedLeaseAcquire,
+  evaluateProofSelfCertification,
+} from '../lib/recursiveAutonomyEngine';
+import type { ProofTierId, ResourceLeaseModeId, ResourceLeaseStateId } from '../types/notion';
 
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -144,6 +150,11 @@ function formatLockRow(
     holderActor: string;
     purpose: string;
     leaseToken: string;
+    fencingToken: number;
+    leaseState: string;
+    leaseMode: string;
+    reassignedFrom: string | null;
+    reassignedReason: string | null;
     acquiredAt: Date;
     expiresAt: Date;
     updatedAt: Date;
@@ -152,6 +163,14 @@ function formatLockRow(
 ): ResourceLockRecord {
   const expMs = row.expiresAt.getTime();
   const remainingSeconds = Math.max(0, Math.floor((expMs - nowMs) / 1000));
+  const rawState: ResourceLeaseStateId =
+    row.leaseState === 'orphaned' || row.leaseState === 'released' ? row.leaseState : 'active';
+  const effectiveState = computeEffectiveLeaseState(
+    { leaseState: rawState, expiresAt: row.expiresAt.toISOString() },
+    nowMs
+  );
+  const leaseMode: ResourceLeaseModeId =
+    row.leaseMode === 'shared_read' ? 'shared_read' : 'exclusive';
   return {
     id: row.id,
     projectId: row.projectId,
@@ -159,6 +178,11 @@ function formatLockRow(
     holderActor: row.holderActor,
     purpose: row.purpose,
     leaseToken: row.leaseToken,
+    fencingToken: row.fencingToken ?? 1,
+    leaseState: effectiveState,
+    leaseMode,
+    reassignedFrom: row.reassignedFrom ?? null,
+    reassignedReason: row.reassignedReason ?? null,
     acquiredAt: row.acquiredAt.toISOString(),
     expiresAt: row.expiresAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -171,21 +195,29 @@ function formatProofRow(row: {
   id: string;
   projectId: string;
   proofKind: string;
+  proofTier: string;
   subjectRef: string;
   status: string;
   source: string;
+  builderActor: string | null;
   summary: string;
   metricsJson: string;
   recordedBy: string;
   createdAt: Date;
 }): GateProofReceiptRecord {
+  const proofTier: ProofTierId =
+    row.proofTier === 'acceptance_gate' || row.proofTier === 'runtime_witness'
+      ? row.proofTier
+      : 'developer_test';
   return {
     id: row.id,
     projectId: row.projectId,
     proofKind: row.proofKind,
+    proofTier,
     subjectRef: row.subjectRef,
     status: row.status === 'failed' ? 'failed' : 'passed',
     source: row.source,
+    builderActor: row.builderActor ?? null,
     summary: row.summary,
     metrics: safeJsonParse<Record<string, unknown>>(row.metricsJson, {}),
     recordedBy: row.recordedBy,
@@ -270,7 +302,9 @@ export async function upsertEnforcementRule(
       : ruleType === 'require_lock' ||
           ruleType === 'require_proof' ||
           ruleType === 'require_session_awareness' ||
-          ruleType === 'anti_monolith_drift'
+          ruleType === 'anti_monolith_drift' ||
+          ruleType === 'protected_paths' ||
+          ruleType === 'equivalent_failure_cap'
         ? 'both'
         : 'folio_mcp';
   const rawPlane = String(input.enforcementPlane ?? existing?.enforcementPlane ?? defaultPlane).trim();
@@ -684,12 +718,13 @@ export async function acquireResourceLock(
     holderActor: string;
     purpose?: string;
     ttlMinutes?: number;
+    leaseMode?: ResourceLeaseModeId;
     force?: boolean;
     isDirectHumanAdmin?: boolean;
   }
 ): Promise<
   | { ok: true; lock: ResourceLockRecord; renewed: boolean; beforeSnapshot: Record<string, unknown> }
-  | { ok: false; statusCode: number; error: string; currentLock?: ResourceLockRecord }
+  | { ok: false; statusCode: number; error: string; code?: string; currentLock?: ResourceLockRecord }
 > {
   const projectId = normalizeProjectId(input.projectId ?? 'global');
   const lockKey = String(input.lockKey || '').trim().slice(0, 80);
@@ -700,6 +735,8 @@ export async function acquireResourceLock(
 
   const ttlMinutes = Math.max(1, Math.min(480, Math.round(Number(input.ttlMinutes ?? 30))));
   const purpose = String(input.purpose || '').trim().slice(0, 300);
+  const leaseMode: ResourceLeaseModeId =
+    input.leaseMode === 'shared_read' ? 'shared_read' : 'exclusive';
   const now = new Date();
   const nowMs = now.getTime();
   const expiresAt = new Date(nowMs + ttlMinutes * 60_000);
@@ -715,36 +752,72 @@ export async function acquireResourceLock(
   });
 
   if (existing) {
-    const isExpired = existing.expiresAt.getTime() <= nowMs;
-    const isSameHolder =
-      existing.holderActor.trim().toLowerCase() === holderActor.trim().toLowerCase();
+    const decision = evaluateFencedLeaseAcquire({
+      existing: {
+        id: existing.id,
+        lockKey: existing.lockKey,
+        holderActor: existing.holderActor,
+        leaseToken: existing.leaseToken,
+        fencingToken: existing.fencingToken ?? 1,
+        leaseState: (existing.leaseState as ResourceLeaseStateId) || 'active',
+        leaseMode: (existing.leaseMode as ResourceLeaseModeId) || 'exclusive',
+        expiresAt: existing.expiresAt.toISOString(),
+      },
+      requestActor: holderActor,
+      requestMode: leaseMode,
+      forceReassign: Boolean(input.force),
+      isCoordinatorOrAdmin: Boolean(input.isDirectHumanAdmin),
+      nowMs,
+    });
 
-    if (!isExpired && !isSameHolder && !(input.force && input.isDirectHumanAdmin)) {
+    if (!decision.allowed) {
+      // Persist explicit ORPHANED transition when an expired lock is encountered (BR-010)
+      if (decision.code === 'LOCK_ORPHANED_REASSIGN_REQUIRED' && existing.leaseState !== 'orphaned') {
+        await prisma.resourceLock
+          .update({
+            where: { id: existing.id },
+            data: { leaseState: 'orphaned' },
+          })
+          .catch(() => null);
+      }
       return {
         ok: false,
-        statusCode: 409,
-        error: `Lock '${lockKey}' on '${projectId}' is already held by '${existing.holderActor}' until ${existing.expiresAt.toISOString()}.`,
-        currentLock: formatLockRow(existing, nowMs),
+        statusCode: decision.statusCode,
+        code: decision.code,
+        error: decision.message,
+        currentLock: formatLockRow(
+          {
+            ...existing,
+            leaseState:
+              decision.code === 'LOCK_ORPHANED_REASSIGN_REQUIRED' ? 'orphaned' : existing.leaseState,
+          },
+          nowMs
+        ),
       };
     }
 
+    const isRenewed = decision.code === 'RENEWED';
     const beforeSnapshot = { existed: true, lock: formatLockRow(existing, nowMs) };
     const updated = await prisma.resourceLock.update({
       where: { id: existing.id },
       data: {
         holderActor,
         purpose: purpose || existing.purpose,
-        leaseToken: isSameHolder
+        leaseToken: isRenewed
           ? existing.leaseToken
           : `lease_${crypto.randomBytes(12).toString('hex')}`,
-        acquiredAt: isSameHolder ? existing.acquiredAt : now,
+        fencingToken: decision.nextFencingToken,
+        leaseState: 'active',
+        leaseMode,
+        reassignedFrom: !isRenewed && existing.holderActor !== holderActor ? existing.holderActor : existing.reassignedFrom,
+        acquiredAt: isRenewed ? existing.acquiredAt : now,
         expiresAt,
       },
     });
     return {
       ok: true,
       lock: formatLockRow(updated, nowMs),
-      renewed: isSameHolder && !isExpired,
+      renewed: isRenewed,
       beforeSnapshot,
     };
   }
@@ -757,6 +830,9 @@ export async function acquireResourceLock(
       holderActor,
       purpose,
       leaseToken: `lease_${crypto.randomBytes(12).toString('hex')}`,
+      fencingToken: 1,
+      leaseState: 'active',
+      leaseMode,
       acquiredAt: now,
       expiresAt,
     },
@@ -850,21 +926,46 @@ export async function recordGateProofReceipt(
   input: {
     projectId?: string;
     proofKind: string;
+    proofTier?: string;
     subjectRef: string;
     status?: string;
     source?: string;
+    builderActor?: string | null;
     summary?: string;
     metrics?: Record<string, unknown>;
     recordedBy?: string;
   }
 ): Promise<
   | { ok: true; proof: GateProofReceiptRecord }
-  | { ok: false; statusCode: number; error: string }
+  | { ok: false; statusCode: number; error: string; code?: string }
 > {
   const proofKind = String(input.proofKind || '').trim().slice(0, 80);
   const subjectRef = String(input.subjectRef || '').trim().slice(0, 120);
   if (!proofKind || !subjectRef) {
     return { ok: false, statusCode: 400, error: 'proofKind and subjectRef are required.' };
+  }
+
+  const rawTier = String(input.proofTier || 'developer_test').trim().toLowerCase();
+  const proofTier: ProofTierId =
+    rawTier === 'acceptance_gate' || rawTier === 'runtime_witness' ? rawTier : 'developer_test';
+  const source = String(input.source || 'hook').trim().slice(0, 80);
+  const recordedBy = String(input.recordedBy || 'hook').trim().slice(0, 80);
+  const builderActor = input.builderActor ? String(input.builderActor).trim().slice(0, 80) : null;
+
+  // BR-004: Mechanically block self-certification on protected acceptance_gate & runtime_witness tiers
+  const selfCert = evaluateProofSelfCertification({
+    proofTier,
+    builderActor,
+    recordedBy,
+    source,
+  });
+  if (!selfCert.allowed) {
+    return {
+      ok: false,
+      statusCode: 409,
+      code: selfCert.code,
+      error: selfCert.message,
+    };
   }
 
   const status = String(input.status || 'passed').trim().toLowerCase() === 'failed' ? 'failed' : 'passed';
@@ -873,14 +974,16 @@ export async function recordGateProofReceipt(
       workspaceId: 'default',
       projectId: normalizeProjectId(input.projectId ?? 'global'),
       proofKind,
+      proofTier,
       subjectRef,
       status,
-      source: String(input.source || 'hook').trim().slice(0, 80),
+      source,
+      builderActor,
       summary: String(input.summary || '').trim().slice(0, 800),
       metricsJson: JSON.stringify(
         input.metrics && typeof input.metrics === 'object' ? input.metrics : {}
       ),
-      recordedBy: String(input.recordedBy || 'hook').trim().slice(0, 80),
+      recordedBy,
     },
   });
 
@@ -914,31 +1017,37 @@ export async function evaluateLiveGate(
   const proofCutoff = new Date(now.getTime() - 48 * 60 * 60 * 1000);
   const targetThreadId = typeof payload.threadId === 'string' ? payload.threadId.trim() : '';
 
-  const [ruleRows, lockRows, proofRows, threadRows, targetThreadRow] = await Promise.all([
-    prisma.enforcementRule.findMany({
-      where: { workspaceId: 'default', enabled: true },
-      orderBy: { createdAt: 'asc' },
-    }),
-    prisma.resourceLock.findMany({
-      where: { workspaceId: 'default', expiresAt: { gt: now } },
-    }),
-    prisma.gateProofReceipt.findMany({
-      where: { workspaceId: 'default', createdAt: { gte: proofCutoff } },
-      orderBy: { createdAt: 'desc' },
-      take: 150,
-    }),
-    prisma.agentThread.findMany({
-      where: { archivedAt: null },
-      include: { channel: { select: { slug: true } } },
-      take: 250,
-    }),
-    targetThreadId
-      ? prisma.agentThread.findUnique({
-          where: { id: targetThreadId },
-          include: { channel: { select: { slug: true } } },
-        })
-      : Promise.resolve(null),
-  ]);
+  const [ruleRows, lockRows, proofRows, threadRows, targetThreadRow, failureAttemptRows] =
+    await Promise.all([
+      prisma.enforcementRule.findMany({
+        where: { workspaceId: 'default', enabled: true },
+        orderBy: { createdAt: 'asc' },
+      }),
+      prisma.resourceLock.findMany({
+        where: { workspaceId: 'default' },
+      }),
+      prisma.gateProofReceipt.findMany({
+        where: { workspaceId: 'default', createdAt: { gte: proofCutoff } },
+        orderBy: { createdAt: 'desc' },
+        take: 150,
+      }),
+      prisma.agentThread.findMany({
+        where: { archivedAt: null },
+        include: { channel: { select: { slug: true } } },
+        take: 250,
+      }),
+      targetThreadId
+        ? prisma.agentThread.findUnique({
+            where: { id: targetThreadId },
+            include: { channel: { select: { slug: true } } },
+          })
+        : Promise.resolve(null),
+      prisma.taskFailureAttempt.findMany({
+        where: { workspaceId: 'default' },
+        orderBy: { createdAt: 'asc' },
+        take: 200,
+      }),
+    ]);
 
   const ruleSpecs: EnforcementRuleSpec[] = ruleRows.map((r) => toRuleSpec(formatRuleRow(r)));
   const activeLocks: LockSnapshot[] = lockRows.map((l) => ({
@@ -947,15 +1056,29 @@ export async function evaluateLiveGate(
     holderActor: l.holderActor,
     purpose: l.purpose,
     leaseToken: l.leaseToken,
+    fencingToken: l.fencingToken ?? 1,
+    leaseState: computeEffectiveLeaseState(
+      {
+        leaseState: (l.leaseState as ResourceLeaseStateId) || 'active',
+        expiresAt: l.expiresAt.toISOString(),
+      },
+      now.getTime()
+    ),
     expiresAt: l.expiresAt.toISOString(),
   }));
   const recentProofs: ProofSnapshot[] = proofRows.map((p) => ({
     id: p.id,
     projectId: p.projectId,
     proofKind: p.proofKind,
+    proofTier:
+      p.proofTier === 'acceptance_gate' || p.proofTier === 'runtime_witness'
+        ? p.proofTier
+        : 'developer_test',
     subjectRef: p.subjectRef,
     status: p.status === 'failed' ? 'failed' : 'passed',
     source: p.source,
+    builderActor: p.builderActor ?? null,
+    recordedBy: p.recordedBy,
     summary: p.summary,
     createdAt: p.createdAt.toISOString(),
   }));
@@ -1005,6 +1128,11 @@ export async function evaluateLiveGate(
     recentProofs,
     activeThreads,
     targetThread,
+    recentFailureAttempts: failureAttemptRows.map((a) => ({
+      taskKey: a.taskKey,
+      failureSignature: a.failureSignature,
+      approachChanged: a.approachChanged,
+    })),
   });
 
   // Zero-prompt turn-0 forced awareness: embed the <5.8 KB single-board Mission Control packet directly inside any SESSION_AWARENESS_REQUIRED violation

@@ -38,6 +38,7 @@ import { useJarvisRuntime } from './hooks/useJarvisRuntime';
 import { shouldShowAmbientOrb } from './lib/jarvisOrbPhysics';
 import {
   JARVIS_ALLOWED_VIEWS,
+  isValidAppViewId,
   type JarvisClientAction,
   type JarvisWorkspaceEntityDigest,
 } from './lib/jarvisHarness';
@@ -393,9 +394,9 @@ export default function App() {
       const params = new URLSearchParams(window.location.search);
       if (params.get('jarvis') === '1') return 'jarvis-agent';
       if (params.get('page')) return 'page';
-      const v = params.get('view') as AppViewId | null;
-      if (v && (JARVIS_ALLOWED_VIEWS as readonly string[]).includes(v)) {
-        return v;
+      const v = params.get('view');
+      if (isValidAppViewId(v)) {
+        return v as AppViewId;
       }
     }
     return 'home';
@@ -815,7 +816,7 @@ export default function App() {
     }
     const onPopState = (ev: PopStateEvent) => {
       const state = ev.state as { view?: AppViewId; pageId?: string } | null;
-      if (state?.view) {
+      if (state?.view && isValidAppViewId(state.view)) {
         if (state.view === 'page' && state.pageId) {
           engine.setActivePageId(state.pageId);
         }
@@ -828,7 +829,8 @@ export default function App() {
         engine.setActivePageId(pId);
         setActiveView('page');
       } else {
-        setActiveView((urlParams.get('view') as AppViewId) || 'home');
+        const nextView = urlParams.get('view');
+        setActiveView(isValidAppViewId(nextView) ? (nextView as AppViewId) : 'home');
       }
     };
     window.addEventListener('popstate', onPopState);

@@ -1,17 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   ALL_AGENT_CAPABILITIES,
   AGENT_PERMISSION_PRESETS,
   IN_APP_COPILOT_CLIENT_ID,
   assertNoPrivilegeEscalation,
+  checkToolCapabilityAccess,
+  countEffectiveAuditWrites,
   detectPermissionPreset,
+  getRequiredCapabilitiesForTool,
   getRequiredCapabilityForTool,
   hasCapability,
+  isMutatingMcpToolCall,
   normalizePersistedScopes,
   resolveEffectiveCapabilities,
   resolveEffectiveProjectPolicy,
 } from './agentPermissions';
+import { ALL_APP_VIEW_IDS, JARVIS_ALLOWED_VIEWS, isValidAppViewId } from './jarvisHarness';
 
 test('legacy read-only OAuth scopes map to non-high-impact read capabilities and never grant writes', () => {
   const scopes = ['pages:read', 'mcp:execute'];
@@ -182,3 +189,148 @@ test('resolveEffectiveCapabilities handles empty or malformed inputs safely', ()
   assert.deepEqual(resolveEffectiveCapabilities(null), []);
   assert.deepEqual(resolveEffectiveCapabilities(undefined), []);
 });
+
+test('every declared MCP tool in server.ts has an explicit non-null capability policy', () => {
+  const serverSource = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+  const mcpStart = serverSource.indexOf('const MCP_TOOLS = [');
+  assert.ok(mcpStart > 0, 'Expected const MCP_TOOLS = [ in server.ts');
+  const mcpEnd = serverSource.indexOf("app.get('/api/mcp/manifest'", mcpStart);
+  assert.ok(mcpEnd > mcpStart, 'Expected /api/mcp/manifest after MCP_TOOLS');
+  const mcpBlock = serverSource.slice(mcpStart, mcpEnd);
+  const declaredTools = Array.from(mcpBlock.matchAll(/^\s{6}name:\s*'([a-z0-9_]+)'/gm)).map(
+    (m) => m[1]
+  );
+
+  assert.ok(declaredTools.length >= 74, `Expected >=74 MCP tools, found ${declaredTools.length}`);
+  const unmapped = declaredTools.filter((name) => getRequiredCapabilitiesForTool(name) === null);
+  assert.deepEqual(unmapped, [], `Unmapped MCP tools found: ${unmapped.join(', ')}`);
+});
+
+test('checkToolCapabilityAccess fails closed on unknown tools and blocks read-only tokens on all mutating board/workflow tools', () => {
+  const unknown = checkToolCapabilityAccess([...ALL_AGENT_CAPABILITIES], 'nonexistent_future_tool');
+  assert.equal(unknown.allowed, false);
+  assert.equal(unknown.unmappedTool, true);
+
+  const readOnlyScopes = ['pages:read', 'mcp:execute'];
+  for (const mutatingTool of [
+    'create_channel',
+    'unclaim_handoff_thread',
+    'archive_handoff_thread',
+    'link_github_to_thread',
+    'dispatch_folio_workflow',
+    'attach_file',
+    'complete_spec_handoff',
+    'notebooklm_import_to_board',
+  ]) {
+    const res = checkToolCapabilityAccess(readOnlyScopes, mutatingTool);
+    assert.equal(res.allowed, false, `Expected read-only token to be blocked from ${mutatingTool}`);
+  }
+
+  // Cross-domain tools require BOTH pages:write and board:write under canonical scopes
+  assert.equal(
+    checkToolCapabilityAccess(['pages:write', 'board:read', 'mcp:execute'], 'complete_spec_handoff')
+      .allowed,
+    false
+  );
+  assert.equal(
+    checkToolCapabilityAccess(['board:write', 'mcp:execute'], 'complete_spec_handoff').allowed,
+    false
+  );
+  assert.equal(
+    checkToolCapabilityAccess(['pages:write', 'board:write', 'mcp:execute'], 'complete_spec_handoff')
+      .allowed,
+    true
+  );
+
+  // Target-aware attachment capabilities
+  assert.equal(
+    getRequiredCapabilityForTool('attach_file', { targetType: 'page' }),
+    'pages:write'
+  );
+  assert.equal(
+    getRequiredCapabilityForTool('attach_file', { targetType: 'thread' }),
+    'board:write'
+  );
+  assert.equal(
+    checkToolCapabilityAccess(['board:read', 'mcp:execute'], 'read_attachment').allowed,
+    true
+  );
+  assert.equal(
+    checkToolCapabilityAccess(['keys:read', 'mcp:execute'], 'read_attachment').allowed,
+    false
+  );
+});
+
+test('countEffectiveAuditWrites ignores read-only MCP JSON-RPC POSTs, 202 queued approvals, and 4xx/5xx failures', () => {
+  const count = countEffectiveAuditWrites([
+    { method: 'POST', path: '/api/mcp', statusCode: 200, summary: 'MCP tools/list' },
+    { method: 'POST', path: '/api/mcp', statusCode: 200, summary: 'MCP resources/list (12)' },
+    {
+      method: 'POST',
+      path: '/api/mcp',
+      statusCode: 200,
+      summary: 'MCP search_pages ("roadmap", includeArchived=false) -> 4',
+    },
+    { method: 'POST', path: '/api/mcp', statusCode: 200, summary: 'MCP list_handoff_threads -> 8' },
+    {
+      method: 'POST',
+      path: '/api/mcp',
+      statusCode: 200,
+      summary: 'MCP run_board_clerk (dry_run): 0 trims',
+    },
+    { method: 'POST', path: '/api/mcp', statusCode: 200, summary: 'MCP wiki_query (read)' },
+    {
+      method: 'POST',
+      path: '/api/mcp',
+      statusCode: 403,
+      summary: 'MCP create_channel missing board:write',
+    },
+    {
+      method: 'POST',
+      path: '/api/mcp',
+      statusCode: 202,
+      summary: 'MCP guardrail paused/blocked archive_handoff_thread',
+    },
+    // Actual completed mutations below (4 total):
+    {
+      method: 'POST',
+      path: '/api/mcp',
+      statusCode: 200,
+      summary: 'MCP create_handoff_thread (th_123)',
+    },
+    {
+      method: 'POST',
+      path: '/api/mcp',
+      statusCode: 200,
+      summary: 'MCP run_board_clerk (execute): 2 trims',
+    },
+    {
+      method: 'POST',
+      path: '/api/mcp',
+      statusCode: 200,
+      summary: 'MCP wiki_query (saveToWiki=true)',
+    },
+    {
+      method: 'POST',
+      path: '/api/v1/pages',
+      statusCode: 201,
+      summary: 'REST v1 create page',
+    },
+  ]);
+
+  assert.equal(count, 4);
+  assert.equal(isMutatingMcpToolCall('search_pages'), false);
+  assert.equal(isMutatingMcpToolCall('create_channel'), true);
+});
+
+test('isValidAppViewId validates guardrails, page, and all top-level views while rejecting invalid query params', () => {
+  assert.equal(JARVIS_ALLOWED_VIEWS.includes('guardrails'), true);
+  assert.equal(ALL_APP_VIEW_IDS.length, 22);
+  assert.equal(isValidAppViewId('guardrails'), true);
+  assert.equal(isValidAppViewId('page'), true);
+  assert.equal(isValidAppViewId('agent-board'), true);
+  assert.equal(isValidAppViewId('nonexistent-view'), false);
+  assert.equal(isValidAppViewId(''), false);
+  assert.equal(isValidAppViewId(null), false);
+});
+
