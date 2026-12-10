@@ -16,6 +16,16 @@ import {
   evaluateMonolithDriftFirewall,
   evaluateRecursiveHandoffContract,
 } from './recursiveWorkflowEngine';
+import {
+  DEFAULT_INDEPENDENT_VERIFIERS,
+  DEFAULT_PROTECTED_PATHS,
+  PROOF_TIER_RANK,
+  computeEffectiveLeaseState,
+  evaluateEquivalentFailureStop,
+  evaluateProofSelfCertification,
+  evaluateProtectedPathGuard,
+} from './recursiveAutonomyEngine';
+import type { ProofTierId, ResourceLeaseStateId } from '../types/notion';
 
 export const ENFORCEMENT_RULE_TYPES = [
   'wip_cap',
@@ -27,6 +37,8 @@ export const ENFORCEMENT_RULE_TYPES = [
   'require_session_awareness',
   'anti_monolith_drift',
   'recursive_handoff_contract',
+  'protected_paths',
+  'equivalent_failure_cap',
 ] as const;
 
 export type EnforcementRuleType = (typeof ENFORCEMENT_RULE_TYPES)[number];
@@ -59,6 +71,8 @@ export interface LockSnapshot {
   holderActor: string;
   purpose: string;
   leaseToken?: string;
+  fencingToken?: number;
+  leaseState?: ResourceLeaseStateId;
   expiresAt: string; // ISO
 }
 
@@ -66,9 +80,12 @@ export interface ProofSnapshot {
   id: string;
   projectId: string;
   proofKind: string;
+  proofTier?: ProofTierId;
   subjectRef: string;
   status: 'passed' | 'failed';
   source: string;
+  builderActor?: string | null;
+  recordedBy?: string;
   summary: string;
   createdAt: string; // ISO
 }
@@ -98,6 +115,11 @@ export interface GateCheckContext {
   recentProofs: ProofSnapshot[];
   activeThreads: BoardThreadLite[];
   targetThread?: BoardThreadLite | null;
+  recentFailureAttempts?: Array<{
+    taskKey: string;
+    failureSignature: string;
+    approachChanged: boolean;
+  }>;
 }
 
 export interface GateViolation {
@@ -296,6 +318,10 @@ export function evaluateEnforcementRules(
             remediation: `Include subjectRef / lastCommitSha and record a passing '${proofKind}' proof via POST /api/gates/proofs.`,
           };
         } else {
+          const minProofTierRaw = String(rule.config.minProofTier || '').trim() as ProofTierId;
+          const minTierRank = PROOF_TIER_RANK[minProofTierRaw] ?? 0;
+          const disallowSelfCertification = rule.config.disallowSelfCertification !== false;
+
           const validProof = ctx.recentProofs.find((p) => {
             if (p.status !== 'passed') return false;
             if (p.proofKind.toLowerCase() !== proofKind.toLowerCase()) return false;
@@ -308,6 +334,19 @@ export function evaluateEnforcementRules(
             ) {
               return false;
             }
+            const tier: ProofTierId = p.proofTier ?? 'developer_test';
+            if (minTierRank > 0 && (PROOF_TIER_RANK[tier] ?? 1) < minTierRank) {
+              return false;
+            }
+            if (disallowSelfCertification && tier !== 'developer_test') {
+              const certCheck = evaluateProofSelfCertification({
+                proofTier: tier,
+                builderActor: p.builderActor ?? ctx.actor,
+                recordedBy: p.recordedBy || p.source,
+                source: p.source,
+              });
+              if (!certCheck.allowed) return false;
+            }
             return true;
           });
 
@@ -318,12 +357,12 @@ export function evaluateEnforcementRules(
               ruleType: rule.ruleType,
               severity: rule.severity,
               code: 'PROOF_MISSING_OR_STALE',
-              message: `No passing '${proofKind}' proof found${
-                requireSubjectMatch ? ` for '${subjectRef}'` : ''
-              } within the last ${maxAgeMinutes} minutes.`,
-              remediation: `Run your real verification script and post its result to POST /api/gates/proofs with proofKind='${proofKind}'${
-                subjectRef ? ` and subjectRef='${subjectRef}'` : ''
-              }.`,
+              message: `No independent passing '${proofKind}' proof${
+                minTierRank > 0 ? ` (tier >= ${minProofTierRaw})` : ''
+              } found${requireSubjectMatch ? ` for '${subjectRef}'` : ''} within the last ${maxAgeMinutes} minutes.`,
+              remediation: `Run independent verification and post its result to POST /api/gates/proofs with proofKind='${proofKind}'${
+                minTierRank > 0 ? `, proofTier='${minProofTierRaw}'` : ''
+              }${subjectRef ? `, subjectRef='${subjectRef}'` : ''}.`,
             };
           }
         }
@@ -607,6 +646,103 @@ export function evaluateEnforcementRules(
             remediation: hc.remediation,
           };
         }
+      }
+    } else if (rule.ruleType === 'protected_paths') {
+      const configuredPaths = asStringArray(rule.config.protectedPaths);
+      const protectedPaths =
+        configuredPaths.length > 0 ? configuredPaths : DEFAULT_PROTECTED_PATHS;
+      const configuredVerifiers = asStringArray(rule.config.independentVerifiers);
+      const independentVerifiers =
+        configuredVerifiers.length > 0 ? configuredVerifiers : DEFAULT_INDEPENDENT_VERIFIERS;
+
+      const candidatePaths: string[] = [];
+      if (Array.isArray(payload.files)) {
+        for (const entry of payload.files) {
+          if (entry && typeof entry === 'object') {
+            const rec = entry as Record<string, unknown>;
+            const fp = String(rec.filePath || rec.path || '').trim();
+            if (fp) candidatePaths.push(fp);
+          }
+        }
+      }
+      if (Array.isArray(payload.filePaths)) {
+        candidatePaths.push(...asStringArray(payload.filePaths));
+      }
+      if (typeof payload.filePath === 'string' && payload.filePath.trim()) {
+        candidatePaths.push(payload.filePath.trim());
+      }
+
+      if (candidatePaths.length > 0) {
+        const pathGuard = evaluateProtectedPathGuard({
+          actor: ctx.actor,
+          filePaths: candidatePaths,
+          protectedPaths,
+          independentVerifiers,
+        });
+        if (!pathGuard.allowed) {
+          violation = {
+            ruleId: rule.id,
+            ruleName: rule.name,
+            ruleType: rule.ruleType,
+            severity: rule.severity,
+            code: 'PROTECTED_PATH_DENIED',
+            message: pathGuard.message,
+            remediation:
+              'Builders cannot modify protected acceptance tests or workflow contracts. Raise TEST_DISPUTED via POST /api/autonomy/disputes for independent review.',
+          };
+        }
+      }
+    } else if (rule.ruleType === 'equivalent_failure_cap') {
+      const maxEquivalentFailures = Math.max(1, Number(rule.config.maxEquivalentFailures ?? 2));
+      const taskKey = String(payload.taskKey || ctx.subjectRef || '').trim();
+      const failureSignature = String(payload.failureSignature || '').trim();
+      const approachChanged = Boolean(payload.approachChanged);
+
+      if (taskKey && failureSignature && Array.isArray(ctx.recentFailureAttempts)) {
+        const priorForTask = ctx.recentFailureAttempts.filter(
+          (a) => a.taskKey.trim().toLowerCase() === taskKey.toLowerCase()
+        );
+        const stopEval = evaluateEquivalentFailureStop({
+          priorAttempts: priorForTask,
+          incomingSignature: failureSignature,
+          incomingApproachChanged: approachChanged,
+          maxEquivalentFailures,
+        });
+        if (!stopEval.allowed) {
+          violation = {
+            ruleId: rule.id,
+            ruleName: rule.name,
+            ruleType: rule.ruleType,
+            severity: rule.severity,
+            code: stopEval.code,
+            message: stopEval.message,
+            remediation:
+              'Stop retrying the same failing approach. Document a new approach (approachChanged=true) or escalate task status to BLOCKED.',
+          };
+        }
+      }
+    }
+
+    // Also flag ORPHANED lock state cleanly when checking require_lock
+    if (
+      rule.ruleType === 'require_lock' &&
+      violation?.code === 'LOCK_NOT_HELD' &&
+      typeof rule.config.lockKey === 'string'
+    ) {
+      const targetKey = rule.config.lockKey.trim().toLowerCase();
+      const orphanedMatch = ctx.activeLocks.find(
+        (l) =>
+          l.lockKey.toLowerCase() === targetKey &&
+          matchesProject(l.projectId, ctx.projectId) &&
+          l.leaseState === 'orphaned'
+      );
+      if (orphanedMatch) {
+        violation = {
+          ...violation,
+          code: 'LOCK_ORPHANED_REASSIGN_REQUIRED',
+          message: `Lock '${orphanedMatch.lockKey}' expired (held by '${orphanedMatch.holderActor}') and is ORPHANED. Silent auto-steal is blocked.`,
+          remediation: `Inspect workspace for '${orphanedMatch.holderActor}' and run POST /api/autonomy/locks/reassign before executing '${ctx.action}'.`,
+        };
       }
     }
 

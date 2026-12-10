@@ -383,79 +383,149 @@ export function assertNoPrivilegeEscalation(
   return { allowed: true, statusCode: 200, reason: null, disallowedCapabilities: [] };
 }
 
+export interface ToolCapabilityRequirement {
+  mode: 'all' | 'any';
+  capabilities: AgentCapability[];
+}
+
 /**
- * Map every MCP / Delegation tool name to its required granular capability.
+ * Map every MCP / Delegation tool name to its required granular capability rule.
+ * Returns null for unrecognized tool names so callers can fail closed.
  */
-export function getRequiredCapabilityForTool(
+export function getRequiredCapabilitiesForTool(
   toolName: string,
   args: Record<string, unknown> = {}
-): AgentCapability | null {
+): ToolCapabilityRequirement | null {
   switch (toolName) {
-    // Pages & Workspace reading
+    // Pages, Databases, Proposals, GitHub Mirror & Wiki reading
     case 'search_pages':
     case 'get_page':
+    case 'get_page_markdown':
+    case 'read_spec_page':
     case 'list_databases':
+    case 'query_database':
     case 'get_project_resume_brief':
     case 'list_project_proposals':
+    case 'get_proposal_outcome':
     case 'list_project_evidence':
+    case 'list_github_items':
+    case 'wiki_read_schema':
+    case 'wiki_read_index':
+    case 'wiki_list_sources':
     case 'wiki_list_articles':
     case 'wiki_get_article':
     case 'wiki_audit_health':
+    case 'wiki_lint':
+    case 'wiki_read_log':
     case 'notebooklm_list_notebooks':
     case 'notebooklm_get_notebook':
     case 'notebooklm_query':
-      return 'pages:read';
+    case 'query_github_mirror':
+    case 'fetch_github_repo_live':
+    case 'get_github_devops_digest':
+    case 'compile_markdown_mind_map':
+    case 'triage_github_changes':
+    case 'run_repo_superfan_sweep':
+      return { mode: 'all', capabilities: ['pages:read'] };
 
     case 'wiki_query':
-      return args.saveToWiki ? 'pages:write' : 'pages:read';
+      return {
+        mode: 'all',
+        capabilities: [args.saveToWiki ? 'pages:write' : 'pages:read'],
+      };
+
+    // Attachments depend on targetType (page vs board thread/message)
+    case 'attach_file':
+      return {
+        mode: 'all',
+        capabilities: [String(args.targetType || '') === 'page' ? 'pages:write' : 'board:write'],
+      };
+
+    case 'list_attachments':
+      return {
+        mode: 'all',
+        capabilities: [String(args.targetType || '') === 'page' ? 'pages:read' : 'board:read'],
+      };
+
+    case 'read_attachment':
+      return { mode: 'any', capabilities: ['pages:read', 'board:read'] };
 
     // Pages & Workspace writing
     case 'create_page':
     case 'append_markdown':
-    case 'attach_file':
     case 'wiki_ingest_source':
     case 'wiki_upsert_article':
     case 'notebooklm_create_notebook':
     case 'notebooklm_add_source':
     case 'notebooklm_generate_artifact':
-    case 'notebooklm_import_to_board':
     case 'propose_project_change':
-      return 'pages:write';
+    case 'land_github_changeset':
+    case 'ingest_and_shard_monolith':
+      return { mode: 'all', capabilities: ['pages:write'] };
+
+    // Cross-domain spec + board handoff completion
+    case 'complete_spec_handoff':
+    case 'notebooklm_import_to_board':
+      return { mode: 'all', capabilities: ['pages:write', 'board:write'] };
 
     // Agent Board reading
+    case 'list_channels':
     case 'list_agent_channels':
     case 'list_handoff_threads':
     case 'get_handoff_thread':
-      return 'board:read';
+    case 'get_agent_operations_metrics':
+      return { mode: 'all', capabilities: ['board:read'] };
 
-    // Agent Board writing
+    // Agent Board & operational writing
+    case 'create_channel':
     case 'create_handoff_thread':
     case 'update_handoff_thread':
     case 'claim_handoff_thread':
+    case 'unclaim_handoff_thread':
     case 'post_agent_message':
-    case 'complete_spec_handoff':
-      return 'board:write';
+    case 'archive_handoff_thread':
+    case 'link_github_to_thread':
+    case 'dispatch_folio_workflow':
+    case 'bootstrap_agent_session':
+    case 'acquire_resource_lock':
+    case 'release_resource_lock':
+    case 'log_guardrail_incident':
+    case 'record_gate_proof':
+    case 'record_autonomy_metric':
+    case 'record_task_failure_attempt':
+    case 'raise_test_dispute':
+    case 'sync_github_connector':
+    case 'create_github_issue_or_comment':
+      return { mode: 'all', capabilities: ['board:write'] };
 
     // Context Compactor & Cold Archive Vault
     case 'get_compaction_candidates':
+    case 'list_compaction_candidates':
     case 'get_cold_archive_entry':
-      return 'compactor:read';
+      return { mode: 'all', capabilities: ['compactor:read'] };
 
     case 'compact_page_to_digest':
     case 'archive_finished_item':
     case 'run_compaction_sweep':
-      return 'compactor:run';
+      return { mode: 'all', capabilities: ['compactor:run'] };
 
     case 'restore_compacted_page':
-      return 'compactor:restore';
+    case 'rollback_github_changeset':
+      return { mode: 'all', capabilities: ['compactor:restore'] };
 
     // Board Clerk
+    case 'get_clerk_status':
+      return { mode: 'all', capabilities: ['clerk:read'] };
+
     case 'run_board_clerk':
-      return String(args.mode || 'dry_run') === 'execute' ? 'clerk:run' : 'clerk:read';
+      return {
+        mode: 'all',
+        capabilities: [String(args.mode || 'dry_run') === 'execute' ? 'clerk:run' : 'clerk:read'],
+      };
 
     case 'approve_clerk_retirement_batch':
     case 'approve_retirement_batch':
-      return 'clerk:approve';
+      return { mode: 'all', capabilities: ['clerk:approve'] };
 
     // Global & Per-Project Policies + Guardrails & Enforcement
     case 'get_workspace_policies':
@@ -463,37 +533,15 @@ export function getRequiredCapabilityForTool(
     case 'list_guardrail_rules':
     case 'list_guardrail_incidents':
     case 'list_resource_locks':
+    case 'list_event_triggers':
     case 'get_active_invariants':
     case 'get_mission_control_overview':
     case 'check_enforcement_gate':
     case 'test_enforcement_gate':
     case 'list_github_connectors':
     case 'plan_self_hosted_runner_pilot':
-      return 'policy:read';
-
-    case 'query_github_mirror':
-    case 'fetch_github_repo_live':
-    case 'get_github_devops_digest':
-    case 'compile_markdown_mind_map':
-    case 'triage_github_changes':
-    case 'run_repo_superfan_sweep':
-      return 'pages:read';
-
-    case 'land_github_changeset':
-    case 'ingest_and_shard_monolith':
-      return 'pages:write';
-
-    case 'rollback_github_changeset':
-      return 'compactor:restore';
-
-    case 'bootstrap_agent_session':
-    case 'acquire_resource_lock':
-    case 'release_resource_lock':
-    case 'log_guardrail_incident':
-    case 'record_gate_proof':
-    case 'sync_github_connector':
-    case 'create_github_issue_or_comment':
-      return 'board:write';
+    case 'get_pinned_bootstrap_manifest':
+      return { mode: 'all', capabilities: ['policy:read'] };
 
     case 'update_workspace_policy':
     case 'upsert_project_policy_override':
@@ -505,21 +553,123 @@ export function getRequiredCapabilityForTool(
     case 'upsert_github_connector':
     case 'upsert_self_hosted_runner':
     case 'upsert_repo_superfan':
-      return 'policy:write';
+      return { mode: 'all', capabilities: ['policy:write'] };
 
     // MCP / API Key Management
     case 'list_mcp_clients':
-      return 'keys:read';
+      return { mode: 'all', capabilities: ['keys:read'] };
 
     case 'create_mcp_client_key':
     case 'update_mcp_client_permissions':
     case 'manage_mcp_client_permissions':
     case 'revoke_mcp_client_tokens':
-      return 'keys:write';
+      return { mode: 'all', capabilities: ['keys:write'] };
 
     default:
       return null;
   }
+}
+
+/**
+ * Primary single-capability accessor preserved for existing callers and UI badges.
+ */
+export function getRequiredCapabilityForTool(
+  toolName: string,
+  args: Record<string, unknown> = {}
+): AgentCapability | null {
+  const req = getRequiredCapabilitiesForTool(toolName, args);
+  return req ? req.capabilities[0] ?? null : null;
+}
+
+/**
+ * Evaluate whether `actorScopes` satisfies all/any capabilities required for `toolName`.
+ * Fails closed (`allowed: false`) if the tool is unmapped (`requirement === null`).
+ */
+export function checkToolCapabilityAccess(
+  actorScopes: string[] | null | undefined,
+  toolName: string,
+  args: Record<string, unknown> = {}
+): {
+  allowed: boolean;
+  missingCapabilities: AgentCapability[];
+  unmappedTool: boolean;
+} {
+  const req = getRequiredCapabilitiesForTool(toolName, args);
+  if (!req || req.capabilities.length === 0) {
+    return { allowed: false, missingCapabilities: [], unmappedTool: true };
+  }
+  if (req.mode === 'any') {
+    const anyMatch = req.capabilities.some((cap) => hasCapability(actorScopes, cap));
+    return {
+      allowed: anyMatch,
+      missingCapabilities: anyMatch ? [] : [...req.capabilities],
+      unmappedTool: false,
+    };
+  }
+  const missing = req.capabilities.filter((cap) => !hasCapability(actorScopes, cap));
+  return {
+    allowed: missing.length === 0,
+    missingCapabilities: missing,
+    unmappedTool: false,
+  };
+}
+
+/**
+ * Returns true if the MCP tool call mutates state (i.e. requires any non-`:read` capability).
+ */
+export function isMutatingMcpToolCall(
+  toolName: string,
+  args: Record<string, unknown> = {}
+): boolean {
+  const req = getRequiredCapabilitiesForTool(toolName, args);
+  if (!req) return false;
+  return req.capabilities.some((cap) => !cap.endsWith(':read'));
+}
+
+export interface AuditWriteCandidateRow {
+  method: string;
+  path: string;
+  statusCode: number;
+  summary: string;
+}
+
+/**
+ * Counts real completed mutations in `ApiAuditLog` within a quota window.
+ * Because JSON-RPC `/api/mcp` uses HTTP POST for read-only calls (`tools/list`, `search_pages`, etc.),
+ * `/api/mcp` rows only count when they succeeded (2xx excluding 202 pending-approval) and invoked a mutating tool.
+ */
+export function countEffectiveAuditWrites(rows: AuditWriteCandidateRow[]): number {
+  let count = 0;
+  for (const row of rows) {
+    if (row.statusCode < 200 || row.statusCode >= 300 || row.statusCode === 202) {
+      continue;
+    }
+    const method = row.method.toUpperCase();
+    if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+      continue;
+    }
+    if (row.path === '/api/mcp') {
+      const match = /^MCP\s+([a-z0-9_]+)/i.exec(row.summary.trim());
+      if (!match) continue;
+      const toolName = match[1];
+      if (toolName === 'run_board_clerk') {
+        if (!/\bexecute\b/i.test(row.summary)) continue;
+        count += 1;
+        continue;
+      }
+      if (toolName === 'wiki_query') {
+        if (!/\bcompound\b|\bsaveToWiki\b/i.test(row.summary)) continue;
+        count += 1;
+        continue;
+      }
+      if (isMutatingMcpToolCall(toolName)) {
+        count += 1;
+      }
+      continue;
+    }
+    count += 1;
+  }
+  return count;
 }
 
 // ---------------------------------------------------------------------------

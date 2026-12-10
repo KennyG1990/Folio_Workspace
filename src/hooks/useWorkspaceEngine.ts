@@ -265,6 +265,9 @@ export function useWorkspaceEngine(options?: UseWorkspaceEngineOptions) {
   const collabColorRef = useRef<string>(pickCollabColor(tabIdRef.current));
   const agentSyncInFlightRef = useRef<boolean>(false);
   const agentSyncPendingPagesRef = useRef<Record<string, NotionPage> | null>(null);
+  const flushInFlightRef = useRef<boolean>(false);
+  const flushQueuedRef = useRef<boolean>(false);
+  const lastServerSeqRef = useRef<number>(0);
   const autoSnapshotMetaRef = useRef<Record<string, { lastAt: number; lastHash: string }>>({});
   const autoSnapshotTimersRef = useRef<Record<string, number>>({});
 
@@ -321,6 +324,9 @@ export function useWorkspaceEngine(options?: UseWorkspaceEngineOptions) {
   focusedBlockIdRef.current = focusedBlockId;
   displayNameRef.current = displayName;
   workspacePagesRef.current = workspace.pages;
+  if (workspace.lastServerSeq > lastServerSeqRef.current) {
+    lastServerSeqRef.current = workspace.lastServerSeq;
+  }
 
   const setDisplayName = useCallback((name: string) => {
     const trimmed = name.trim().slice(0, 40) || 'Workspace Author';
@@ -506,45 +512,61 @@ export function useWorkspaceEngine(options?: UseWorkspaceEngineOptions) {
         return;
       }
 
+      if (currentWs && currentWs.lastServerSeq > lastServerSeqRef.current) {
+        lastServerSeqRef.current = currentWs.lastServerSeq;
+      }
+
+      // Coalesce concurrent sync triggers so rapid edits or multi-write MCP batches never cause a request storm
+      if (flushInFlightRef.current) {
+        flushQueuedRef.current = true;
+        return;
+      }
+
+      flushInFlightRef.current = true;
       const start = performance.now();
       setSyncStatus('syncing');
 
       try {
-        // 1. Push any queued encrypted CRDT envelopes in bounded chunks (<= 150 per request)
-        if (outboxRef.current.length > 0) {
-          const pendingAll = [...outboxRef.current];
-          const CHUNK_SIZE = 150;
-          for (let offset = 0; offset < pendingAll.length; offset += CHUNK_SIZE) {
-            const batch = pendingAll.slice(offset, offset + CHUNK_SIZE);
-            const wsId = activeWorkspaceIdRef.current;
-            const pushRes = await fetch('/api/sync/push', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              credentials: 'same-origin',
-              body: JSON.stringify({
-                workspaceId: wsId,
-                envelopes: batch,
-              }),
-            });
-            if (!pushRes.ok) {
-              break;
-            }
-            const pushedIds = new Set(batch.map((e) => e.opId ?? e.id));
-            outboxRef.current = outboxRef.current.filter(
-              (e) => !pushedIds.has(e.opId ?? e.id)
-            );
-            setPendingCount(outboxRef.current.length);
-            await savePendingOutbox(outboxRef.current, wsId);
-          }
-        }
+        let passes = 0;
+        do {
+          flushQueuedRef.current = false;
+          passes += 1;
 
-        // 2. Pull remote encrypted envelopes from SQLite
-        const wsId = activeWorkspaceIdRef.current;
-        const sinceSeq = currentWs?.lastServerSeq ?? 0;
-        const pullRes = await fetch(
-          `/api/sync/pull?workspaceId=${encodeURIComponent(wsId)}&sinceSeq=${sinceSeq}`,
-          { credentials: 'same-origin' }
-        );
+          // 1. Push any queued encrypted CRDT envelopes in bounded chunks (<= 150 per request)
+          if (outboxRef.current.length > 0) {
+            const pendingAll = [...outboxRef.current];
+            const CHUNK_SIZE = 150;
+            for (let offset = 0; offset < pendingAll.length; offset += CHUNK_SIZE) {
+              const batch = pendingAll.slice(offset, offset + CHUNK_SIZE);
+              const wsId = activeWorkspaceIdRef.current;
+              const pushRes = await fetch('/api/sync/push', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'same-origin',
+                body: JSON.stringify({
+                  workspaceId: wsId,
+                  envelopes: batch,
+                }),
+              });
+              if (!pushRes.ok) {
+                break;
+              }
+              const pushedIds = new Set(batch.map((e) => e.opId ?? e.id));
+              outboxRef.current = outboxRef.current.filter(
+                (e) => !pushedIds.has(e.opId ?? e.id)
+              );
+              setPendingCount(outboxRef.current.length);
+              await savePendingOutbox(outboxRef.current, wsId);
+            }
+          }
+
+          // 2. Pull remote encrypted envelopes from SQLite (using monotonic lastServerSeqRef)
+          const wsId = activeWorkspaceIdRef.current;
+          const sinceSeq = Math.max(lastServerSeqRef.current, currentWs?.lastServerSeq ?? 0);
+          const pullRes = await fetch(
+            `/api/sync/pull?workspaceId=${encodeURIComponent(wsId)}&sinceSeq=${sinceSeq}`,
+            { credentials: 'same-origin' }
+          );
         if (pullRes.ok) {
           const data = (await pullRes.json()) as {
             latestSeq: number;
@@ -577,6 +599,10 @@ export function useWorkspaceEngine(options?: UseWorkspaceEngineOptions) {
                 setVaultKeyMismatch(true);
               }
             }
+          }
+
+          if (data.latestSeq > lastServerSeqRef.current) {
+            lastServerSeqRef.current = data.latestSeq;
           }
 
           if (decryptedPages.length > 0 || data.latestSeq > sinceSeq) {
@@ -703,23 +729,56 @@ export function useWorkspaceEngine(options?: UseWorkspaceEngineOptions) {
                 ...prev,
                 pages: nextPages,
               };
-              void saveLocalWorkspace(nextWs);
-              for (const mp of mutatedForSync) {
-                void enqueueEncryptedPage(mp, nextPages);
-              }
+              void saveLocalWorkspace(nextWs, wsId);
               return nextWs;
             });
 
-            for (const id of ackIds) {
+            // Acknowledge applied MCP writes BEFORE pushing encrypted outbox so no concurrent pull re-applies them
+            const uniqueAckIds = Array.from(new Set(ackIds));
+            for (const id of uniqueAckIds) {
               await fetch(`/api/mcp/pending-writes/${encodeURIComponent(id)}/ack`, {
                 method: 'POST',
               }).catch(() => {});
             }
+
+            // Encrypt mutated pages outside React state updater and coalesce into a single follow-up push
+            if (mutatedForSync.length > 0) {
+              const dedupedByPage = new Map<string, NotionPage>();
+              for (const mp of mutatedForSync) {
+                dedupedByPage.set(mp.id, mp);
+              }
+              const envelopes: EncryptedEnvelope[] = [];
+              for (const page of dedupedByPage.values()) {
+                const { iv, ciphertext } = await encryptJson(key, page);
+                envelopes.push({
+                  id: `rec_${page.id}`,
+                  opId: `${page.id}:${page.hlc}`,
+                  entityType: 'page',
+                  entityId: page.id,
+                  hlc: page.hlc,
+                  deviceId: deviceIdRef.current,
+                  keyVersion: vaultState.keyVersion,
+                  iv,
+                  ciphertext,
+                  deleted: page.isTrashed,
+                });
+              }
+              const touched = new Set(dedupedByPage.keys());
+              outboxRef.current = [
+                ...outboxRef.current.filter((e) => !touched.has(e.entityId)),
+                ...envelopes,
+              ];
+              setPendingCount(outboxRef.current.length);
+              await savePendingOutbox(outboxRef.current, wsId);
+              flushQueuedRef.current = true;
+            }
+
             if (nextPagesSnapshot) {
               void syncAgentIndex(nextPagesSnapshot);
             }
           }
         }
+        } while (flushQueuedRef.current && passes < 3);
 
         // 4. Sync pending attachments and refresh counts
         await syncAllPendingAttachments().catch(() => {});
@@ -733,6 +792,8 @@ export function useWorkspaceEngine(options?: UseWorkspaceEngineOptions) {
         setSyncStatus(outboxRef.current.length > 0 ? 'pending' : 'synced');
       } catch {
         setSyncStatus('offline');
+      } finally {
+        flushInFlightRef.current = false;
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps

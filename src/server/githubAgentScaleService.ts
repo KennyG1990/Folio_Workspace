@@ -28,6 +28,13 @@ import {
 } from '../lib/githubAgentScaleEngine';
 import { getDecryptedGitHubToken } from './githubHub';
 import { evaluateMonolithDriftFirewall } from '../lib/recursiveWorkflowEngine';
+import {
+  DEFAULT_INDEPENDENT_VERIFIERS,
+  DEFAULT_PROTECTED_PATHS,
+  evaluateGatewayFenceCheck,
+  evaluateProtectedPathGuard,
+} from '../lib/recursiveAutonomyEngine';
+import type { GatewayOutcomeId, ResourceLeaseModeId, ResourceLeaseStateId } from '../types/notion';
 
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -148,6 +155,9 @@ export interface LandChangesetInput {
   authorActor?: string;
   mode?: 'auto' | 'staged_local' | 'live_github';
   idempotencyKey?: string;
+  leaseId?: string;
+  fencingToken?: number;
+  isDirectHumanAdmin?: boolean;
   files: ChangesetFileInput[];
   allowDestructiveShrink?: boolean;
   humanConfirmedDestructive?: boolean;
@@ -158,6 +168,7 @@ export interface LandChangesetInput {
 export interface DryRunChangesetResult {
   ok: boolean;
   statusCode: number;
+  gatewayOutcome?: GatewayOutcomeId;
   errorCode?: string;
   errorMessage?: string;
   repoFullName?: string;
@@ -185,6 +196,7 @@ export interface DryRunChangesetResult {
 export interface LandChangesetResult {
   ok: boolean;
   statusCode: number;
+  gatewayOutcome?: GatewayOutcomeId;
   idempotentReplay?: boolean;
   errorCode?: string;
   errorMessage?: string;
@@ -614,11 +626,41 @@ export async function dryRunCheckoutFreeChangeset(
         return {
           ok: false,
           statusCode: 409,
+          gatewayOutcome: 'denied',
           errorCode: 'MONOLITH_DRIFT_BLOCKED',
           errorMessage: `Anti-500KB Monolith Firewall blocked "${f.filePath}": ${fw.reasons.join('; ')}. ${fw.remediation}`,
         };
       }
     }
+  }
+
+  // BR-004: Protect acceptance tests & canonical workflow paths from builder modification
+  const pilotCfgDry = await prisma.autonomyPilotConfig.findFirst({
+    where: { workspaceId: 'default' },
+  });
+  const dryProtectedPaths = safeJsonParse<string[]>(
+    pilotCfgDry?.protectedPathsJson,
+    DEFAULT_PROTECTED_PATHS
+  );
+  const dryVerifiers = safeJsonParse<string[]>(
+    pilotCfgDry?.independentVerifiersJson,
+    DEFAULT_INDEPENDENT_VERIFIERS
+  );
+  const dryPathGuard = evaluateProtectedPathGuard({
+    actor: String(input.authorActor || 'workspace-user'),
+    filePaths: validated.files.map((f) => f.filePath),
+    protectedPaths: dryProtectedPaths,
+    independentVerifiers: dryVerifiers,
+    isDirectHumanAdmin: input.isDirectHumanAdmin,
+  });
+  if (!dryPathGuard.allowed) {
+    return {
+      ok: false,
+      statusCode: 409,
+      gatewayOutcome: 'denied',
+      errorCode: 'PROTECTED_PATH_DENIED',
+      errorMessage: dryPathGuard.message,
+    };
   }
 
   const { byPath } = await loadExistingDocsMap(prisma, parsedRepo.fullName);
@@ -670,6 +712,7 @@ export async function dryRunCheckoutFreeChangeset(
     return {
       ok: false,
       statusCode: 409,
+      gatewayOutcome: 'denied',
       errorCode: wipe.errorCode,
       errorMessage: wipe.errorMessage,
       repoFullName: parsedRepo.fullName,
@@ -683,6 +726,7 @@ export async function dryRunCheckoutFreeChangeset(
   return {
     ok: true,
     statusCode: 200,
+    gatewayOutcome: 'accepted',
     repoFullName: parsedRepo.fullName,
     branch,
     triage,
@@ -903,10 +947,73 @@ export async function landCheckoutFreeChangeset(
         return {
           ok: false,
           statusCode: 409,
+          gatewayOutcome: 'denied',
           errorCode: 'MONOLITH_DRIFT_BLOCKED',
           errorMessage: `Anti-500KB Monolith Firewall blocked "${f.filePath}": ${fw.reasons.join('; ')}. ${fw.remediation}`,
         };
       }
+    }
+  }
+
+  // BR-004: Protect acceptance tests & canonical workflow paths from builder modification
+  const pilotCfg = await prisma.autonomyPilotConfig.findFirst({
+    where: { workspaceId: 'default' },
+  });
+  const protectedPaths = safeJsonParse<string[]>(
+    pilotCfg?.protectedPathsJson,
+    DEFAULT_PROTECTED_PATHS
+  );
+  const independentVerifiers = safeJsonParse<string[]>(
+    pilotCfg?.independentVerifiersJson,
+    DEFAULT_INDEPENDENT_VERIFIERS
+  );
+  const pathGuard = evaluateProtectedPathGuard({
+    actor: String(input.authorActor || 'workspace-user'),
+    filePaths: validated.files.map((f) => f.filePath),
+    protectedPaths,
+    independentVerifiers,
+    isDirectHumanAdmin: input.isDirectHumanAdmin,
+  });
+  if (!pathGuard.allowed) {
+    return {
+      ok: false,
+      statusCode: 409,
+      gatewayOutcome: 'denied',
+      errorCode: 'PROTECTED_PATH_DENIED',
+      errorMessage: pathGuard.message,
+    };
+  }
+
+  // BR-010: If leaseId or fencingToken is provided, deterministically enforce fenced claim before write
+  if (input.leaseId || input.fencingToken !== undefined) {
+    const leaseRow = input.leaseId
+      ? await prisma.resourceLock.findUnique({ where: { id: input.leaseId } })
+      : null;
+    const fenceCheck = evaluateGatewayFenceCheck({
+      lease: leaseRow
+        ? {
+            id: leaseRow.id,
+            lockKey: leaseRow.lockKey,
+            holderActor: leaseRow.holderActor,
+            leaseToken: leaseRow.leaseToken,
+            fencingToken: leaseRow.fencingToken ?? 1,
+            leaseState: (leaseRow.leaseState as ResourceLeaseStateId) || 'active',
+            leaseMode: (leaseRow.leaseMode as ResourceLeaseModeId) || 'exclusive',
+            expiresAt: leaseRow.expiresAt.toISOString(),
+          }
+        : null,
+      actor: String(input.authorActor || 'workspace-user'),
+      providedLeaseId: input.leaseId ?? null,
+      providedFencingToken: input.fencingToken ?? null,
+    });
+    if (!fenceCheck.allowed) {
+      return {
+        ok: false,
+        statusCode: fenceCheck.statusCode,
+        gatewayOutcome: fenceCheck.gatewayOutcome,
+        errorCode: fenceCheck.errorCode,
+        errorMessage: fenceCheck.message,
+      };
     }
   }
 
@@ -923,7 +1030,7 @@ export async function landCheckoutFreeChangeset(
   });
 
   // Serialize per-repo read-validate-backup-commit execution
-  return withRepoChangesetMutex(parsedRepo.fullName, async () => {
+  return withRepoChangesetMutex<LandChangesetResult>(parsedRepo.fullName, async () => {
     // 1. Check idempotency key before mutating anything
     if (idempotencyKey) {
       const existingReceipt = await prisma.gitHubChangesetReceipt.findUnique({
@@ -955,6 +1062,7 @@ export async function landCheckoutFreeChangeset(
       return {
         ok: false,
         statusCode: 409,
+        gatewayOutcome: 'conflict',
         errorCode: cas.errorCode,
         errorMessage: cas.errorMessage,
       };
@@ -968,6 +1076,7 @@ export async function landCheckoutFreeChangeset(
       return {
         ok: false,
         statusCode: 409,
+        gatewayOutcome: 'denied',
         errorCode: wipe.errorCode,
         errorMessage: wipe.errorMessage,
       };
@@ -1019,11 +1128,12 @@ export async function landCheckoutFreeChangeset(
         return {
           ok: false,
           statusCode: code === 'CAS_REMOTE_REF_CONFLICT' ? 409 : 502,
+          gatewayOutcome: code === 'CAS_REMOTE_REF_CONFLICT' ? 'conflict' : 'unknown_outcome',
           errorCode: code || 'GITHUB_GIT_DATA_API_FAILED',
           errorMessage:
             err instanceof Error
               ? err.message
-              : 'GitHub Git Data API commit failed; local mirror remains untouched.',
+              : 'GitHub Git Data API commit failed; reconcile remote branch before retrying.',
         };
       }
     }
@@ -1253,6 +1363,7 @@ export async function landCheckoutFreeChangeset(
     return {
       ok: true,
       statusCode: 201,
+      gatewayOutcome: 'accepted',
       receipt: mapReceiptRow(savedReceipt),
       triage,
     };
@@ -1261,6 +1372,7 @@ export async function landCheckoutFreeChangeset(
     return {
       ok: false,
       statusCode: code?.startsWith('CAS_') ? 409 : 500,
+      gatewayOutcome: code?.startsWith('CAS_') ? 'conflict' : 'unknown_outcome',
       errorCode: code || 'CHANGESET_TRANSACTION_FAILED',
       errorMessage: err instanceof Error ? err.message : 'Changeset transaction failed.',
     };

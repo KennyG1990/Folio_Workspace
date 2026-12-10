@@ -30,6 +30,7 @@ import type {
   GuardrailsOverviewResponse,
 } from '../types/notion';
 import { MissionControlPanel } from './MissionControlPanel';
+import { AutonomyPilotPanel } from './AutonomyPilotPanel';
 
 interface GuardrailsViewProps {
   wsEventTick?: number;
@@ -37,7 +38,13 @@ interface GuardrailsViewProps {
   onOpenPermissions?: () => void;
 }
 
-type GuardrailsTab = 'mission_control' | 'rules' | 'incidents' | 'locks_proofs' | 'simulator_hooks';
+type GuardrailsTab =
+  | 'mission_control'
+  | 'autonomy_pilot'
+  | 'rules'
+  | 'incidents'
+  | 'locks_proofs'
+  | 'simulator_hooks';
 type HookSnippetKind = 'bash_git' | 'python_deploy' | 'claude_hook';
 
 const RULE_TYPE_META: Record<
@@ -106,6 +113,20 @@ const RULE_TYPE_META: Record<
     hint: 'Compile into the strictly capped behavioral invariants block injected into project resume briefs.',
     defaultPlane: 'brief_only',
     defaultActions: '*',
+  },
+  protected_paths: {
+    label: 'Protected Acceptance Paths (BR-004)',
+    shortLabel: 'Protected Paths',
+    hint: 'Block builders from editing protected acceptance tests, CI workflows, or policy schemas; require independent verifier or TEST_DISPUTED escalation.',
+    defaultPlane: 'both',
+    defaultActions: 'land_github_changeset, git_push, append_markdown',
+  },
+  equivalent_failure_cap: {
+    label: '2-Failure Stop Gate (BR-019)',
+    shortLabel: '2-Fail Stop',
+    hint: 'Halt blind retries after consecutive equivalent task failures unless approachChanged=true or a human intervenes.',
+    defaultPlane: 'both',
+    defaultActions: 'land_github_changeset, update_handoff_thread, deploy',
   },
 };
 
@@ -295,6 +316,20 @@ function buildConfigFromForm(form: RuleFormState): Record<string, unknown> {
     case 'brief_invariant':
       return {
         invariantText: (form.invariantText || form.description || form.name).trim(),
+      };
+    case 'protected_paths':
+      return {
+        protectedPaths: [
+          'tests/acceptance/**',
+          '*.acceptance.test.*',
+          '.github/workflows/**',
+          'prisma/schema.prisma',
+        ],
+        independentVerifiers: ['human-ken', 'ci-verifier', 'claude-reviewer', 'gemini-auditor'],
+      };
+    case 'equivalent_failure_cap':
+      return {
+        maxEquivalentFailures: Math.max(1, Number(form.maxCount) || 2),
       };
   }
 }
@@ -980,6 +1015,7 @@ if code != 200 or not data.get("allowed"):
           {(
             [
               { id: 'mission_control', label: 'Mission Control', count: null },
+              { id: 'autonomy_pilot', label: 'Autonomy Pilot', count: null },
               { id: 'rules', label: 'Enforcement Rules', count: stats?.totalRules ?? 0 },
               { id: 'incidents', label: 'Drift Incidents', count: stats?.totalIncidents ?? 0 },
               {
@@ -1020,6 +1056,15 @@ if code != 200 or not data.get("allowed"):
           <MissionControlPanel
             wsEventTick={wsEventTick}
             onDataChanged={() => void loadOverview()}
+          />
+        )}
+
+        {/* TAB 0.5: PHASE 1 RECURSIVE AUTONOMY PILOT */}
+        {activeTab === 'autonomy_pilot' && (
+          <AutonomyPilotPanel
+            wsEventTick={wsEventTick}
+            onDataChanged={() => void loadOverview()}
+            onOpenPermissions={onOpenPermissions}
           />
         )}
 
