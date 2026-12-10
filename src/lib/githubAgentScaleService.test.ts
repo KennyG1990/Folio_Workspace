@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { PrismaClient } from '@prisma/client';
 import {
   computeGitBlobSha1,
@@ -21,6 +22,7 @@ import {
 } from '../server/githubAgentScaleService';
 import { executeDelegatedTool, type DelegationActorContext } from '../server/delegationService';
 import { encryptSecretValue } from '../server/secretsVault';
+import { seedDefaultGitHubHub } from '../server/githubHub';
 
 let tmpDir = '';
 let tmpDbPath = '';
@@ -29,8 +31,23 @@ let prisma: PrismaClient;
 before(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'folio-agent-scale-suite-'));
   tmpDbPath = path.join(tmpDir, 'folio-isolated.db');
-  const srcDb = path.resolve(process.cwd(), 'prisma/folio.db');
-  fs.copyFileSync(srcDb, tmpDbPath);
+  // Build a fresh database from the schema rather than copying a local
+  // prisma/folio.db, which is per-install data and is not in the repo.
+  execFileSync(
+    process.execPath,
+    [
+      path.resolve(process.cwd(), 'node_modules/prisma/build/index.js'),
+      'db',
+      'push',
+      '--schema',
+      path.resolve(process.cwd(), 'prisma/schema.prisma'),
+      '--skip-generate',
+    ],
+    {
+      env: { ...process.env, DATABASE_URL: `file:${tmpDbPath}` },
+      stdio: 'pipe',
+    }
+  );
 
   prisma = new PrismaClient({
     datasources: {
@@ -40,6 +57,7 @@ before(async () => {
     },
   });
   await prisma.$connect();
+  await seedDefaultGitHubHub(prisma);
   await ensureAgentScaleGitHubSeeded(prisma);
 });
 
