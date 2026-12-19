@@ -154,8 +154,8 @@ export interface WorkspacePersonaPreferences {
 }
 
 export const DEFAULT_PERSONA_PREFERENCES: WorkspacePersonaPreferences = {
-  personaId: 'business',
-  developerToolsEnabled: false,
+  personaId: 'software',
+  developerToolsEnabled: true,
   onboardingCompleted: false,
 };
 

@@ -51,6 +51,7 @@ import type {
   PageStyle,
 } from '../types/notion';
 import { pageToMarkdown } from '../lib/markdown';
+import { formatTopBarViewTitle } from '../lib/workspaceHubNavigation';
 import { InboxPopover } from './InboxPopover';
 
 interface TopBarProps {
@@ -222,112 +223,7 @@ export function TopBar({
           </button>
         )}
 
-        {activeView === 'home' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <Home className="h-3.5 w-3.5 opacity-75" />
-            <span>Home</span>
-          </div>
-        ) : activeView === 'library' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <Library className="h-3.5 w-3.5 opacity-75" />
-            <span>Library</span>
-          </div>
-        ) : activeView === 'meetings' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <Calendar className="h-3.5 w-3.5 opacity-75" />
-            <span>Meetings</span>
-          </div>
-        ) : activeView === 'projects' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <FolderKanban className="h-3.5 w-3.5 opacity-75" />
-            <span>Projects</span>
-          </div>
-        ) : activeView === 'clients' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <Users className="h-3.5 w-3.5 opacity-75" />
-            <span>Clients</span>
-          </div>
-        ) : activeView === 'jarvis-agent' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <Bot className="h-3.5 w-3.5 opacity-75" />
-            <span>{agentDisplayName}</span>
-          </div>
-        ) : activeView === 'agent-board' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <Bot className="h-3.5 w-3.5 opacity-75" />
-            <span>Chat &amp; Handoffs</span>
-          </div>
-        ) : activeView === 'github-hub' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <GitBranch className="h-3.5 w-3.5 opacity-75" />
-            <span>GitHub &amp; Actions</span>
-          </div>
-        ) : activeView === 'enterprise-hub' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <Sliders className="h-3.5 w-3.5 opacity-75" />
-            <span>Automations &amp; Storage</span>
-          </div>
-        ) : activeView === 'external-databases' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <Network className="h-3.5 w-3.5 opacity-75" />
-            <span>External Databases</span>
-          </div>
-        ) : activeView === 'guide' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <BookOpen className="h-3.5 w-3.5 opacity-75" />
-            <span>Guide &amp; Handbook</span>
-          </div>
-        ) : activeView === 'discord-bots' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <Bot className="h-3.5 w-3.5 opacity-75" />
-            <span>Discord Bots</span>
-          </div>
-        ) : activeView === 'knowledge-graph' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <GitBranch className="h-3.5 w-3.5 opacity-75" />
-            <span>Knowledge Graph</span>
-          </div>
-        ) : activeView === 'llm-wiki' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <BookMarked className="h-3.5 w-3.5 opacity-75" />
-            <span>LLM Wiki</span>
-          </div>
-        ) : activeView === 'notebooklm' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <BookOpen className="h-3.5 w-3.5 opacity-75" />
-            <span>NotebookLM Library</span>
-          </div>
-        ) : activeView === 'api-registry' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <Terminal className="h-3.5 w-3.5 opacity-75" />
-            <span>API &amp; MCP Registry</span>
-          </div>
-        ) : activeView === 'daily-notes' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <CalendarDays className="h-3.5 w-3.5 opacity-75" />
-            <span>Daily Notes &amp; Timeline</span>
-          </div>
-        ) : activeView === 'typed-objects' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <Shapes className="h-3.5 w-3.5 opacity-75" />
-            <span>Typed Objects &amp; Schemas</span>
-          </div>
-        ) : activeView === 'active-project-readiness' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <ShieldCheck className="h-3.5 w-3.5 opacity-75" />
-            <span>Active-Project Readiness</span>
-          </div>
-        ) : activeView === 'context-compactor' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <Archive className="h-3.5 w-3.5 opacity-75" />
-            <span>Context Compactor</span>
-          </div>
-        ) : activeView === 'guardrails' ? (
-          <div className="flex items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]">
-            <Shield className="h-3.5 w-3.5 opacity-75" />
-            <span>Guardrails &amp; Enforcement</span>
-          </div>
-        ) : page ? (
+        {activeView === 'page' && page ? (
           <div
             data-testid="topbar-page-title"
             className="flex min-w-0 items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#2F2E2B] dark:text-[#E6E5E1]"
@@ -337,6 +233,63 @@ export function TopBar({
             </span>
             <span className="max-w-[360px] truncate">{page.title || 'Untitled'}</span>
           </div>
+        ) : activeView !== 'page' ? (
+          (() => {
+            const titleInfo = formatTopBarViewTitle(activeView, agentDisplayName);
+            return (
+              <div
+                data-testid="topbar-view-title"
+                className="flex min-w-0 items-center gap-1.5 px-1.5 text-[13px] font-medium text-[#37352F] dark:text-[#E6E5E1]"
+              >
+                {activeView === 'home' ? (
+                  <Home className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                ) : activeView === 'projects' ? (
+                  <FolderKanban className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                ) : activeView === 'meetings' ? (
+                  <Calendar className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                ) : activeView === 'clients' ? (
+                  <Users className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                ) : activeView === 'jarvis-agent' || activeView === 'discord-bots' ? (
+                  <Bot className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                ) : activeView === 'guardrails' ? (
+                  <Shield className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                ) : activeView === 'agent-board' ? (
+                  <MessageSquare className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                ) : activeView === 'context-compactor' ? (
+                  <Archive className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                ) : activeView === 'active-project-readiness' ? (
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                ) : activeView === 'library' ? (
+                  <Library className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                ) : activeView === 'daily-notes' ? (
+                  <CalendarDays className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                ) : activeView === 'llm-wiki' ? (
+                  <BookMarked className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                ) : activeView === 'notebooklm' || activeView === 'guide' ? (
+                  <BookOpen className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                ) : activeView === 'typed-objects' ? (
+                  <Shapes className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                ) : activeView === 'enterprise-hub' ? (
+                  <Sliders className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                ) : activeView === 'api-registry' ? (
+                  <Terminal className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                ) : activeView === 'external-databases' ? (
+                  <Network className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                ) : (
+                  <GitBranch className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                )}
+                {titleInfo.parentLabel && (
+                  <>
+                    <span className="text-[#787774] dark:text-[#9B9A97]">
+                      {titleInfo.parentLabel}
+                    </span>
+                    <span className="text-[#B8B6B0] dark:text-[#555450]">/</span>
+                  </>
+                )}
+                <span className="truncate">{titleInfo.label}</span>
+              </div>
+            );
+          })()
         ) : null}
       </div>
 
