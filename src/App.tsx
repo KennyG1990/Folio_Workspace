@@ -3,7 +3,9 @@ import { useWorkspaceEngine } from './hooks/useWorkspaceEngine';
 import { usePresenceTransition } from './hooks/usePresenceTransition';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
+import { UnifiedHubShell } from './components/UnifiedHubShell';
 import { PageBreadcrumbBar } from './components/PageBreadcrumbBar';
+import { shouldBypassPublicLandingGate } from './lib/workspaceHubNavigation';
 import { DayNightTransitionVeil } from './components/DayNightTransitionVeil';
 import { AeroBackdropLayer } from './components/AeroBackdropLayer';
 import {
@@ -1955,7 +1957,22 @@ export default function App() {
     );
   }
 
-  if (authLoaded && !authUser && !offlineBypass && !sandboxActive && !showAuthScreen) {
+  const landingRequested =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('landing') === '1';
+
+  const shouldEnterWorkspace = shouldBypassPublicLandingGate({
+    authLoaded,
+    hasAuthUser: Boolean(authUser),
+    accountCount,
+    publicDemoMode,
+    offlineBypass,
+    sandboxActive,
+    showAuthScreen,
+    landingRequested,
+  });
+
+  if (authLoaded && !shouldEnterWorkspace && !showAuthScreen) {
     return (
       <>
         <PublicSaasLandingPage
@@ -4189,14 +4206,14 @@ export default function App() {
         {sandboxActive && !authUser && (
           <div
             data-testid="sandbox-conversion-bar"
-            className="flex min-h-10 flex-wrap items-center justify-between gap-2 border-b border-black/[0.08] bg-[#F7F6F3] px-3.5 py-1.5 text-xs text-[#37352F] dark:border-white/[0.1] dark:bg-[#222220] dark:text-[#E6E5E1]"
+            className="flex min-h-9 flex-wrap items-center justify-between gap-2 border-b border-black/[0.08] bg-[#F7F6F3] px-3.5 py-1 text-xs text-[#37352F] dark:border-white/[0.1] dark:bg-[#222220] dark:text-[#E6E5E1]"
           >
             <div className="flex min-w-0 items-center gap-2 truncate">
               <span className="font-semibold text-[#0F7B6C] dark:text-[#4DAB9A]">
-                Isolated Browser Sandbox
+                Browser Sandbox
               </span>
               <span className="hidden text-[#6B6963] sm:inline dark:text-[#A8A7A2]">
-                · Changes stay in your browser only — explore projects, Today time-blocking &amp; portals freely.
+                · Changes stay local to this browser.
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
@@ -4209,7 +4226,7 @@ export default function App() {
                 }}
                 className="whitespace-nowrap rounded-md border border-black/[0.12] bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#37352F] hover:bg-black/[0.03] dark:border-white/[0.14] dark:bg-[#2B2B29] dark:text-[#E6E5E1]"
               >
-                Import Linear / Trello
+                Import Workspace
               </button>
               <button
                 type="button"
@@ -4219,27 +4236,12 @@ export default function App() {
                   if (typeof window !== 'undefined') {
                     const url = new URL(window.location.href);
                     url.searchParams.delete('sandbox');
-                    window.history.replaceState(null, '', url.pathname + url.search + '#calculator');
+                    window.history.replaceState(null, '', url.pathname + url.search);
                   }
                 }}
-                className="whitespace-nowrap px-2 py-1 text-[11.5px] text-[#6B6963] hover:text-[#37352F] dark:text-[#A8A7A2] dark:hover:text-white"
+                className="whitespace-nowrap px-2 py-1 text-[11.5px] font-medium text-[#6B6963] hover:text-[#37352F] dark:text-[#A8A7A2] dark:hover:text-white"
               >
-                Payback Calculator
-              </button>
-              <button
-                type="button"
-                data-testid="sandbox-save-account-btn"
-                onClick={() => {
-                  setSandboxActive(false);
-                  if (typeof window !== 'undefined') {
-                    const url = new URL(window.location.href);
-                    url.searchParams.delete('sandbox');
-                    window.history.replaceState(null, '', url.pathname + url.search + '#pricing');
-                  }
-                }}
-                className="whitespace-nowrap rounded-md bg-[#2383E2] px-3 py-1 text-[11.5px] font-semibold text-white transition-colors hover:bg-[#1A73CC]"
-              >
-                Get Launch License — $19
+                Exit Sandbox
               </button>
             </div>
           </div>
@@ -4367,6 +4369,11 @@ export default function App() {
 
         <div className="relative flex flex-1 min-h-0 overflow-hidden">
           <main className="flex-1 min-w-0 overflow-y-auto pb-20 md:pb-0">
+          <UnifiedHubShell
+            activeView={activeView}
+            openAgentBlockers={openAgentBlockers}
+            onSelectView={(nextView) => navigateToView(nextView)}
+          >
           <Suspense fallback={<ViewLoadingFallback />}>
           {activeView === 'home' ? (
             <HomeContinuityView
@@ -4995,6 +5002,7 @@ export default function App() {
             </div>
           )}
           </Suspense>
+          </UnifiedHubShell>
           </main>
 
           {/* Global Side-by-Side Board / Page Peek (works alongside Library, Home, Projects, or Page) */}

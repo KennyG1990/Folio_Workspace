@@ -3,8 +3,6 @@ import { createPortal } from 'react-dom';
 import {
   Archive,
   ArrowUpCircle,
-  BookMarked,
-  BookOpen,
   Bot,
   Calendar,
   CalendarDays,
@@ -32,7 +30,6 @@ import {
   MessageSquarePlus,
   Mic,
   MoreHorizontal,
-  Network,
   PanelLeftClose,
   Pin,
   PlayCircle,
@@ -40,10 +37,8 @@ import {
   RefreshCw,
   RotateCcw,
   Settings,
-  Shapes,
   Shield,
   ShieldCheck,
-  Sliders,
   SlidersHorizontal,
   SquarePen,
   Star,
@@ -81,6 +76,10 @@ import {
   type WorkspacePersonaId,
   type WorkspacePersonaPreferences,
 } from '../lib/meetingAndPersonaEngine';
+import {
+  getPrimaryNavActiveKey,
+  resolveClientsTabVisibility,
+} from '../lib/workspaceHubNavigation';
 
 interface SidebarProps {
   workspaceName: string;
@@ -153,7 +152,7 @@ interface SidebarProps {
 }
 
 interface SidebarSectionVisibility {
-  clientsTab: boolean;
+  clientsTab: boolean | null;
   upcomingEvents: boolean;
   recents: boolean;
   favorites: boolean;
@@ -161,7 +160,7 @@ interface SidebarSectionVisibility {
   privatePages: boolean;
 }
 
-const SIDEBAR_SECTIONS_STORAGE_KEY = 'folio_sidebar_sections_v1';
+const SIDEBAR_SECTIONS_STORAGE_KEY = 'folio_sidebar_sections_v2';
 
 function loadSectionVisibility(): SidebarSectionVisibility {
   try {
@@ -169,7 +168,7 @@ function loadSectionVisibility(): SidebarSectionVisibility {
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<SidebarSectionVisibility>;
       return {
-        clientsTab: parsed.clientsTab !== false,
+        clientsTab: typeof parsed.clientsTab === 'boolean' ? parsed.clientsTab : null,
         upcomingEvents: parsed.upcomingEvents !== false,
         recents: parsed.recents !== false,
         favorites: parsed.favorites !== false,
@@ -181,7 +180,7 @@ function loadSectionVisibility(): SidebarSectionVisibility {
     // ignore storage errors
   }
   return {
-    clientsTab: true,
+    clientsTab: null,
     upcomingEvents: true,
     recents: true,
     favorites: true,
@@ -700,6 +699,11 @@ export function Sidebar({
     () => new Set(resolveVisibleHubIds(personaPrefs.developerToolsEnabled)),
     [personaPrefs.developerToolsEnabled]
   );
+  const primaryNavKey = getPrimaryNavActiveKey(activeView);
+  const showClientsNav = resolveClientsTabVisibility(
+    personaPrefs.personaId,
+    sectionVis.clientsTab
+  );
 
   const spaceDisplayLabel =
     authUser?.displayName
@@ -817,7 +821,7 @@ export function Sidebar({
           </button>
         </div>
 
-        {/* 3. Unified Cohesive Navigation Group (replaces split horizontal pills + vertical list) */}
+        {/* 3. Streamlined Primary Navigation (7 core workspaces + opt-in Clients) */}
         <nav aria-label="Primary navigation" className="space-y-0.5 px-2.5 py-1 text-[13px]">
           <button
             type="button"
@@ -827,7 +831,7 @@ export function Sidebar({
               onCloseMobile();
             }}
             className={`flex h-[31px] w-full items-center justify-between rounded-lg px-2.5 transition-colors ${
-              activeView === 'home'
+              primaryNavKey === 'home'
                 ? 'bg-black/[0.07] font-semibold text-[#2F2E2B] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
                 : 'text-[#5A5852] hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#B4B3AE] dark:hover:bg-white/[0.055] dark:hover:text-[#F1F1EF]'
             }`}
@@ -843,6 +847,36 @@ export function Sidebar({
             )}
           </button>
 
+          {(onSelectGuardrails || visibleHubSet.has('agent-board')) && (
+            <button
+              type="button"
+              data-testid="sidebar-mission-control-btn"
+              onClick={() => {
+                if (onSelectGuardrails) {
+                  onSelectGuardrails();
+                } else {
+                  onSelectAgentBoard();
+                }
+                onCloseMobile();
+              }}
+              className={`flex h-[31px] w-full items-center justify-between rounded-lg px-2.5 transition-colors ${
+                primaryNavKey === 'mission-control'
+                  ? 'bg-black/[0.07] font-semibold text-[#2F2E2B] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
+                  : 'text-[#5A5852] hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#B4B3AE] dark:hover:bg-white/[0.055] dark:hover:text-[#F1F1EF]'
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                <Shield className="h-4 w-4 shrink-0 opacity-85" />
+                <span>Mission Control</span>
+              </span>
+              {openAgentBlockers > 0 && (
+                <span className="font-mono text-[11px] font-semibold tabular-nums text-red-600 dark:text-red-400">
+                  {openAgentBlockers}
+                </span>
+              )}
+            </button>
+          )}
+
           <button
             type="button"
             data-testid="sidebar-projects-btn"
@@ -851,7 +885,7 @@ export function Sidebar({
               onCloseMobile();
             }}
             className={`flex h-[31px] w-full items-center gap-2.5 rounded-lg px-2.5 transition-colors ${
-              activeView === 'projects'
+              primaryNavKey === 'projects'
                 ? 'bg-black/[0.07] font-semibold text-[#2F2E2B] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
                 : 'text-[#5A5852] hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#B4B3AE] dark:hover:bg-white/[0.055] dark:hover:text-[#F1F1EF]'
             }`}
@@ -859,25 +893,6 @@ export function Sidebar({
             <FolderKanban className="h-4 w-4 shrink-0 opacity-85" />
             <span>Projects</span>
           </button>
-
-          {sectionVis.clientsTab && onSelectClients && (
-            <button
-              type="button"
-              data-testid="sidebar-clients-btn"
-              onClick={() => {
-                onSelectClients();
-                onCloseMobile();
-              }}
-              className={`flex h-[31px] w-full items-center gap-2.5 rounded-lg px-2.5 transition-colors ${
-                activeView === 'clients'
-                  ? 'bg-black/[0.07] font-semibold text-[#2F2E2B] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
-                  : 'text-[#5A5852] hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#B4B3AE] dark:hover:bg-white/[0.055] dark:hover:text-[#F1F1EF]'
-              }`}
-            >
-              <Users className="h-4 w-4 shrink-0 opacity-85" />
-              <span>Clients</span>
-            </button>
-          )}
 
           <button
             type="button"
@@ -887,14 +902,33 @@ export function Sidebar({
               onCloseMobile();
             }}
             className={`flex h-[31px] w-full items-center gap-2.5 rounded-lg px-2.5 transition-colors ${
-              activeView === 'library'
+              primaryNavKey === 'knowledge'
                 ? 'bg-black/[0.07] font-semibold text-[#2F2E2B] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
                 : 'text-[#5A5852] hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#B4B3AE] dark:hover:bg-white/[0.055] dark:hover:text-[#F1F1EF]'
             }`}
           >
             <Library className="h-4 w-4 shrink-0 opacity-85" />
-            <span>Library</span>
+            <span>Knowledge</span>
           </button>
+
+          {personaPrefs.developerToolsEnabled && (
+            <button
+              type="button"
+              data-testid="sidebar-integrations-btn"
+              onClick={() => {
+                onSelectGitHubHub();
+                onCloseMobile();
+              }}
+              className={`flex h-[31px] w-full items-center gap-2.5 rounded-lg px-2.5 transition-colors ${
+                primaryNavKey === 'integrations'
+                  ? 'bg-black/[0.07] font-semibold text-[#2F2E2B] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
+                  : 'text-[#5A5852] hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#B4B3AE] dark:hover:bg-white/[0.055] dark:hover:text-[#F1F1EF]'
+              }`}
+            >
+              <GitBranch className="h-4 w-4 shrink-0 opacity-85" />
+              <span>Integrations</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -904,7 +938,7 @@ export function Sidebar({
               onCloseMobile();
             }}
             className={`flex h-[31px] w-full items-center gap-2.5 rounded-lg px-2.5 transition-colors ${
-              activeView === 'meetings'
+              primaryNavKey === 'meetings'
                 ? 'bg-black/[0.07] font-semibold text-[#2F2E2B] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
                 : 'text-[#5A5852] hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#B4B3AE] dark:hover:bg-white/[0.055] dark:hover:text-[#F1F1EF]'
             }`}
@@ -922,13 +956,32 @@ export function Sidebar({
                 onCloseMobile();
               }}
               className={`flex h-[31px] w-full items-center gap-2.5 rounded-lg px-2.5 transition-colors ${
-                activeView === 'jarvis-agent'
+                primaryNavKey === 'jarvis-agent'
                   ? 'bg-black/[0.07] font-semibold text-[#2F2E2B] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
                   : 'text-[#5A5852] hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#B4B3AE] dark:hover:bg-white/[0.055] dark:hover:text-[#F1F1EF]'
               }`}
             >
               <Bot className="h-4 w-4 shrink-0 opacity-85" />
               <span className="truncate">{jarvisAgentName}</span>
+            </button>
+          )}
+
+          {showClientsNav && onSelectClients && (
+            <button
+              type="button"
+              data-testid="sidebar-clients-btn"
+              onClick={() => {
+                onSelectClients();
+                onCloseMobile();
+              }}
+              className={`flex h-[31px] w-full items-center gap-2.5 rounded-lg px-2.5 transition-colors ${
+                primaryNavKey === 'clients'
+                  ? 'bg-black/[0.07] font-semibold text-[#2F2E2B] dark:bg-white/[0.1] dark:text-[#F1F1EF]'
+                  : 'text-[#5A5852] hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#B4B3AE] dark:hover:bg-white/[0.055] dark:hover:text-[#F1F1EF]'
+              }`}
+            >
+              <Users className="h-4 w-4 shrink-0 opacity-85" />
+              <span>Clients</span>
             </button>
           )}
         </nav>
@@ -1198,7 +1251,7 @@ export function Sidebar({
             }`}
           >
             <LayoutGrid className="h-3.5 w-3.5 shrink-0 opacity-85" />
-            <span className="truncate">Apps &amp; Hubs</span>
+            <span className="truncate">Tools</span>
           </button>
 
           {/* Keep quiet honest sync state accessible in DOM */}
@@ -1425,24 +1478,79 @@ export function Sidebar({
           document.body
         )}
 
-      {/* Portaled "Apps & Hubs" Grouped Switcher */}
+      {/* Portaled "Tools & Quick Actions" Popover (replaces 16-item fragmented hub dump) */}
       {hubsOpen &&
         typeof document !== 'undefined' &&
         createPortal(
           <div
             ref={hubsFlyoutRef}
             role="menu"
-            aria-label="Workspace apps and hubs"
+            aria-label="Workspace tools and quick actions"
             data-testid="sidebar-hubs-popover"
             style={{
               left: `${moreAnchorRect?.left ?? 244}px`,
               bottom: `${moreAnchorRect?.bottom ?? 52}px`,
             }}
-            className="fixed z-50 max-h-[78vh] w-[268px] overflow-y-auto rounded-2xl border border-black/[0.08] bg-white p-2 text-[12.5px] shadow-2xl dark:border-white/[0.11] dark:bg-[#252524]"
+            className="fixed z-50 max-h-[78vh] w-[256px] overflow-y-auto rounded-2xl border border-black/[0.08] bg-white p-2 text-[12.5px] shadow-2xl dark:border-white/[0.11] dark:bg-[#252524]"
           >
             <div className="px-2.5 py-1 text-[11px] font-medium text-[#787774] dark:text-[#8E8D89]">
-              Knowledge &amp; Planning
+              Create &amp; Import
             </div>
+            <button
+              type="button"
+              data-testid="sidebar-quick-capture-btn"
+              onClick={() => {
+                onOpenQuickCapture();
+                setHubsOpen(false);
+                onCloseMobile();
+              }}
+              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+            >
+              <MessageSquarePlus className="h-3.5 w-3.5 opacity-75" />
+              <span>Quick capture</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onCreatePage(null, 'database');
+                setHubsOpen(false);
+              }}
+              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+            >
+              <Database className="h-3.5 w-3.5 opacity-75" />
+              <span>New board / database</span>
+            </button>
+            <button
+              type="button"
+              data-testid="sidebar-hubs-import-notion-btn"
+              onClick={() => {
+                onOpenImport();
+                setHubsOpen(false);
+                onCloseMobile();
+              }}
+              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+            >
+              <Upload className="h-3.5 w-3.5 opacity-75" />
+              <span>Connect &amp; Import Notion</span>
+            </button>
+
+            <div className="my-1.5 border-t border-black/[0.06] dark:border-white/[0.08]" />
+            <div className="px-2.5 py-1 text-[11px] font-medium text-[#787774] dark:text-[#8E8D89]">
+              Quick Jump
+            </div>
+            <button
+              type="button"
+              data-testid="sidebar-daily-notes-btn"
+              onClick={() => {
+                onSelectDailyNotes();
+                setHubsOpen(false);
+                onCloseMobile();
+              }}
+              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
+            >
+              <CalendarDays className="h-3.5 w-3.5 opacity-75" />
+              <span>Daily Notes</span>
+            </button>
             {visibleHubSet.has('agent-board') && (
               <button
                 type="button"
@@ -1455,7 +1563,7 @@ export function Sidebar({
                 className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
               >
                 <MessageCircle className="h-3.5 w-3.5 opacity-75" />
-                <span>Chat &amp; Handoffs</span>
+                <span>Board &amp; Handoffs</span>
               </button>
             )}
             {onSelectContextCompactor && (
@@ -1470,217 +1578,7 @@ export function Sidebar({
                 className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
               >
                 <Archive className="h-3.5 w-3.5 opacity-75" />
-                <span>Context Compactor &amp; Archive</span>
-              </button>
-            )}
-            {onSelectGuardrails && (
-              <button
-                type="button"
-                data-testid="sidebar-guardrails-btn"
-                onClick={() => {
-                  onSelectGuardrails();
-                  setHubsOpen(false);
-                  onCloseMobile();
-                }}
-                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-              >
-                <ShieldCheck className="h-3.5 w-3.5 opacity-75" />
-                <span>Guardrails &amp; Enforcement</span>
-              </button>
-            )}
-            <button
-              type="button"
-              data-testid="sidebar-quick-capture-btn"
-              onClick={() => {
-                onOpenQuickCapture();
-                setHubsOpen(false);
-                onCloseMobile();
-              }}
-              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-            >
-              <MessageSquarePlus className="h-3.5 w-3.5 opacity-75" />
-              <span>Quick capture</span>
-            </button>
-            {visibleHubSet.has('new-board') && (
-              <button
-                type="button"
-                onClick={() => {
-                  onCreatePage(null, 'database');
-                  setHubsOpen(false);
-                }}
-                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-              >
-                <Database className="h-3.5 w-3.5 opacity-75" />
-                <span>New board / database</span>
-              </button>
-            )}
-            <button
-              type="button"
-              data-testid="sidebar-hubs-import-notion-btn"
-              onClick={() => {
-                onOpenImport();
-                setHubsOpen(false);
-                onCloseMobile();
-              }}
-              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-            >
-              <Upload className="h-3.5 w-3.5 opacity-75" />
-              <span>Connect &amp; Import Notion</span>
-            </button>
-            <button
-              type="button"
-              data-testid="sidebar-daily-notes-btn"
-              onClick={() => {
-                onSelectDailyNotes();
-                setHubsOpen(false);
-                onCloseMobile();
-              }}
-              className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-            >
-              <CalendarDays className="h-3.5 w-3.5 opacity-75" />
-              <span>Daily Notes</span>
-            </button>
-            {visibleHubSet.has('typed-objects') && (
-              <button
-                type="button"
-                data-testid="sidebar-typed-objects-btn"
-                onClick={() => {
-                  onSelectTypedObjects();
-                  setHubsOpen(false);
-                  onCloseMobile();
-                }}
-                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-              >
-                <Shapes className="h-3.5 w-3.5 opacity-75" />
-                <span>Typed Objects</span>
-              </button>
-            )}
-            {visibleHubSet.has('knowledge-graph') && (
-              <button
-                type="button"
-                data-testid="sidebar-knowledge-graph-btn"
-                onClick={() => {
-                  onSelectKnowledgeGraph();
-                  setHubsOpen(false);
-                  onCloseMobile();
-                }}
-                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-              >
-                <GitBranch className="h-3.5 w-3.5 opacity-75" />
-                <span>Knowledge Graph</span>
-              </button>
-            )}
-            {visibleHubSet.has('llm-wiki') && (
-              <button
-                type="button"
-                data-testid="sidebar-llm-wiki-btn"
-                onClick={() => {
-                  onSelectLlmWiki();
-                  setHubsOpen(false);
-                  onCloseMobile();
-                }}
-                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-              >
-                <BookMarked className="h-3.5 w-3.5 opacity-75" />
-                <span>LLM Wiki</span>
-              </button>
-            )}
-            {visibleHubSet.has('notebooklm') && (
-              <button
-                type="button"
-                data-testid="sidebar-notebooklm-btn"
-                onClick={() => {
-                  onSelectNotebookLm();
-                  setHubsOpen(false);
-                  onCloseMobile();
-                }}
-                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-              >
-                <BookOpen className="h-3.5 w-3.5 opacity-75" />
-                <span>NotebookLM Library</span>
-              </button>
-            )}
-
-            <div className="my-1.5 border-t border-black/[0.06] dark:border-white/[0.08]" />
-            <div className="px-2.5 py-1 text-[11px] font-medium text-[#787774] dark:text-[#8E8D89]">
-              {personaPrefs.developerToolsEnabled
-                ? 'Engineering & Infrastructure'
-                : 'Workspace & Settings'}
-            </div>
-
-            {visibleHubSet.has('readiness') && (
-              <button
-                type="button"
-                data-testid="sidebar-readiness-btn"
-                onClick={() => {
-                  onSelectActiveProjectReadiness();
-                  setHubsOpen(false);
-                  onCloseMobile();
-                }}
-                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-              >
-                <ShieldCheck className="h-3.5 w-3.5 opacity-75" />
-                <span>Active-Project Readiness</span>
-              </button>
-            )}
-            {visibleHubSet.has('github-hub') && (
-              <button
-                type="button"
-                data-testid="sidebar-github-hub-btn"
-                onClick={() => {
-                  onSelectGitHubHub();
-                  setHubsOpen(false);
-                  onCloseMobile();
-                }}
-                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-              >
-                <GitBranch className="h-3.5 w-3.5 opacity-75" />
-                <span>GitHub &amp; Actions</span>
-              </button>
-            )}
-            {visibleHubSet.has('enterprise-hub') && (
-              <button
-                type="button"
-                data-testid="sidebar-enterprise-hub-btn"
-                onClick={() => {
-                  onSelectEnterpriseHub();
-                  setHubsOpen(false);
-                  onCloseMobile();
-                }}
-                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-              >
-                <Sliders className="h-3.5 w-3.5 opacity-75" />
-                <span>Automations &amp; Backups</span>
-              </button>
-            )}
-            {visibleHubSet.has('external-databases') && (
-              <button
-                type="button"
-                data-testid="sidebar-ext-db-btn"
-                onClick={() => {
-                  onSelectExternalDatabases();
-                  setHubsOpen(false);
-                  onCloseMobile();
-                }}
-                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-              >
-                <Network className="h-3.5 w-3.5 opacity-75" />
-                <span>External Databases</span>
-              </button>
-            )}
-            {visibleHubSet.has('discord-bots') && (
-              <button
-                type="button"
-                data-testid="sidebar-discord-bots-btn"
-                onClick={() => {
-                  onSelectDiscordBots();
-                  setHubsOpen(false);
-                  onCloseMobile();
-                }}
-                className="flex h-8 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[#2F2E2B] hover:bg-black/[0.05] dark:text-[#E6E5E1] dark:hover:bg-white/[0.07]"
-              >
-                <Bot className="h-3.5 w-3.5 opacity-75" />
-                <span>Discord Bots</span>
+                <span>Compactor &amp; Cold Vault</span>
               </button>
             )}
             {visibleHubSet.has('api-registry') && (
@@ -1698,6 +1596,8 @@ export function Sidebar({
                 <span>API &amp; MCP Registry</span>
               </button>
             )}
+
+            <div className="my-1.5 border-t border-black/[0.06] dark:border-white/[0.08]" />
             <button
               type="button"
               data-testid="sidebar-settings-btn"
@@ -1722,8 +1622,8 @@ export function Sidebar({
                   onClick={() => onToggleDeveloperTools(true)}
                   className="flex h-7.5 w-full items-center justify-between rounded-lg px-2.5 text-[11.5px] text-[#787774] hover:bg-black/[0.04] hover:text-[#2F2E2B] dark:text-[#9B9A97] dark:hover:bg-white/[0.06] dark:hover:text-white"
                 >
-                  <span>Show developer tools</span>
-                  <span className="tabular-nums text-[10.5px]">+12 hubs</span>
+                  <span>Enable Engineering &amp; Integrations</span>
+                  <span className="tabular-nums text-[10.5px]">+Integrations</span>
                 </button>
               </div>
             )}
@@ -1776,29 +1676,33 @@ export function Sidebar({
             </div>
             {(
               [
-                { key: 'clientsTab', label: 'Clients tab' },
+                { key: 'clientsTab', label: 'Clients CRM tab' },
                 { key: 'upcomingEvents', label: 'Calendar' },
                 { key: 'favorites', label: 'Favorites' },
                 { key: 'recents', label: 'Recents' },
                 { key: 'shared', label: 'Shared' },
                 { key: 'privatePages', label: 'Pages' },
               ] as const
-            ).map((item) => (
-              <label
-                key={item.key}
-                className="flex cursor-pointer items-center justify-between rounded-xl px-2 py-1.5 text-[#2F2E2B] hover:bg-black/[0.04] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
-              >
-                <span>{item.label}</span>
-                <input
-                  type="checkbox"
-                  checked={sectionVis[item.key]}
-                  onChange={(e) =>
-                    setSectionVis((prev) => ({ ...prev, [item.key]: e.target.checked }))
-                  }
-                  className="h-3.5 w-3.5 accent-[#2383E2]"
-                />
-              </label>
-            ))}
+            ).map((item) => {
+              const checked =
+                item.key === 'clientsTab' ? showClientsNav : Boolean(sectionVis[item.key]);
+              return (
+                <label
+                  key={item.key}
+                  className="flex cursor-pointer items-center justify-between rounded-xl px-2 py-1.5 text-[#2F2E2B] hover:bg-black/[0.04] dark:text-[#E6E5E1] dark:hover:bg-white/[0.06]"
+                >
+                  <span>{item.label}</span>
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(e) =>
+                      setSectionVis((prev) => ({ ...prev, [item.key]: e.target.checked }))
+                    }
+                    className="h-3.5 w-3.5 accent-[#2383E2]"
+                  />
+                </label>
+              );
+            })}
 
             {onToggleDeveloperTools && (
               <div className="mt-2 border-t border-black/[0.06] pt-2 dark:border-white/[0.08]">
