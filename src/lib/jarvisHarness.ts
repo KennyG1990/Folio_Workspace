@@ -573,7 +573,7 @@ export function buildProjectBriefSummary(entity: JarvisWorkspaceEntityDigest): s
 
 /**
  * Extracts explicit spoken naming/identity directives from a user utterance so
- * "Your name is Jarvis" or "Call me Riley" deterministically persists even before/alongside LLM tool calls.
+ * "Your name is Jarvis" or "Call me Sam" deterministically persists even before/alongside LLM tool calls.
  */
 export function extractIdentityUpdatesFromUtterance(utterance: string): {
   agentName?: string;

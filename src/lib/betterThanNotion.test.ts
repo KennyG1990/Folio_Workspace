@@ -32,7 +32,7 @@ test('mergeDatabaseRow preserves concurrent offline edits to distinct columns (c
     },
   };
 
-  // Replica A (Riley offline): answers dl_kens_answer and attaches row pageId
+  // Replica A (offline user): answers dl_kens_answer and attaches row pageId
   const replicaA: DatabaseRow = {
     ...baseRow,
     pageId: 'rowpage_dl_3',

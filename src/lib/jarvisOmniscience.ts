@@ -465,7 +465,7 @@ export function extractAlwaysOnMemoriesFromUtterance(
     }
   >();
 
-  // 1. User's mods, apps, games, engines, or external services (e.g. "I have a mod called AI Live... Player Two...")
+  // 1. User's mods, apps, games, engines, or external services (e.g. "I have a mod called <name>...")
   const modOrProjectMatch = text.match(
     /\bi\s+(?:have|built|made|maintain|created|run|work\s+on)\s+(?:a|an|my)?\s*(mod|project|game|plugin|service|tool|app|engine|harness)\s+(?:called|named)\s+([A-Z0-9][A-Za-z0-9 _-]{1,34}?)(?=[,.]|\s+(?:and|that|which|where|using|with|for)\b|$)/i
   );

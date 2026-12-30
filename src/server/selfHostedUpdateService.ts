@@ -888,7 +888,7 @@ export async function createPublicLaunchLicenseCheckout(params: {
   }
 
   // Strictly in non-production / local preview when STRIPE_SECRET_KEY is not yet configured:
-  // let the founder test the full post-purchase license & download flow end-to-end!
+  // this allows testing the full post-purchase license & download flow end-to-end.
   if (process.env.NODE_ENV !== 'production' || params.isStrictLocalhost) {
     const licenseKey = issueSovereignLicenseKey(params.editionId, email);
     return {

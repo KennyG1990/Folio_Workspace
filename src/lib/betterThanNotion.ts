@@ -752,7 +752,7 @@ export function runSwitchBarBenchmarkSuite(
     detail: `Audited ${auditedProjects} active project contract${auditedProjects === 1 ? '' : 's'}; mismatched release proofs never silently apply.`,
   });
 
-  // Exercise 3: Per-Cell Offline CRDT Row Merge (Riley + Agent edit distinct columns concurrently)
+  // Exercise 3: Per-Cell Offline CRDT Row Merge (user + agent edit distinct columns concurrently)
   let hlcClock = createHlcState('benchA', 1_760_000_000_000);
   const tBase = tickHlc(hlcClock, 1_760_000_000_000);
   hlcClock = tBase.next;
