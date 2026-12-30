@@ -8,3 +8,9 @@ coverage/
 !.env.example
 prisma/.folio-vault.key
 
+# Generated databases and rolling backups
+prisma/*.db
+prisma/*.db-journal
+prisma/*.db-wal
+prisma/*.db-shm
+prisma/backups/
